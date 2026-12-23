@@ -1168,6 +1168,499 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(p_miss.returncode, 1)
         self.assertIn("nope-id", p_miss.stdout)
 
+    def test_worker_model_resolution_dynamic_static_and_invalid(self) -> None:
+        dynamic_cfgs = [
+            {"label": "Gemini Helium (High)", "modelId": "gemini-helium-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M556"}},
+            {"label": "Gemini Neon (High)", "modelId": "gemini-4-neon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+            {"label": "Custom Dynamic (Fast)", "modelId": "custom-dyn-fast", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M999"}},
+        ]
+        # 1) 默认解析为 Gemini Helium (High)
+        s_def = core.resolve_worker_model_spec(None, profile=None, model_configs=dynamic_cfgs)
+        self.assertEqual(s_def["mode"], "single")
+        self.assertEqual(s_def["enum"], "MODEL_PLACEHOLDER_M556")
+        self.assertEqual(s_def["model_id"], "gemini-helium-high")
+
+        # 2) 动态匹配忽略大小写、空格和括号
+        s_dyn = core.resolve_worker_model_spec("  custom dynamic fast ", profile=None, model_configs=dynamic_cfgs)
+        self.assertEqual(s_dyn["enum"], "MODEL_PLACEHOLDER_M999")
+        s_dyn_alias = core.resolve_worker_model_spec("neon-high", profile=None, model_configs=dynamic_cfgs)
+        self.assertEqual(s_dyn_alias["enum"], "MODEL_PLACEHOLDER_M532")
+
+        # 3) RPC 不可用时静态兜底覆盖别名、label、modelId 与枚举
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "rpc offline"}):
+            self.assertEqual(core.resolve_worker_model_spec("helium-xhigh")["enum"], "MODEL_PLACEHOLDER_M559")
+            self.assertEqual(core.resolve_worker_model_spec("Gemini Helium (Medium)")["enum"], "MODEL_PLACEHOLDER_M557")
+            self.assertEqual(core.resolve_worker_model_spec("MODEL_PLACEHOLDER_M558")["model_id"], "gemini-helium-low")
+            self.assertEqual(core.resolve_worker_model_spec("orchestrator-neon")["enum"], "MODEL_PLACEHOLDER_M537")
+            self.assertEqual(core.resolve_worker_model_spec("orchestrator-carbon")["enum"], "MODEL_PLACEHOLDER_M667")
+
+        # 4) profile 默认值生效 & inherit 模式
+        s_prof = core.resolve_worker_model_spec(None, profile={"default_worker_model": "helium-medium"}, model_configs=[])
+        self.assertEqual(s_prof["enum"], "MODEL_PLACEHOLDER_M557")
+        self.assertEqual(core.resolve_worker_model_spec("inherit", model_configs=[]), {"mode": "inherit"})
+
+        # 5) 未知模型抛 ValueError 拒绝盲发
+        with self.assertRaises(ValueError):
+            core.resolve_worker_model_spec("nonexistent-model-xyz", model_configs=dynamic_cfgs)
+
+    def test_build_single_model_cascade_config_strips_plan_execute_and_keeps_non_model(self) -> None:
+        base_cfg = {
+            "plan_execute": True,
+            "user_agent_spec": {
+                "surface": "AGENT_SURFACE_IDE",
+                "builtinAgent": {
+                    "defaultAgent": {
+                        "planExecute": True,
+                        "customFlag": "keep-me",
+                    }
+                },
+            },
+            "user_config": {
+                "plannerConfig": {
+                    "planModel": "MODEL_PLACEHOLDER_M532",
+                    "planExecuteConfig": {"executionModel": "MODEL_PLACEHOLDER_M537"},
+                    "requestedModel": {"model": "MODEL_PLACEHOLDER_M532"},
+                    "toolConfig": {"autoRun": True},
+                    "useAiCredits": True,
+                    "supportsLatexRendering": True,
+                },
+                "executorConfig": {"useCoreDirect": True, "timeoutSec": 90},
+                "conversationHistoryConfig": {"maxTurns": 20},
+            },
+        }
+        spec, cc = core.build_single_model_cascade_config("MODEL_PLACEHOLDER_M556", base_source_cfg=base_cfg)
+        self.assertNotIn("planExecute", spec["builtinAgent"]["defaultAgent"])
+        self.assertEqual(spec["builtinAgent"]["defaultAgent"]["customFlag"], "keep-me")
+        self.assertEqual(spec["surface"], "AGENT_SURFACE_IDE")
+        self.assertEqual(cc["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M556")
+        self.assertNotIn("planExecuteConfig", cc["plannerConfig"])
+        self.assertNotIn("requestedModel", cc["plannerConfig"])
+        self.assertEqual(cc["plannerConfig"]["toolConfig"], {"autoRun": True})
+        self.assertTrue(cc["plannerConfig"]["useAiCredits"])
+        self.assertTrue(cc["plannerConfig"]["supportsLatexRendering"])
+        self.assertEqual(cc["executorConfig"], {"useCoreDirect": True, "timeoutSec": 90})
+        self.assertEqual(cc["conversationHistoryConfig"], {"maxTurns": 20})
+        # 原对象未被就地破坏
+        self.assertTrue(base_cfg["user_agent_spec"]["builtinAgent"]["defaultAgent"]["planExecute"])
+
+        # 无 base_source_cfg 时使用实盘最小结构
+        min_spec, min_cc = core.build_single_model_cascade_config("MODEL_PLACEHOLDER_M556")
+        self.assertEqual(min_spec, {"surface": "AGENT_SURFACE_HUB"})
+        self.assertEqual(min_cc["plannerConfig"], {"planModel": "MODEL_PLACEHOLDER_M556"})
+        self.assertEqual(min_cc["executorConfig"], {"useCoreDirect": True})
+        self.assertEqual(min_cc["conversationHistoryConfig"], {})
+
+    def test_hire_defaults_to_helium_high_override_inherit_and_orphan_archive(self) -> None:
+        ceo_orch_cfg = {
+            "plan_execute": True,
+            "plan_model": "MODEL_PLACEHOLDER_M532",
+            "user_agent_spec": {"builtinAgent": {"defaultAgent": {"planExecute": True}}},
+            "user_config": {
+                "plannerConfig": {
+                    "planModel": "MODEL_PLACEHOLDER_M532",
+                    "planExecuteConfig": {"executionModel": "MODEL_PLACEHOLDER_M537"},
+                    "toolConfig": {"safe": True},
+                }
+            },
+            "workspace_uris": [],
+            "project_id": "proj-1",
+            "environment_id": "",
+        }
+        with mock.patch.object(core, "extract_source_execution_config", return_value=ceo_orch_cfg):
+            ctl.cmd_init(Namespace(state_dir="", company_id="hm", name="HeliumCo", workspace=self.repo_dir, ceo_id="ceo-hm", project_id="", pin=False, json=True))
+
+        # 1) 默认 hire 走 Gemini Helium (High) 单模型直跑，剥离 CEO 的 planExecute
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=ceo_orch_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-h1", "via": "StartCascade"}) as mock_create:
+            rc = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="hm", worker_id="w1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="默认模型测试",
+                prompt="执行任务", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        self.assertFalse(mock_create.call_args.kwargs["plan_execute"])
+        self.assertEqual(mock_create.call_args.kwargs["fallback_model"], "gemini-helium-high")
+        cc = mock_create.call_args.kwargs["cascade_config"]
+        self.assertEqual(cc["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M556")
+        self.assertNotIn("planExecuteConfig", cc["plannerConfig"])
+        self.assertEqual(cc["plannerConfig"]["toolConfig"], {"safe": True})
+        w1 = core.load_state(self.state_dir)["companies"]["hm"]["workers"]["w1"]
+        self.assertEqual(w1["worker_model"], "gemini-helium-high")
+        self.assertEqual(w1["worker_model_enum"], "MODEL_PLACEHOLDER_M556")
+
+        # 2) 显式 --model neon-high 覆盖
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=ceo_orch_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-h2", "via": "StartCascade"}) as mock_create2:
+            rc2 = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="hm", worker_id="w2", role="dev", display_role="研发2",
+                mode="readonly", workspace="", branch="", task_title="覆盖模型",
+                prompt="执行任务", prompt_file=None, model="neon-high", model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc2, 0)
+        self.assertEqual(mock_create2.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+        self.assertEqual(mock_create2.call_args.kwargs["fallback_model"], "gemini-4-neon-high")
+
+        # 3) 无效模型拒绝盲发且不占写锁
+        rc_bad = ctl.cmd_hire(Namespace(
+            state_dir="", company_id="hm", worker_id="w-bad", role="dev", display_role="无效模型",
+            mode="write-shared", workspace="", branch="", task_title="错误测试",
+            prompt="执行任务", prompt_file=None, model="invalid-model-404", model_from_ceo=False, replace=False, json=True,
+        ))
+        self.assertEqual(rc_bad, 1)
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["hm"]["write_locks"], {})
+
+        # 4) StartCascade 成功但首条工单发送失败 -> 自动 best-effort 归档孤儿对话
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": False, "new_conversation_id": "orphan-1", "error": "send fail"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as mock_orphan:
+            rc_fail = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="hm", worker_id="w-fail", role="dev", display_role="失败",
+                mode="readonly", workspace="", branch="", task_title="首条失败",
+                prompt="执行任务", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_fail, 1)
+        mock_orphan.assert_called_once()
+        self.assertEqual(mock_orphan.call_args.args[0], "orphan-1")
+        self.assertTrue(mock_orphan.call_args.kwargs.get("archived"))
+
+    def test_dispatch_and_rotate_never_pull_worker_back_to_ceo_model(self) -> None:
+        ceo_orch_cfg = {
+            "plan_execute": True,
+            "plan_model": "MODEL_PLACEHOLDER_M532",
+            "user_agent_spec": {"builtinAgent": {"defaultAgent": {"planExecute": True}}},
+            "user_config": {"plannerConfig": {"planModel": "MODEL_PLACEHOLDER_M532", "planExecuteConfig": {"executionModel": "MODEL_PLACEHOLDER_M537"}}},
+        }
+        st = core.empty_state()
+        st["active_company_id"] = "iso"
+        st["companies"]["iso"] = {
+            "company_id": "iso",
+            "name": "IsoCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-iso",
+            "workers": {
+                "dev": {
+                    "worker_id": "dev",
+                    "role": "dev",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "conversation_id": "w-iso-1",
+                    "worker_model": "gemini-helium-medium",
+                    "worker_model_enum": "MODEL_PLACEHOLDER_M557",
+                    "status": "idle",
+                    "baseline_step": 0,
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        def fake_extract(conv_id, events=None):
+            if conv_id == "ceo-iso":
+                return ceo_orch_cfg
+            return {}
+
+        # dispatch 时员工会话配置为空 -> 使用账本 worker_model（M557），绝不拉回 CEO 双模型
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", side_effect=fake_extract), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as mock_disp:
+            rc = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="iso", worker_id="dev", task_title="续派",
+                prompt="继续做", prompt_file=None, model=None, rework=False, force=False, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_disp.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M557")
+        self.assertNotIn("planExecuteConfig", mock_disp.call_args.kwargs["cascade_config"]["plannerConfig"])
+
+        # 显式 --model inherit 才拉取 CEO 双模型
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "normalize_plan_execute_model_enum", side_effect=lambda m, fallback_plan_model="": m), \
+             mock.patch.object(core, "extract_source_execution_config", side_effect=fake_extract), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as mock_disp_inh:
+            rc_inh = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="iso", worker_id="dev", task_title="继承大脑",
+                prompt="按大脑跑", prompt_file=None, model="inherit", rework=False, force=False, json=True,
+            ))
+        self.assertEqual(rc_inh, 0)
+        self.assertIn("planExecuteConfig", mock_disp_inh.call_args.kwargs["cascade_config"]["plannerConfig"])
+
+        # rotate-worker 时清空 worker_model -> 走默认 Helium High (M556)，绝不拉回 CEO 双模型
+        st2 = core.load_state(self.state_dir)
+        st2["companies"]["iso"]["workers"]["dev"]["worker_model"] = ""
+        st2["companies"]["iso"]["workers"]["dev"]["worker_model_enum"] = ""
+        core.save_state(self.state_dir, st2)
+
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", side_effect=fake_extract), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-iso-2", "via": "StartCascade"}) as mock_rot, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
+            rc_rot = ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="iso", worker_id="dev", task_title="轮岗",
+                handoff="接力", handoff_file=None, model=None, archive_old=True, json=True,
+            ))
+        self.assertEqual(rc_rot, 0)
+        self.assertFalse(mock_rot.call_args.kwargs["plan_execute"])
+        self.assertEqual(mock_rot.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M556")
+        self.assertEqual(mock_rot.call_args.kwargs["fallback_model"], "gemini-helium-high")
+
+    def test_calibrate_preserves_default_worker_model_and_stateful_tools(self) -> None:
+        prof_path = core.get_profile_path(self.app_data)
+        os.makedirs(os.path.dirname(prof_path), exist_ok=True)
+        with open(prof_path, "w", encoding="utf-8") as fh:
+            json.dump({"default_worker_model": "helium-xhigh", "stateful_tools": ["my-custom-vpn"]}, fh)
+
+        res = core.calibrate_from_local_history(self.brain_root, self.app_data, max_conversations=10)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["profile"].get("default_worker_model"), "helium-xhigh")
+        self.assertEqual(res["profile"].get("stateful_tools"), ["my-custom-vpn"])
+
+    def test_evolve_noise_reduction_and_state_fault_supplement(self) -> None:
+        # 1) 员工工单首条含“别/不要”、正常用户输入含“分别/特别”、以及 <plan> 内假告警均不得误报
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-clean-evo", ".system_generated", "logs", "transcript_full.jsonl"),
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台工单】别忘记检查边界条件，分别验证 A 和 B"},
+                {"step_index": 1, "type": "USER_INPUT", "content": "这里特别说明一下，分别记录两份结果即可"},
+                {"step_index": 2, "type": "SYSTEM_MESSAGE", "content": "<plan>处理 [未唤醒告警] 的设计草稿</plan> 正常结束，讨论了阻塞恢复逻辑"},
+            ],
+        )
+        # 2) 控制台日志含真实战报告警头与真实用户纠偏
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-real-evo", ".system_generated", "logs", "transcript_full.jsonl"),
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台战报】\n1. [未唤醒告警] 员工 w1 未启动"},
+                {"step_index": 1, "type": "USER_INPUT", "content": "你搞错了，刚才漏改了配置文件"},
+            ],
+        )
+        # 3) state.json 登记一名无 transcript 的首步启动报错员工 -> 必须补采
+        st = core.empty_state()
+        st["active_company_id"] = "evo-co"
+        st["companies"]["evo-co"] = {
+            "company_id": "evo-co",
+            "name": "EvoCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-real-evo",
+            "workers": {
+                "crashed-w": {
+                    "worker_id": "crashed-w",
+                    "conversation_id": "conv-no-transcript-crash",
+                    "status": "blocked",
+                    "last_diagnosis": "STARTUP_ERROR",
+                    "last_startup_error": "model quota exhausted",
+                }
+            },
+        }
+        core.save_state(self.state_dir, st)
+
+        evo = core.analyze_console_evolve(self.brain_root, self.app_data, self.state_dir, mark_reviewed=False)
+        self.assertEqual(evo["signal_counts"]["user_corrections"], 1)
+        self.assertIn("搞错了", evo["signals"]["user_corrections"][0]["detail"])
+        # 1 条来自战报告警头 + 1 条来自 state.json 真故障补采
+        self.assertEqual(evo["signal_counts"]["blocking_or_unawakened"], 2)
+        cids_blk = {x["conversation_id"] for x in evo["signals"]["blocking_or_unawakened"]}
+        self.assertEqual(cids_blk, {"ceo-real-evo", "conv-no-transcript-crash"})
+
+    def test_concurrent_subagents_and_review_report_blocking_false_positive(self) -> None:
+        now_ts = datetime(2026, 12, 23, 15, 10, 0, tzinfo=timezone.utc).timestamp()
+        # 并发派 2 个子代理，仅返回 1 个 -> 仍应判定 WAITING_SUBAGENT 而非 STALLED_OR_BLOCKED
+        events_2_sub = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T15:00:00Z",
+                "tool_calls": [
+                    {"name": "invoke_subagent", "args": {"Role": "Sub1"}},
+                    {"name": "invoke_subagent", "args": {"Role": "Sub2"}},
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-23T15:01:00Z",
+                "content": "[Message] Sub1 finished",
+            },
+        ]
+        wd_wait = core.analyze_watchdog(events_2_sub, "RUN_STATE_RUNNING", baseline_step=0, stall_minutes=5, now_ts=now_ts)
+        self.assertEqual(wd_wait["diagnosis"], "WAITING_SUBAGENT")
+
+        # 两个子代理全部返回后若超过 stall_minutes 无新进展 -> 判定 STALLED_OR_BLOCKED
+        events_both_done = events_2_sub + [
+            {"step_index": 3, "type": "SYSTEM_MESSAGE", "created_at": "2026-12-23T15:02:00Z", "content": "[Message] Sub2 finished"}
+        ]
+        wd_stall = core.analyze_watchdog(events_both_done, "RUN_STATE_RUNNING", baseline_step=0, stall_minutes=5, now_ts=now_ts)
+        self.assertEqual(wd_stall["diagnosis"], "STALLED_OR_BLOCKED")
+
+        # 架构评审/代码审查回复提及登录、验证码、approval、blocked 枚举，不应误报阻塞
+        review_events = [
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-23T15:09:30Z",
+                "content": (
+                    "## 代码评审结论\n"
+                    "1. 检查了登录模块和验证码校验逻辑，覆盖了 `captcha`、`login_qr`、`approval`、`manual_action` 枚举；\n"
+                    "2. 审查了 `\"status\": \"blocked\"` 的状态机流转和人工介入提醒文案。"
+                ),
+            }
+        ]
+        self.assertEqual(core.detect_pending_user_interaction(review_events), [])
+
+        # 明确请求人工介入或遇到验证码必须命中
+        real_blk_events = [
+            {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "页面弹出滑块验证码，请人工完成验证码后告知我继续。"}
+        ]
+        self.assertIn("captcha", core.detect_pending_user_interaction(real_blk_events))
+
+    def test_audit_chinese_path_and_readonly_shell_write_warnings(self) -> None:
+        self._init_git_repo()
+        cn_dir = os.path.join(self.repo_dir, "中文文档")
+        os.makedirs(cn_dir, exist_ok=True)
+        cn_file = os.path.join(cn_dir, "测试报告.md")
+        with open(cn_file, "w", encoding="utf-8") as fh:
+            fh.write("初版\n")
+
+        aud = core.run_git_audit(self.repo_dir, touched_files=[cn_file])
+        self.assertEqual(len(aud["worker_touched_changes"]), 1)
+        self.assertEqual(aud["worker_touched_changes"][0]["path"], "中文文档/测试报告.md")
+        self.assertEqual(len(aud["other_workspace_changes"]), 0)
+
+        # 只读模式下 shell 写命令启发式告警
+        events = [
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "git status -sb > /dev/null"}},
+                    {"name": "run_command", "args": {"CommandLine": "Set-Content -Path foo.txt -Value 'hack'"}},
+                    {"name": "run_command", "args": {"CommandLine": "git commit -m 'bad'"}},
+                ],
+            }
+        ]
+        warns = core.detect_readonly_shell_write_warnings(events, after_step=0)
+        self.assertEqual(len(warns), 2)
+        self.assertIn("powershell_file_write", warns[0]["reasons"])
+        self.assertIn("git_write_command", warns[1]["reasons"])
+
+        # 端到端验证 cmd_audit 返回 readonly_shell_write_warnings 且 parser 支持 --model / --worker-model / --delete-branch
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="aud-co", name="AudCo", workspace=self.repo_dir, ceo_id="ceo-aud", project_id="", pin=False, json=True))
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ro-sh-1", "via": "StartCascade"}):
+            ctl.cmd_hire(Namespace(
+                state_dir="", company_id="aud-co", worker_id="rosh", role="researcher", display_role="审查",
+                mode="readonly", workspace="", branch="", task_title="只读检查", prompt="只读", prompt_file=None,
+                model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        _write_jsonl(os.path.join(self.brain_root, "ro-sh-1", ".system_generated", "logs", "transcript_full.jsonl"), events)
+        buf_aud = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_aud.append
+            rc_aud = ctl.cmd_audit(Namespace(state_dir="", company_id="aud-co", worker_id="rosh", accept=False, release_lock=False, json=True))
+        self.assertEqual(rc_aud, 0)
+        aud_json = json.loads("".join(buf_aud))
+        self.assertEqual(len(aud_json["readonly_shell_write_warnings"]), 2)
+
+        parser = ctl.build_parser()
+        p_h = parser.parse_args(["hire", "--worker-id", "w1", "--worker-model", "helium-xhigh", "--prompt", "hi"])
+        self.assertEqual(p_h.model, "helium-xhigh")
+        self.assertFalse(p_h.model_from_ceo)
+        p_d = parser.parse_args(["dispatch", "--worker-id", "w1", "--model", "inherit", "--prompt", "hi"])
+        self.assertEqual(p_d.model, "inherit")
+        p_r = parser.parse_args(["rotate-worker", "--worker-id", "w1", "--model", "neon-high", "--handoff", "hi"])
+        self.assertEqual(p_r.model, "neon-high")
+        p_c = parser.parse_args(["cleanup-worktree", "--worker-id", "w1", "--delete-branch"])
+        self.assertTrue(p_c.delete_branch)
+
+    def test_watch_stop_verifies_cmdline_and_cleanup_worktree_delete_branch(self) -> None:
+        self._init_git_repo()
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="wt-co", name="WtCo", workspace=self.repo_dir, ceo_id="ceo-wt", project_id="", pin=False, json=True))
+
+        # 1) watch-stop 当目标 PID 命令行不含 console_daemon.py 时严禁误杀
+        pid_path = core.get_daemon_pid_path(self.state_dir, "wt-co")
+        os.makedirs(os.path.dirname(pid_path), exist_ok=True)
+        with open(pid_path, "w", encoding="utf-8") as fh:
+            fh.write("54321")
+
+        buf_skip = []
+        with mock.patch.object(core, "is_pid_alive", return_value=True), \
+             mock.patch.object(core, "get_process_command_line", return_value="notepad.exe"), \
+             mock.patch.object(ctl.subprocess, "run") as mock_kill, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_skip.append
+            rc = ctl.cmd_watch_stop(Namespace(state_dir="", company_id="wt-co", json=True))
+        self.assertEqual(rc, 0)
+        mock_kill.assert_not_called()
+        payload = json.loads("".join(buf_skip))
+        self.assertFalse(payload["stopped"])
+        self.assertIn("warning", payload)
+
+        # 2) cleanup-worktree --delete-branch 移除 worktree 并删除关联分支
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-wt-1", "via": "StartCascade"}):
+            rc_h = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="wt-co", worker_id="wtdev", role="dev", display_role="分支开发",
+                mode="worktree", workspace=self.repo_dir, branch="pc/wt-co/wtdev", task_title="分支开发",
+                prompt="开发", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_h, 0)
+
+        buf_cwt = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_cwt.append
+            rc_cwt = ctl.cmd_cleanup_worktree(Namespace(
+                state_dir="", company_id="wt-co", worker_id="wtdev", force=False, delete_branch=True, json=True,
+            ))
+        self.assertEqual(rc_cwt, 0)
+        cwt_res = json.loads("".join(buf_cwt))
+        self.assertEqual(cwt_res["deleted_branch"], "pc/wt-co/wtdev")
+        rc_br, out_br, _ = core._run_git(self.repo_dir, ["branch", "--list", "pc/wt-co/wtdev"])
+        self.assertEqual(rc_br, 0)
+        self.assertEqual(out_br.strip(), "")
+
+    def test_daemon_auto_exits_after_consecutive_rpc_fatal_errors(self) -> None:
+        st = core.empty_state()
+        st["active_company_id"] = "rpc-co"
+        st["companies"]["rpc-co"] = {
+            "company_id": "rpc-co",
+            "name": "RpcCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rpc",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "conversation_id": "w-rpc-1",
+                    "status": "working",
+                    "baseline_step": 0,
+                    "dispatched_at": "2026-12-23T14:00:00Z",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        pid_path = core.get_daemon_pid_path(self.state_dir, "rpc-co")
+        log_path = core.get_daemon_log_path(self.state_dir, "rpc-co")
+
+        with mock.patch.object(sys, "argv", ["console_daemon.py", "--company-id", "rpc-co", "--state-dir", self.state_dir, "--interval", "5"]), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"error": "HTTP 401: Unauthorized"}), \
+             mock.patch.object(daemon.time, "sleep") as mock_sleep:
+            rc = daemon.main()
+
+        self.assertEqual(rc, 0)
+        # 第 5 次连续 401 即跳出循环，仅 sleep 4 次，且 PID 文件已清理
+        self.assertEqual(mock_sleep.call_count, daemon.MAX_CONSECUTIVE_RPC_FAILURES - 1)
+        self.assertFalse(os.path.isfile(pid_path))
+        with open(log_path, "r", encoding="utf-8") as fh:
+            log_txt = fh.read()
+        self.assertIn("连续 5 次 RPC 连接拒绝或鉴权失败", log_txt)
+        self.assertIn("自动优雅退出", log_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

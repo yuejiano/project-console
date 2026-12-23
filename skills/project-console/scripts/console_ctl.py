@@ -400,6 +400,17 @@ def cmd_hire(args: argparse.Namespace) -> int:
         _print_output({"ok": False, "error": "必须提供 --prompt 或 --prompt-file"}, args.json)
         return 1
 
+    # 提前解析员工模型（遇到无法识别模型立即拒绝，不占用写锁或创建 worktree）
+    profile = core.load_profile(core.get_app_data_dir())
+    cli_model = getattr(args, "model", None)
+    explicit_from_ceo = bool(getattr(args, "model_from_ceo", False))
+    raw_model_arg = cli_model if (cli_model is not None and str(cli_model).strip()) else ("inherit" if explicit_from_ceo else None)
+    try:
+        model_spec = core.resolve_worker_model_spec(raw_model=raw_model_arg, profile=profile)
+    except ValueError as exc:
+        _print_output({"ok": False, "error": str(exc)}, args.json)
+        return 1
+
     lock_acquired = False
     if mode == "write-shared":
         def _reserve_lock(st: Dict[str, Any]) -> Tuple[bool, str]:
@@ -448,18 +459,38 @@ def cmd_hire(args: argparse.Namespace) -> int:
     custom_agent_spec = None
     cascade_config = None
     plan_execute = False
-    fallback_model = "pro"
-    if args.model_from_ceo and ceo_id:
-        ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
-        src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-        plan_execute = bool(src_cfg.get("plan_execute"))
-        fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
-        custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
-        if plan_execute and not cascade_config:
-            cascade_config = {
-                "plannerConfig": {"planModel": fallback_model},
-                "conversationHistoryConfig": {},
-            }
+    fallback_model = core.DEFAULT_WORKER_MODEL
+    worker_model_id = ""
+    worker_model_enum = ""
+
+    if model_spec.get("mode") == "inherit":
+        worker_model_id = "inherit"
+        fallback_model = "pro"
+        if ceo_id:
+            ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+            src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+            plan_execute = bool(src_cfg.get("plan_execute"))
+            fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
+            custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+            worker_model_enum = str(src_cfg.get("plan_model") or "").strip()
+            if plan_execute and not cascade_config:
+                cascade_config = {
+                    "plannerConfig": {"planModel": fallback_model},
+                    "conversationHistoryConfig": {},
+                }
+    else:
+        worker_model_id = str(model_spec["model_id"])
+        worker_model_enum = str(model_spec["enum"])
+        fallback_model = worker_model_id
+        plan_execute = False
+        base_source_cfg = None
+        if ceo_id:
+            ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+            base_source_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+        custom_agent_spec, cascade_config = core.build_single_model_cascade_config(
+            worker_model_enum,
+            base_source_cfg=base_source_cfg,
+        )
 
     ws_uris = [core.path_to_file_uri(work_dir)] if mode == "worktree" else (comp.get("workspace_uris") or [core.path_to_file_uri(work_dir)])
     create_res = core.create_conversation_and_send(
@@ -476,6 +507,16 @@ def cmd_hire(args: argparse.Namespace) -> int:
         fallback_model=fallback_model,
     )
     if not create_res.get("ok"):
+        orphan_id = str(create_res.get("new_conversation_id") or "").strip()
+        if orphan_id:
+            try:
+                core.update_conversation_annotations(
+                    orphan_id,
+                    title=f"[派单失败] {title}",
+                    archived=True,
+                )
+            except Exception:
+                pass
         if lock_acquired:
             def _rollback_lock(st: Dict[str, Any]) -> None:
                 c_obj = (st.get("companies") or {}).get(cid)
@@ -503,6 +544,8 @@ def cmd_hire(args: argparse.Namespace) -> int:
         "history": [],
         "title": title,
         "task_title": task_title,
+        "worker_model": worker_model_id,
+        "worker_model_enum": worker_model_enum,
         "status": "working",
         "baseline_step": -1,
         "dispatched_at": now_str,
@@ -532,6 +575,8 @@ def cmd_hire(args: argparse.Namespace) -> int:
         "work_dir": work_dir,
         "branch": branch_name,
         "title": title,
+        "worker_model": worker_model_id,
+        "worker_model_enum": worker_model_enum,
         "via": create_res.get("via"),
         "warnings": create_res.get("warnings", []),
     }
@@ -589,6 +634,16 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         }, args.json)
         return 2
 
+    profile = core.load_profile(core.get_app_data_dir())
+    cli_model = getattr(args, "model", None)
+    cli_model_spec: Optional[Dict[str, Any]] = None
+    if cli_model is not None and str(cli_model).strip():
+        try:
+            cli_model_spec = core.resolve_worker_model_spec(raw_model=str(cli_model).strip(), profile=profile)
+        except ValueError as exc:
+            _print_output({"ok": False, "error": str(exc)}, args.json)
+            return 1
+
     mode = str(w.get("mode") or "readonly")
     repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
     lock_newly_acquired = False
@@ -640,14 +695,61 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     custom_agent_spec = None
     cascade_config = None
+    updated_worker_model: Optional[str] = None
+    updated_worker_enum: Optional[str] = None
     src_cfg = core.extract_source_execution_config(conv_id, events) if conv_id else {}
-    if not core._has_effective_execution_config(src_cfg):
-        ceo_id = str(comp.get("ceo_conversation_id") or "")
-        if ceo_id:
-            ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
-            src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-    if core._has_effective_execution_config(src_cfg):
+    ceo_id = str(comp.get("ceo_conversation_id") or "")
+
+    if cli_model_spec is not None:
+        if cli_model_spec.get("mode") == "inherit":
+            updated_worker_model = "inherit"
+            updated_worker_enum = ""
+            if ceo_id:
+                ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+                ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+                if core._has_effective_execution_config(ceo_cfg):
+                    custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+                    updated_worker_enum = str(ceo_cfg.get("plan_model") or "").strip()
+        else:
+            updated_worker_model = str(cli_model_spec["model_id"])
+            updated_worker_enum = str(cli_model_spec["enum"])
+            custom_agent_spec, cascade_config = core.build_single_model_cascade_config(
+                updated_worker_enum,
+                base_source_cfg=src_cfg,
+            )
+    elif core._has_effective_execution_config(src_cfg):
         custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+    else:
+        saved_model = str(w.get("worker_model") or "").strip()
+        if saved_model.lower() == "inherit":
+            if ceo_id:
+                ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+                ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+                if core._has_effective_execution_config(ceo_cfg):
+                    custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+        else:
+            try:
+                fb_spec = core.resolve_worker_model_spec(raw_model=saved_model or None, profile=profile)
+            except ValueError:
+                fb_spec = {
+                    "mode": "single",
+                    "enum": core.DEFAULT_WORKER_MODEL_ENUM,
+                    "model_id": core.DEFAULT_WORKER_MODEL,
+                    "label": core.DEFAULT_WORKER_MODEL_LABEL,
+                }
+            if fb_spec.get("mode") == "inherit":
+                if ceo_id:
+                    ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+                    ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+                    if core._has_effective_execution_config(ceo_cfg):
+                        custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+            else:
+                updated_worker_model = str(fb_spec["model_id"])
+                updated_worker_enum = str(fb_spec["enum"])
+                custom_agent_spec, cascade_config = core.build_single_model_cascade_config(
+                    updated_worker_enum,
+                    base_source_cfg=src_cfg,
+                )
 
     try:
         send_res = core.send_message_to_conversation(
@@ -680,6 +782,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         cur_w["last_notified_step"] = None
         cur_w["last_notified_state"] = ""
         cur_w.pop("blocked_at_step", None)
+        if updated_worker_model is not None:
+            cur_w["worker_model"] = updated_worker_model
+        if updated_worker_enum is not None:
+            cur_w["worker_model_enum"] = updated_worker_enum
         if args.rework:
             cur_w["rework_round"] = int(cur_w.get("rework_round", 0)) + 1
         cur_w.pop("last_report", None)
@@ -816,7 +922,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     conv_id = str(w.get("conversation_id") or "")
     events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), conv_id))
-    touched_recent = core.extract_touched_files(events, after_step=int(w.get("baseline_step", -1)))
+    baseline_step = int(w.get("baseline_step", -1))
+    touched_recent = core.extract_touched_files(events, after_step=baseline_step)
 
     work_dir = str(w.get("work_dir") or comp.get("workspace_dir"))
     mode = str(w.get("mode") or "readonly")
@@ -825,6 +932,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
     # 精准判定只读越权：仅当只读员工本人触碰了改动文件，或无日志证据但在独立目录下变脏时才报警
     worker_touched_changes = git_audit.get("worker_touched_changes") or []
     violation = bool(mode == "readonly" and (len(worker_touched_changes) > 0 or len(touched_recent) > 0))
+    readonly_shell_write_warnings = (
+        core.detect_readonly_shell_write_warnings(events, after_step=baseline_step)
+        if mode == "readonly"
+        else []
+    )
 
     lock_released = False
     if args.accept or args.release_lock:
@@ -858,6 +970,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         "work_dir": work_dir,
         "touched_files_recent": touched_recent,
         "readonly_violation": violation,
+        "readonly_shell_write_warnings": readonly_shell_write_warnings,
         "accepted": bool(args.accept),
         "lock_released": lock_released,
         "git_audit": git_audit,
@@ -868,6 +981,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     ]
     if violation:
         lines.append("[高危告警] 该员工为只读模式 (readonly)，但检测到本人存在文件写入/修改行为，请立即核查！")
+    if readonly_shell_write_warnings:
+        lines.append(f"[只读 Shell 写命令提醒] 检测到 {len(readonly_shell_write_warnings)} 条疑似修改/写操作命令，请复核：")
+        for warn in readonly_shell_write_warnings[:5]:
+            lines.append(f"  - step={warn['step_index']} ({','.join(warn['reasons'])}): {warn['command_preview']}")
     if worker_touched_changes:
         lines.append("本员工触碰且变更的文件：" + ", ".join(x["path"] for x in worker_touched_changes[:12]))
     if git_audit.get("other_workspace_changes"):
@@ -908,20 +1025,97 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
     new_title = f"[员工·{display_role} #{new_gen}] {task_title}"
 
     ceo_id = str(comp.get("ceo_conversation_id") or "")
-    ref_id = old_conv_id or ceo_id
+    profile = core.load_profile(core.get_app_data_dir())
+    cli_model = getattr(args, "model", None)
+    cli_model_spec: Optional[Dict[str, Any]] = None
+    if cli_model is not None and str(cli_model).strip():
+        try:
+            cli_model_spec = core.resolve_worker_model_spec(raw_model=str(cli_model).strip(), profile=profile)
+        except ValueError as exc:
+            _print_output({"ok": False, "error": str(exc)}, args.json)
+            return 1
+
     custom_agent_spec = None
     cascade_config = None
     plan_execute = False
-    fallback_model = "pro"
+    fallback_model = core.DEFAULT_WORKER_MODEL
+    worker_model_id = str(w.get("worker_model") or "").strip()
+    worker_model_enum = str(w.get("worker_model_enum") or "").strip()
     stateful_tools: List[str] = []
-    if ref_id:
-        ref_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ref_id))
-        src_cfg = core.extract_source_execution_config(ref_id, ref_events)
-        plan_execute = bool(src_cfg.get("plan_execute"))
-        fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
-        custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
-        old_health = core.analyze_context_health(ref_events, os.path.join(core.get_brain_root(), ref_id), core.get_app_data_dir())
+
+    old_src_cfg: Dict[str, Any] = {}
+    if old_conv_id:
+        old_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), old_conv_id))
+        old_src_cfg = core.extract_source_execution_config(old_conv_id, old_events)
+        old_health = core.analyze_context_health(old_events, os.path.join(core.get_brain_root(), old_conv_id), core.get_app_data_dir())
         stateful_tools = list(old_health.get("recent_stateful_tools") or [])
+
+    if cli_model_spec is not None:
+        if cli_model_spec.get("mode") == "inherit":
+            worker_model_id = "inherit"
+            worker_model_enum = ""
+            fallback_model = "pro"
+            if ceo_id:
+                ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+                ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+                plan_execute = bool(ceo_cfg.get("plan_execute"))
+                fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
+                custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+                worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
+        else:
+            worker_model_id = str(cli_model_spec["model_id"])
+            worker_model_enum = str(cli_model_spec["enum"])
+            fallback_model = worker_model_id
+            plan_execute = False
+            custom_agent_spec, cascade_config = core.build_single_model_cascade_config(
+                worker_model_enum,
+                base_source_cfg=old_src_cfg,
+            )
+    elif core._has_effective_execution_config(old_src_cfg):
+        plan_execute = bool(old_src_cfg.get("plan_execute"))
+        fallback_model = str(old_src_cfg.get("fallback_model_name") or "").strip() or worker_model_id or core.DEFAULT_WORKER_MODEL
+        custom_agent_spec, cascade_config = core.build_cascade_message_config(old_src_cfg)
+        if not worker_model_enum:
+            worker_model_enum = str(old_src_cfg.get("plan_model") or "").strip()
+    elif worker_model_id.lower() == "inherit":
+        fallback_model = "pro"
+        if ceo_id:
+            ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+            ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+            plan_execute = bool(ceo_cfg.get("plan_execute"))
+            fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
+            custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+            worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
+    else:
+        try:
+            fb_spec = core.resolve_worker_model_spec(raw_model=worker_model_id or None, profile=profile)
+        except ValueError:
+            fb_spec = {
+                "mode": "single",
+                "enum": core.DEFAULT_WORKER_MODEL_ENUM,
+                "model_id": core.DEFAULT_WORKER_MODEL,
+                "label": core.DEFAULT_WORKER_MODEL_LABEL,
+            }
+        if fb_spec.get("mode") == "inherit":
+            worker_model_id = "inherit"
+            worker_model_enum = ""
+            fallback_model = "pro"
+            if ceo_id:
+                ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+                ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+                plan_execute = bool(ceo_cfg.get("plan_execute"))
+                fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
+                custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+                worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
+        else:
+            worker_model_id = str(fb_spec["model_id"])
+            worker_model_enum = str(fb_spec["enum"])
+            fallback_model = worker_model_id
+            plan_execute = False
+            custom_agent_spec, cascade_config = core.build_single_model_cascade_config(
+                worker_model_enum,
+                base_source_cfg=old_src_cfg,
+            )
 
     stateful_note = ""
     if stateful_tools:
@@ -955,6 +1149,16 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         fallback_model=fallback_model,
     )
     if not create_res.get("ok"):
+        orphan_id = str(create_res.get("new_conversation_id") or "").strip()
+        if orphan_id:
+            try:
+                core.update_conversation_annotations(
+                    orphan_id,
+                    title=f"[派单失败] {new_title}",
+                    archived=True,
+                )
+            except Exception:
+                pass
         _print_output({"ok": False, "error": create_res.get("error", "轮岗创建新员工失败")}, args.json)
         return 1
 
@@ -987,6 +1191,10 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         cur_w["generation"] = new_gen
         cur_w["title"] = new_title
         cur_w["task_title"] = task_title
+        if worker_model_id:
+            cur_w["worker_model"] = worker_model_id
+        if worker_model_enum:
+            cur_w["worker_model_enum"] = worker_model_enum
         cur_w["status"] = "working"
         cur_w["baseline_step"] = -1
         cur_w["dispatched_at"] = now_str
@@ -1316,26 +1524,39 @@ def cmd_watch_stop(args: argparse.Namespace) -> int:
     st = _get_daemon_status(state_dir, cid)
     pid = st.get("pid")
     stopped = False
+    warning = ""
+    remove_pid_file = True
     if st["running"] and pid:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
-            stopped = True
-        else:
-            try:
-                os.kill(pid, signal.SIGTERM)
+        cmdline = core.get_process_command_line(int(pid))
+        if cmdline and "console_daemon.py" in cmdline.lower():
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
                 stopped = True
-            except OSError:
-                pass
-    if os.path.isfile(st["pid_path"]):
+            else:
+                try:
+                    os.kill(int(pid), signal.SIGTERM)
+                    stopped = True
+                except OSError:
+                    pass
+        elif cmdline is None:
+            warning = f"无法查询进程 pid={pid} 的命令行，为防止误杀无关进程已保守跳过终止，请人工核查。"
+            remove_pid_file = False
+        else:
+            warning = f"进程 pid={pid} 的命令行不包含 console_daemon.py（PID 可能已被系统复用），已跳过终止并清理过期 PID 文件。"
+    if remove_pid_file and os.path.isfile(st["pid_path"]):
         try:
             os.remove(st["pid_path"])
         except OSError:
             pass
-    _print_output(
-        {"ok": True, "stopped": stopped, "pid": pid},
-        args.json,
-        [f"守护进程已停止（pid={pid}）。" if stopped else "守护进程当前未在运行。"],
+    out: Dict[str, Any] = {"ok": True, "stopped": stopped, "pid": pid}
+    if warning:
+        out["warning"] = warning
+    msg = (
+        f"守护进程已停止（pid={pid}）。"
+        if stopped
+        else (warning or "守护进程当前未在运行。")
     )
+    _print_output(out, args.json, [msg])
     return 0
 
 
@@ -1502,13 +1723,25 @@ def cmd_cleanup_worktree(args: argparse.Namespace) -> int:
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 没有关联独立 worktree"}, args.json)
         return 1
 
-    res = core.remove_git_worktree(str(w.get("repo_dir") or comp.get("workspace_dir")), wt_path, force=args.force)
+    repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
+    res = core.remove_git_worktree(repo_dir, wt_path, force=args.force)
     if not res.get("ok"):
         _print_output(res, args.json)
         return 1
 
+    branch_name = str(w.get("branch") or "").strip()
+    deleted_branch = ""
+    branch_delete_warning = ""
+    if bool(getattr(args, "delete_branch", False)) and branch_name:
+        flag = "-D" if args.force else "-d"
+        rc_b, out_b, err_b = core._run_git(repo_dir, ["branch", flag, branch_name], timeout=15)
+        if rc_b == 0:
+            deleted_branch = branch_name
+        else:
+            branch_delete_warning = f"删除分支 `{branch_name}` 失败: {(err_b or out_b).strip()}"
+
     now_str = core.now_iso()
-    fallback_work_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
+    fallback_work_dir = repo_dir
 
     def _commit_cleanup(st: Dict[str, Any]) -> None:
         c_obj = (st.get("companies") or {}).get(cid)
@@ -1518,12 +1751,27 @@ def cmd_cleanup_worktree(args: argparse.Namespace) -> int:
         if isinstance(cur_w, dict):
             cur_w["worktree_path"] = ""
             cur_w["work_dir"] = fallback_work_dir
+            if deleted_branch:
+                cur_w["branch"] = ""
             cur_w["updated_at"] = now_str
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_cleanup)
 
-    _print_output({"ok": True, "worker_id": worker_id, "removed_worktree": wt_path}, args.json, [f"已清理独立分支目录：{wt_path}"])
+    out_cwt: Dict[str, Any] = {
+        "ok": True,
+        "worker_id": worker_id,
+        "removed_worktree": wt_path,
+        "deleted_branch": deleted_branch,
+    }
+    if branch_delete_warning:
+        out_cwt["branch_delete_warning"] = branch_delete_warning
+    lines_cwt = [f"已清理独立分支目录：{wt_path}"]
+    if deleted_branch:
+        lines_cwt.append(f"已同时删除关联分支：{deleted_branch}")
+    elif branch_delete_warning:
+        lines_cwt.append(f"告警：{branch_delete_warning}")
+    _print_output(out_cwt, args.json, lines_cwt)
     return 0
 
 
@@ -1611,7 +1859,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hire.add_argument("--task-title", default="")
     p_hire.add_argument("--prompt", default=None)
     p_hire.add_argument("--prompt-file", default=None)
-    p_hire.add_argument("--model-from-ceo", dest="model_from_ceo", action="store_true", default=True)
+    p_hire.add_argument("--model", "--worker-model", dest="model", default=None, help="指定员工模型（默认 Gemini Helium (High)，传 inherit 继承控制台）")
+    p_hire.add_argument("--model-from-ceo", dest="model_from_ceo", action="store_true", default=False, help="向后兼容：等价于 --model inherit")
     p_hire.add_argument("--no-model-from-ceo", dest="model_from_ceo", action="store_false")
     p_hire.add_argument("--replace", action="store_true")
     p_hire.set_defaults(func=cmd_hire)
@@ -1621,6 +1870,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--task-title", default="")
     p_disp.add_argument("--prompt", default=None)
     p_disp.add_argument("--prompt-file", default=None)
+    p_disp.add_argument("--model", "--worker-model", dest="model", default=None, help="可选覆盖员工本次续派模型（传 inherit 继承控制台）")
     p_disp.add_argument("--rework", action="store_true")
     p_disp.add_argument("--force", action="store_true")
     p_disp.set_defaults(func=cmd_dispatch)
@@ -1643,6 +1893,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rot.add_argument("--task-title", default="")
     p_rot.add_argument("--handoff", default=None)
     p_rot.add_argument("--handoff-file", default=None)
+    p_rot.add_argument("--model", "--worker-model", dest="model", default=None, help="可选指定接班员工模型（默认继承老员工或 Gemini Helium (High)，传 inherit 继承控制台）")
     p_rot.add_argument("--archive-old", dest="archive_old", action="store_true", default=True)
     p_rot.add_argument("--no-archive-old", dest="archive_old", action="store_false")
     p_rot.set_defaults(func=cmd_rotate_worker)
@@ -1686,6 +1937,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cwt = sub.add_parser("cleanup-worktree", parents=[sub_common], help="安全移除员工关联的 git worktree")
     p_cwt.add_argument("--worker-id", required=True)
     p_cwt.add_argument("--force", action="store_true")
+    p_cwt.add_argument("--delete-branch", action="store_true", help="同时删除员工关联的 Git 分支")
     p_cwt.set_defaults(func=cmd_cleanup_worktree)
 
     p_arch = sub.add_parser("archive-worker", parents=[sub_common], help="归档不再需要的员工并释放写锁")

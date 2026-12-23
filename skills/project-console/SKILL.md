@@ -49,12 +49,13 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 
 - `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（中文项目名会自动结合工作区路径生成稳定唯一短哈希 ID，如 `proj-xxxxxx`）
 - `board [--include-archived] [--json]`
-- `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--no-model-from-ceo] [--replace]`
-- `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--rework] [--force]`（`--rework` 达到 3 轮上限会硬拦截，除非显式加 `--force`）
+- `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（员工默认使用 `Gemini Helium (High)` 单模型直跑；控制台大脑模型始终由用户自选并保留；传 `--model inherit` 或 `--model-from-ceo` 才继承控制台模型）
+- `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派默认延续员工自身模型或默认 `Gemini Helium (High)`，绝不拉回控制台大脑模型；`--rework` 达到 3 轮上限会硬拦截，除非显式加 `--force`）
 - `check [--worker-id <id> | --all] [--full-reply] [--json]`（不传参数默认 `--all`，一次查全部非归档员工）
 - `audit --worker-id <id> [--accept] [--release-lock] [--json]`
-- `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--no-archive-old]`
-- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--dry-run]`
+- `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（默认延续老员工模型或 `Gemini Helium (High)`，仅显式 `--model inherit` 才继承控制台）
+- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--dry-run]`（100% 保留控制台大脑当前模型与双模型/单模型态）
+- `cleanup-worktree --worker-id <id> [--force] [--delete-branch]`
 - `calibrate [--max-conversations 100]` | `evolve [--all] [--max-conversations 30] [--mark-reviewed]`
 - `watch-status` | `watch-stop` | `watch-start [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5]`
 - `console_daemon.py --company-id <id> [--state-dir <目录>] [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5] [--once]`

@@ -12,6 +12,7 @@
 """
 
 import contextlib
+import copy
 import ctypes
 import hashlib
 import json
@@ -42,6 +43,9 @@ except ImportError:
 
 DEFAULT_COMPACTION_THRESHOLD = 500_000
 UNAWAKENED_GRACE_SECONDS = 60
+DEFAULT_WORKER_MODEL = "gemini-helium-high"
+DEFAULT_WORKER_MODEL_ENUM = "MODEL_PLACEHOLDER_M556"
+DEFAULT_WORKER_MODEL_LABEL = "Gemini Helium (High)"
 STATE_FILENAME = "state.json"
 STATE_LOCK_FILENAME = ".state.lock"
 CONSTRAINTS_FILENAME = "constraints.md"
@@ -79,6 +83,132 @@ BLOCKING_SIGNAL_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("login_qr", r"(?:扫码登录|请扫码|扫描二维码|qr\s*code|请先登录|需要登录|login\s*required|sign\s*in\s*required)"),
     ("approval", r"(?:等待人工审批|需要人工审批|等待用户确认|等待批准|waiting\s+for\s+(?:user|approval|confirmation))"),
     ("manual_action", r"(?:人工介入|手动操作|手动处理|blocked\s*[:=]\s*true|\"blocked\"\s*:\s*true|\"status\"\s*:\s*\"blocked\")"),
+)
+
+# 面向 PLANNER_RESPONSE 自然语言正文的严格阻塞模式，避免架构评审/代码审查报告讨论枚举词被误判
+PLANNER_BLOCKING_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    (
+        "captcha",
+        r"(?:(?:请|需要|需)(?:人工|用户|您|老板|协助|手动)?(?:先)?(?:完成|处理|通过|输入|解除)?(?:验证码|滑块|人机验证|captcha|recaptcha|hcaptcha|geetest)|(?:遇到|触发|弹出|卡在|出现)(?:了)?(?:验证码|滑块|人机验证|captcha|recaptcha|hcaptcha|geetest))",
+    ),
+    (
+        "login_qr",
+        r"(?:(?:请|需要|需)(?:人工|用户|您|老板)?(?:先)?(?:扫码登录|扫码|扫描二维码|手动登录|重新登录|完成登录|登录)|(?:卡在|等待)(?:人工)?(?:扫码|登录)|login\s+required|sign\s+in\s+required)",
+    ),
+    (
+        "approval",
+        r"(?:等待人工审批|需要人工审批|等待用户确认|等待批准|请(?:您|老板|用户)(?:确认|审批|批准)|waiting\s+for\s+(?:user|approval|confirmation))",
+    ),
+    (
+        "manual_action",
+        r"(?:(?:需要|需|等待|请)人工(?:介入|处理|操作)|请手动(?:操作|处理)|blocked\s*[:=]\s*true|\"blocked\"\s*:\s*true|\"status\"\s*:\s*\"blocked\")",
+    ),
+)
+
+# 常用模型静态兜底映射表（当 GetCascadeModelConfigData 不可用或未命中时使用）
+STATIC_MODEL_SPECS: Tuple[Dict[str, Any], ...] = (
+    {
+        "enum": "MODEL_PLACEHOLDER_M556",
+        "model_id": "gemini-helium-high",
+        "label": "Gemini Helium (High)",
+        "aliases": ("helium-high", "gemini-helium-high", "gemini-4-helium-high"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M559",
+        "model_id": "gemini-helium-xhigh",
+        "label": "Gemini Helium (XHigh)",
+        "aliases": ("helium-xhigh", "gemini-helium-xhigh", "gemini-4-helium-xhigh"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M557",
+        "model_id": "gemini-helium-medium",
+        "label": "Gemini Helium (Medium)",
+        "aliases": ("helium-medium", "gemini-helium-medium", "gemini-4-helium-medium"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M558",
+        "model_id": "gemini-helium-low",
+        "label": "Gemini Helium (Low)",
+        "aliases": ("helium-low", "gemini-helium-low", "gemini-4-helium-low"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M532",
+        "model_id": "gemini-4-neon-high",
+        "label": "Gemini Neon (High)",
+        "aliases": ("neon-high", "gemini-neon-high", "gemini-4-neon-high"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M535",
+        "model_id": "gemini-4-neon-xhigh",
+        "label": "Gemini Neon (XHigh)",
+        "aliases": ("neon-xhigh", "gemini-neon-xhigh", "gemini-4-neon-xhigh"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M533",
+        "model_id": "gemini-4-neon-medium",
+        "label": "Gemini Neon (Medium)",
+        "aliases": ("neon-medium", "gemini-neon-medium", "gemini-4-neon-medium"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M534",
+        "model_id": "gemini-4-neon-low",
+        "label": "Gemini Neon (Low)",
+        "aliases": ("neon-low", "gemini-neon-low", "gemini-4-neon-low"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M427",
+        "model_id": "gemini-4-carbon-high",
+        "label": "Gemini Carbon (High)",
+        "aliases": ("carbon-high", "gemini-carbon-high", "gemini-4-carbon-high"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M437",
+        "model_id": "gemini-4-carbon-medium",
+        "label": "Gemini Carbon (Medium)",
+        "aliases": ("carbon-medium", "gemini-carbon-medium", "gemini-4-carbon-medium"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M438",
+        "model_id": "gemini-4-carbon-low",
+        "label": "Gemini Carbon (Low)",
+        "aliases": ("carbon-low", "gemini-carbon-low", "gemini-4-carbon-low"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M525",
+        "model_id": "gemini-4-hydrogen-high",
+        "label": "Gemini Hydrogen (High)",
+        "aliases": ("hydrogen-high", "gemini-hydrogen-high", "gemini-4-hydrogen-high"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M528",
+        "model_id": "gemini-4-hydrogen-xhigh",
+        "label": "Gemini Hydrogen (XHigh)",
+        "aliases": ("hydrogen-xhigh", "gemini-hydrogen-xhigh", "gemini-4-hydrogen-xhigh"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M526",
+        "model_id": "gemini-4-hydrogen-medium",
+        "label": "Gemini Hydrogen (Medium)",
+        "aliases": ("hydrogen-medium", "gemini-hydrogen-medium", "gemini-4-hydrogen-medium"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M527",
+        "model_id": "gemini-4-hydrogen-low",
+        "label": "Gemini Hydrogen (Low)",
+        "aliases": ("hydrogen-low", "gemini-hydrogen-low", "gemini-4-hydrogen-low"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M537",
+        "model_id": "gemini-pro-orchestrator-neon",
+        "label": "Orchestrator (Neon)",
+        "aliases": ("orchestrator-neon", "gemini-pro-orchestrator-neon"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M667",
+        "model_id": "gemini-pro-orchestrator",
+        "label": "Orchestrator (Carbon)",
+        "aliases": ("orchestrator-carbon", "gemini-pro-orchestrator-carbon", "gemini-pro-orchestrator"),
+    },
 )
 
 BUILTIN_STATEFUL_TOOLS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -219,6 +349,56 @@ def is_pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def get_process_command_line(pid: int) -> Optional[str]:
+    """跨平台获取指定 PID 的命令行；无法查询时返回 None。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    if os.name == "nt":
+        ps_cmd = (
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; "
+            "if ($p -and $p.CommandLine) { [Console]::Write($p.CommandLine) }"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+            if proc.returncode == 0:
+                out = (proc.stdout or "").strip()
+                return out if out else None
+        except Exception:
+            pass
+        return None
+    proc_cmdline = f"/proc/{pid}/cmdline"
+    if os.path.isfile(proc_cmdline):
+        try:
+            with open(proc_cmdline, "rb") as fh:
+                raw = fh.read()
+            text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            return text if text else None
+        except OSError:
+            pass
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "args="],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+        )
+        if proc.returncode == 0:
+            out = (proc.stdout or "").strip()
+            return out if out else None
+    except Exception:
+        pass
+    return None
 
 
 def normalize_repo_path(path: str) -> str:
@@ -711,6 +891,164 @@ def build_cascade_message_config(
             "conversationHistoryConfig": {},
         }
 
+    return custom_agent_spec, cascade_config
+
+
+def _normalize_model_key(raw: str) -> str:
+    """忽略大小写、空格、括号与分隔符，生成用于模型匹配的规范键。"""
+    return re.sub(r"[^a-z0-9]+", "", str(raw or "").strip().lower())
+
+
+def _model_short_alias_keys(model_id: str, label: str) -> List[str]:
+    """为动态模型项派生短别名（如 Gemini Neon (High) -> neonhigh）。"""
+    keys: List[str] = []
+    for raw in (model_id, label):
+        nk = _normalize_model_key(raw)
+        if not nk:
+            continue
+        keys.append(nk)
+        for prefix in ("gemini4", "geminipro", "gemini"):
+            if nk.startswith(prefix) and len(nk) > len(prefix):
+                keys.append(nk[len(prefix):])
+    return keys
+
+
+def resolve_worker_model_spec(
+    raw_model: Optional[str] = None,
+    profile: Optional[Dict[str, Any]] = None,
+    model_configs: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """解析员工模型配置：inherit 或精确单模型枚举/ID/标签，无法识别时抛 ValueError 拒绝盲发。"""
+    candidate = str(raw_model or "").strip()
+    if not candidate and isinstance(profile, dict):
+        candidate = str(profile.get("default_worker_model") or "").strip()
+    if not candidate:
+        candidate = DEFAULT_WORKER_MODEL
+
+    if candidate.lower() == "inherit":
+        return {"mode": "inherit"}
+
+    norm_target = _normalize_model_key(candidate)
+    if not norm_target:
+        raise ValueError(f"无法识别的员工模型: {candidate!r}")
+
+    configs: Optional[List[Dict[str, Any]]] = model_configs
+    if configs is None:
+        resp = call_language_server_service("GetCascadeModelConfigData", {}, timeout=8)
+        if isinstance(resp, dict) and "error" not in resp and isinstance(resp.get("clientModelConfigs"), list):
+            configs = resp["clientModelConfigs"]
+        else:
+            configs = []
+
+    # 1) 优先动态匹配 GetCascadeModelConfigData
+    if configs:
+        # 第一轮：精确匹配 modelOrAlias.model / modelId / label
+        for entry in configs:
+            if not isinstance(entry, dict):
+                continue
+            moa = entry.get("modelOrAlias")
+            enum_val = str(moa.get("model") or "").strip() if isinstance(moa, dict) else ""
+            if not enum_val:
+                continue
+            mid = str(entry.get("modelId") or "").strip()
+            lbl = str(entry.get("label") or "").strip()
+            exact_keys = {_normalize_model_key(v) for v in (enum_val, mid, lbl) if v}
+            if norm_target in exact_keys:
+                return {
+                    "mode": "single",
+                    "enum": enum_val,
+                    "model_id": mid or candidate,
+                    "label": lbl or mid or enum_val,
+                }
+        # 第二轮：匹配派生短别名（如 helium-high / neon-high）
+        for entry in configs:
+            if not isinstance(entry, dict):
+                continue
+            moa = entry.get("modelOrAlias")
+            enum_val = str(moa.get("model") or "").strip() if isinstance(moa, dict) else ""
+            if not enum_val:
+                continue
+            mid = str(entry.get("modelId") or "").strip()
+            lbl = str(entry.get("label") or "").strip()
+            alias_keys = set(_model_short_alias_keys(mid, lbl))
+            if norm_target in alias_keys:
+                return {
+                    "mode": "single",
+                    "enum": enum_val,
+                    "model_id": mid or candidate,
+                    "label": lbl or mid or enum_val,
+                }
+
+    # 2) 动态不可用或未命中时回退静态兜底表
+    for spec in STATIC_MODEL_SPECS:
+        keys = {
+            _normalize_model_key(spec["enum"]),
+            _normalize_model_key(spec["model_id"]),
+            _normalize_model_key(spec["label"]),
+            *(_normalize_model_key(a) for a in spec.get("aliases") or ()),
+        }
+        if norm_target in keys:
+            return {
+                "mode": "single",
+                "enum": spec["enum"],
+                "model_id": spec["model_id"],
+                "label": spec["label"],
+            }
+
+    raise ValueError(f"无法识别的员工模型: {candidate}（请检查模型名、modelId、枚举，或使用 inherit 继承控制台）")
+
+
+def build_single_model_cascade_config(
+    model_enum: str,
+    base_source_cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """构造纯单模型直跑的 (customAgentSpec, cascadeConfig)，强制剥离双模型字段并安全复用非模型选项。"""
+    enum_val = str(model_enum or "").strip()
+    if not enum_val:
+        raise ValueError("model_enum 不能为空")
+
+    custom_agent_spec: Dict[str, Any] = {"surface": "AGENT_SURFACE_HUB"}
+    raw_spec = base_source_cfg.get("user_agent_spec") if isinstance(base_source_cfg, dict) else None
+    if isinstance(raw_spec, dict) and raw_spec:
+        spec_copy = copy.deepcopy(raw_spec)
+        builtin = spec_copy.get("builtinAgent")
+        if isinstance(builtin, dict):
+            default_agent = builtin.get("defaultAgent")
+            if isinstance(default_agent, dict):
+                default_agent.pop("planExecute", None)
+                if not default_agent:
+                    builtin.pop("defaultAgent", None)
+            if not builtin:
+                spec_copy.pop("builtinAgent", None)
+        spec_copy.setdefault("surface", "AGENT_SURFACE_HUB")
+        custom_agent_spec = spec_copy
+
+    planner_cfg: Dict[str, Any] = {}
+    executor_cfg: Dict[str, Any] = {"useCoreDirect": True}
+    history_cfg: Dict[str, Any] = {}
+
+    raw_user_cfg = base_source_cfg.get("user_config") if isinstance(base_source_cfg, dict) else None
+    if isinstance(raw_user_cfg, dict):
+        raw_pc = raw_user_cfg.get("plannerConfig")
+        if isinstance(raw_pc, dict):
+            for key in ("toolConfig", "useAiCredits", "supportsLatexRendering"):
+                if key in raw_pc and raw_pc[key] is not None:
+                    planner_cfg[key] = copy.deepcopy(raw_pc[key])
+        if isinstance(raw_user_cfg.get("executorConfig"), dict) and raw_user_cfg["executorConfig"]:
+            executor_cfg = copy.deepcopy(raw_user_cfg["executorConfig"])
+        if isinstance(raw_user_cfg.get("conversationHistoryConfig"), dict):
+            history_cfg = copy.deepcopy(raw_user_cfg["conversationHistoryConfig"])
+
+    # 强制移除双模型及请求模型字段，只设置实际生效的 planModel
+    planner_cfg.pop("planExecuteConfig", None)
+    planner_cfg.pop("requestedModel", None)
+    planner_cfg["planModel"] = enum_val
+
+    cascade_config: Dict[str, Any] = {
+        "plannerConfig": planner_cfg,
+        "executorConfig": executor_cfg,
+        "conversationHistoryConfig": history_cfg,
+    }
     return custom_agent_spec, cascade_config
 
 
@@ -1323,14 +1661,27 @@ def analyze_context_health(
     }
 
 
-def detect_blocking_signals(text: str) -> List[str]:
+def _strip_analysis_code_and_quotes(text: str) -> str:
+    """剥离代码块、行内代码、<plan> 块及引号内字面示例，降低评审报告误报。"""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<plan\b[^>]*>.*?</plan>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    cleaned = re.sub(r"```[\s\S]*?```", " ", cleaned)
+    cleaned = re.sub(r"`[^`\n]+`", " ", cleaned)
+    cleaned = re.sub(r"[“\"'「『][^”\"'」』\n]{1,40}[”\"'」』]", " ", cleaned)
+    return cleaned
+
+
+def detect_blocking_signals(text: str, strict_planner: bool = False) -> List[str]:
     if not text:
         return []
-    cleaned = clean_false_positive_text(text)
+    prepared = _strip_analysis_code_and_quotes(text) if strict_planner else text
+    cleaned = clean_false_positive_text(prepared)
     if not cleaned:
         return []
+    patterns = PLANNER_BLOCKING_PATTERNS if strict_planner else BLOCKING_SIGNAL_PATTERNS
     hits: List[str] = []
-    for label, pattern in BLOCKING_SIGNAL_PATTERNS:
+    for label, pattern in patterns:
         if re.search(pattern, cleaned, flags=re.IGNORECASE):
             hits.append(label)
     return hits
@@ -1347,11 +1698,63 @@ def detect_pending_user_interaction(events: List[Dict[str, Any]]) -> List[str]:
                 if isinstance(tc, dict) and str(tc.get("name") or "") == "ask_question":
                     signals.append("ask_question")
             reply = extract_reply_text(obj)
-            for sig in detect_blocking_signals(reply):
+            for sig in detect_blocking_signals(reply, strict_planner=True):
                 if sig not in signals:
                     signals.append(sig)
             break
     return signals
+
+
+READONLY_SHELL_WRITE_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    (
+        "shell_redirect_write",
+        r"(?:^|[^0-9&])>>?\s*(?!/dev/null\b|\$null\b|NUL\b|&\d)[^\s;|&]+",
+    ),
+    (
+        "powershell_file_write",
+        r"\b(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content)\b",
+    ),
+    (
+        "posix_file_write",
+        r"(?:^|[;&|]\s*)(?:rm|mv|cp|mkdir|rmdir|touch|chmod|chown|truncate|tee)\b|\b(?:sed|perl)\s+-i\b",
+    ),
+    (
+        "git_write_command",
+        r"\bgit\b(?:\s+-C\s+(?:\"[^\"]+\"|\S+))*\s+(?:add|commit|push|merge|rebase|reset|checkout|switch|restore|clean|rm|mv|cherry-pick|revert|stash(?:\s+(?:push|pop|apply|drop|clear))?|tag\s+-[adfs]|branch\s+-[dDmM]|worktree\s+(?:add|remove)|config\s+(?!--get|--list|-l\b))\b",
+    ),
+)
+
+
+def detect_readonly_shell_write_warnings(
+    events: List[Dict[str, Any]],
+    after_step: int = -1,
+) -> List[Dict[str, Any]]:
+    """启发式扫描只读员工本轮 run_command 中的明显写文件/删文件/Git写操作，提醒控制台复核。"""
+    warnings: List[Dict[str, Any]] = []
+    for obj in events:
+        step = obj.get("step_index")
+        if isinstance(step, int) and step <= after_step:
+            continue
+        if obj.get("type") != "PLANNER_RESPONSE":
+            continue
+        for tc in (obj.get("tool_calls") or []):
+            if not isinstance(tc, dict) or str(tc.get("name") or "") != "run_command":
+                continue
+            args = parse_tool_args(tc.get("args"))
+            cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
+            if not cmd:
+                continue
+            matched_reasons: List[str] = []
+            for label, pat in READONLY_SHELL_WRITE_PATTERNS:
+                if re.search(pat, cmd, flags=re.IGNORECASE):
+                    matched_reasons.append(label)
+            if matched_reasons:
+                warnings.append({
+                    "step_index": step if isinstance(step, int) else -1,
+                    "reasons": matched_reasons,
+                    "command_preview": truncate_text(re.sub(r"\s+", " ", cmd), 160, compact=True),
+                })
+    return warnings
 
 
 def extract_touched_files(events: List[Dict[str, Any]], after_step: int = -1) -> List[str]:
@@ -1526,20 +1929,16 @@ def analyze_watchdog(
         if sig not in blocking_signals:
             blocking_signals.append(sig)
 
-    waiting_subagent = False
-    last_invoke_step = -1
+    active_subagents = 0
     for obj in events:
-        step = obj.get("step_index")
         if obj.get("type") == "PLANNER_RESPONSE":
             for tc in (obj.get("tool_calls") or []):
                 if isinstance(tc, dict) and str(tc.get("name") or "") == "invoke_subagent":
-                    if isinstance(step, int):
-                        last_invoke_step = step
-        elif obj.get("type") == "SYSTEM_MESSAGE" and last_invoke_step >= 0:
-            if "[Message]" in str(obj.get("content") or "") and isinstance(step, int) and step > last_invoke_step:
-                last_invoke_step = -1
-    if last_invoke_step >= 0 and run_state == "RUN_STATE_RUNNING":
-        waiting_subagent = True
+                    active_subagents += 1
+        elif obj.get("type") == "SYSTEM_MESSAGE" and active_subagents > 0:
+            if "[Message]" in str(obj.get("content") or ""):
+                active_subagents = max(0, active_subagents - 1)
+    waiting_subagent = active_subagents > 0 and run_state == "RUN_STATE_RUNNING"
 
     stall_sec = max(1, stall_minutes) * 60
     dispatch_dt = parse_iso_datetime(dispatched_at)
@@ -1885,6 +2284,7 @@ def remove_git_worktree(repo_path: str, worktree_dir: str, force: bool = False) 
     rc, out, err = _run_git(repo_abs, args, timeout=30)
     if rc != 0:
         return {"ok": False, "error": f"移除 git worktree 失败: {err.strip() or out.strip()}"}
+    _run_git(repo_abs, ["worktree", "prune"], timeout=15)
     return {"ok": True, "worktree_path": wt_abs}
 
 
@@ -1930,7 +2330,7 @@ def run_git_audit(
         }
     repo_root = top_out.strip()
     _, branch_out, _ = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
-    _, status_out, _ = _run_git(repo_root, ["status", "--porcelain=v1", "-uall"])
+    _, status_out, _ = _run_git(repo_root, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"])
     _, stat_out, _ = _run_git(repo_root, ["diff", "--stat"])
     _, staged_stat_out, _ = _run_git(repo_root, ["diff", "--cached", "--stat"])
 
@@ -1948,6 +2348,8 @@ def run_git_audit(
         fpath = line[3:].strip()
         if " -> " in fpath:
             fpath = fpath.split(" -> ", 1)[1].strip()
+        if len(fpath) >= 2 and fpath[0] == '"' and fpath[-1] == '"':
+            fpath = fpath[1:-1]
         entry = {"status": code, "path": fpath}
         changed_files.append(entry)
         if raw_code == "??":
@@ -1979,6 +2381,41 @@ def run_git_audit(
 # ==============================================================================
 # 本地历史校准 & 只读增量自迭代体检（继承自 side-leader）
 # ==============================================================================
+
+
+def _atomic_write_json(target_path: str, data: Any, prefix: str = ".json_") -> str:
+    """跨平台原子写 JSON 文件（mkstemp + flush + fsync + os.replace）。"""
+    target_dir = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(target_dir, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    last_exc: Optional[Exception] = None
+    for attempt in range(6):
+        fd = -1
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=prefix, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target_path)
+            return target_path
+        except Exception as exc:
+            last_exc = exc
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if attempt < 5:
+                time.sleep(0.03 * (attempt + 1))
+    raise RuntimeError(f"原子写入 JSON 失败 ({target_path}): {last_exc}")
 
 
 def calibrate_from_local_history(
@@ -2069,7 +2506,24 @@ def calibrate_from_local_history(
         idx = min(len(churn_sorted) - 1, int(len(churn_sorted) * 0.9))
         normal_churn_p90 = max(5, churn_sorted[idx])
 
-    profile = {
+    profile_path = get_profile_path(app_data_dir)
+    existing_default_worker_model = ""
+    existing_stateful_tools: List[str] = []
+    if os.path.isfile(profile_path):
+        try:
+            with open(profile_path, "r", encoding="utf-8") as fh:
+                old_prof = json.load(fh)
+            if isinstance(old_prof, dict):
+                raw_dwm = old_prof.get("default_worker_model")
+                if isinstance(raw_dwm, str) and raw_dwm.strip():
+                    existing_default_worker_model = raw_dwm.strip()
+                raw_st = old_prof.get("stateful_tools")
+                if isinstance(raw_st, list):
+                    existing_stateful_tools = [str(x).strip() for x in raw_st if str(x).strip()]
+        except Exception:
+            pass
+
+    profile: Dict[str, Any] = {
         "schema_version": 1,
         "calibrated_at": now_iso(),
         "scanned_conversations": scanned,
@@ -2077,12 +2531,11 @@ def calibrate_from_local_history(
         "model_compaction_thresholds": model_thresholds,
         "normal_edit_churn_p90": normal_churn_p90,
         "stateful_tool_counts": stateful_counts,
-        "stateful_tools": [],
+        "stateful_tools": existing_stateful_tools,
     }
-    profile_path = get_profile_path(app_data_dir)
-    os.makedirs(os.path.dirname(profile_path), exist_ok=True)
-    with open(profile_path, "w", encoding="utf-8") as fh:
-        json.dump(profile, fh, ensure_ascii=False, indent=2)
+    if existing_default_worker_model:
+        profile["default_worker_model"] = existing_default_worker_model
+    _atomic_write_json(profile_path, profile, prefix=".profile_")
     return {"ok": True, "profile_path": profile_path, "profile": profile}
 
 
@@ -2103,10 +2556,14 @@ def _load_evolve_state(app_data_dir: str) -> Dict[str, Any]:
 
 def _save_evolve_state(app_data_dir: str, state: Dict[str, Any]) -> str:
     fp = get_evolve_state_path(app_data_dir)
-    os.makedirs(os.path.dirname(fp), exist_ok=True)
-    with open(fp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False, indent=2)
-    return fp
+    return _atomic_write_json(fp, state, prefix=".evolve_")
+
+
+EVOLVE_CORRECTION_PATTERN = re.compile(
+    r"(?:不对|搞错了|弄错了|做错了|说错了|改错了|别这样|不要这样|漏改了|漏了|重新做|回错了|发错了|回错|发错|误报了|误报|没改对)"
+)
+EVOLVE_ALERT_HEADERS: Tuple[str, ...] = ("[未唤醒告警]", "[阻塞/需人工]", "[启动报错]")
+EVOLVE_STATE_FAULT_DIAGNOSES: Tuple[str, ...] = ("IDLE_NOT_AWAKENED", "STARTUP_ERROR", "STALLED_OR_BLOCKED")
 
 
 def analyze_console_evolve(
@@ -2121,10 +2578,11 @@ def analyze_console_evolve(
     evo_state = _load_evolve_state(app_data_dir)
     reviewed_ids = set(str(x) for x in evo_state.get("reviewed_conversation_ids") or [])
 
-    # 收集账本内登记的全部控制台/员工对话 ID
+    # 收集账本内登记的全部控制台/员工对话 ID 与真实故障员工记录
     registered_roles: Dict[str, str] = {}
+    state_fault_workers: List[Dict[str, str]] = []
     st = load_state(state_dir)
-    for _, comp in (st.get("companies") or {}).items():
+    for comp_id, comp in (st.get("companies") or {}).items():
         if not isinstance(comp, dict):
             continue
         ceo_id = str(comp.get("ceo_conversation_id") or "")
@@ -2133,7 +2591,7 @@ def analyze_console_evolve(
         for h in (comp.get("ceo_history") or []):
             if isinstance(h, dict) and h.get("conversation_id"):
                 registered_roles[str(h["conversation_id"])] = "console"
-        for _, w in (comp.get("workers") or {}).items():
+        for wid, w in (comp.get("workers") or {}).items():
             if not isinstance(w, dict):
                 continue
             wcid = str(w.get("conversation_id") or "")
@@ -2142,6 +2600,20 @@ def analyze_console_evolve(
             for wh in (w.get("history") or []):
                 if isinstance(wh, dict) and wh.get("conversation_id"):
                     registered_roles[str(wh["conversation_id"])] = "worker"
+            w_status = str(w.get("status") or "")
+            w_diag = str(w.get("last_diagnosis") or "")
+            if w_status == "blocked" or w_diag in EVOLVE_STATE_FAULT_DIAGNOSES:
+                fault_id = wcid or f"state:{comp_id}:{wid}"
+                detail_parts = [f"项目={comp_id}", f"员工={wid}", f"状态={w_status or 'unknown'}"]
+                if w_diag:
+                    detail_parts.append(f"诊断={w_diag}")
+                if w.get("last_startup_error"):
+                    detail_parts.append(f"启动报错={truncate_text(str(w['last_startup_error']), 80, compact=True)}")
+                state_fault_workers.append({
+                    "conversation_id": fault_id,
+                    "role": "worker",
+                    "detail": " | ".join(detail_parts),
+                })
 
     candidates: List[Tuple[float, str, str, str]] = []
     if os.path.isdir(brain_root):
@@ -2190,9 +2662,9 @@ def analyze_console_evolve(
         "tool_friction": [],
     }
     jargon_words = ("RUN_STATE_IDLE", "RUN_STATE_RUNNING", "StartCascade", "SendUserCascadeMessage", "IDLE_NOT_AWAKENED")
-    correction_words = ("不对", "错了", "不要", "别", "重新做", "漏了", "没改", "误报")
 
     scanned_ids: List[str] = []
+    blocking_recorded_cids = set()
     profile = load_profile(app_data_dir)
     for _, cid, t_path, role in selected:
         events, _ = load_transcript(t_path)
@@ -2211,15 +2683,33 @@ def analyze_console_evolve(
                 "detail": f"非0退出={health['nonzero_exit_count_recent']}, 错误消息={health['error_message_count_recent']}",
             })
 
+        seen_first_user_input = False
         for obj in events:
             ev_type = obj.get("type")
             content = str(obj.get("content") or "")
-            if ev_type == "USER_INPUT" and any(w in content for w in correction_words):
-                signals["user_corrections"].append({
-                    "conversation_id": cid,
-                    "role": role,
-                    "detail": truncate_text(content.replace("\n", " "), 100, compact=True),
-                })
+            if ev_type == "USER_INPUT":
+                is_first_ui = not seen_first_user_input
+                seen_first_user_input = True
+                is_ticket_or_system = (
+                    (is_first_ui and any(m in content for m in WORKER_TICKET_MARKERS))
+                    or any(m in content for m in WORKER_TICKET_MARKERS)
+                    or any(m in content for m in CONSOLE_SESSION_MARKERS)
+                )
+                # 战报通过 SendUserCascadeMessage 投递给控制台时也可能是 USER_INPUT
+                stripped_content = re.sub(r"<plan\b[^>]*>.*?</plan>", "", content, flags=re.IGNORECASE | re.DOTALL)
+                if any(h in stripped_content for h in EVOLVE_ALERT_HEADERS):
+                    signals["blocking_or_unawakened"].append({
+                        "conversation_id": cid,
+                        "role": role,
+                        "detail": truncate_text(stripped_content.replace("\n", " "), 120, compact=True),
+                    })
+                    blocking_recorded_cids.add(cid)
+                if not is_ticket_or_system and EVOLVE_CORRECTION_PATTERN.search(content):
+                    signals["user_corrections"].append({
+                        "conversation_id": cid,
+                        "role": role,
+                        "detail": truncate_text(content.replace("\n", " "), 100, compact=True),
+                    })
             elif ev_type == "PLANNER_RESPONSE" and role == "console":
                 hit_jargon = [jw for jw in jargon_words if jw in content]
                 if hit_jargon:
@@ -2228,12 +2718,27 @@ def analyze_console_evolve(
                         "role": role,
                         "detail": f"对外回复疑似出现内部术语: {', '.join(hit_jargon)}",
                     })
-            elif ev_type == "SYSTEM_MESSAGE" and ("未唤醒" in content or "阻塞" in content):
-                signals["blocking_or_unawakened"].append({
-                    "conversation_id": cid,
-                    "role": role,
-                    "detail": truncate_text(content.replace("\n", " "), 100, compact=True),
-                })
+            elif ev_type == "SYSTEM_MESSAGE":
+                stripped_content = re.sub(r"<plan\b[^>]*>.*?</plan>", "", content, flags=re.IGNORECASE | re.DOTALL)
+                if any(h in stripped_content for h in EVOLVE_ALERT_HEADERS):
+                    signals["blocking_or_unawakened"].append({
+                        "conversation_id": cid,
+                        "role": role,
+                        "detail": truncate_text(stripped_content.replace("\n", " "), 120, compact=True),
+                    })
+                    blocking_recorded_cids.add(cid)
+
+    # 补采 state.json 中真实处于 blocked / 未唤醒 / 启动报错的员工（即使尚无 transcript 文件）
+    for fault in state_fault_workers:
+        fcid = fault["conversation_id"]
+        if not include_all and fcid in reviewed_ids:
+            continue
+        if fcid in blocking_recorded_cids:
+            continue
+        signals["blocking_or_unawakened"].append(fault)
+        blocking_recorded_cids.add(fcid)
+        if fcid not in scanned_ids:
+            scanned_ids.append(fcid)
 
     if mark_reviewed and scanned_ids:
         merged = sorted(reviewed_ids.union(scanned_ids))
@@ -2247,7 +2752,8 @@ def analyze_console_evolve(
         "marked_reviewed": bool(mark_reviewed and scanned_ids),
         "scanned_count": len(scanned_ids),
         "console_count": sum(1 for _, _, _, r in selected if r == "console"),
-        "worker_count": sum(1 for _, _, _, r in selected if r == "worker"),
+        "worker_count": sum(1 for _, _, _, r in selected if r == "worker")
+        + sum(1 for f in state_fault_workers if f["conversation_id"] in scanned_ids and all(s[1] != f["conversation_id"] for s in selected)),
         "skipped_reviewed_count": skipped_reviewed,
         "signal_counts": {k: len(v) for k, v in signals.items()},
         "signals": {k: v[:10] for k, v in signals.items()},

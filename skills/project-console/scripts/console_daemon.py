@@ -18,6 +18,25 @@ if SCRIPT_DIR not in sys.path:
 import console_core as core  # noqa: E402
 
 
+MAX_CONSECUTIVE_RPC_FAILURES = 5
+FATAL_RPC_ERROR_MARKERS = (
+    "http 401",
+    "http 403",
+    "connectionrefusederror",
+    "connection refused",
+    "winerror 10061",
+    "actively refused",
+    "missing antigravity_ls_address",
+)
+
+
+def _is_fatal_rpc_error(err: str) -> bool:
+    low = str(err or "").strip().lower()
+    if not low:
+        return False
+    return any(m in low for m in FATAL_RPC_ERROR_MARKERS)
+
+
 def _append_log(log_path: str, message: str) -> None:
     try:
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
@@ -100,6 +119,8 @@ def run_poll_cycle(
     worker_updates: Dict[str, Dict[str, Any]] = {}
     new_events_to_add: List[Dict[str, Any]] = []
     working_count = 0
+    rpc_calls_made = 0
+    rpc_fatal_errors: List[str] = []
 
     for wid, w_raw in workers_snapshot.items():
         if not isinstance(w_raw, dict):
@@ -168,6 +189,10 @@ def run_poll_cycle(
             continue
 
         rpc_data = core.fetch_conversation_state(conv_id)
+        rpc_calls_made += 1
+        rpc_err = str(rpc_data.get("error") or "") if isinstance(rpc_data, dict) else ""
+        if _is_fatal_rpc_error(rpc_err):
+            rpc_fatal_errors.append(rpc_err)
         run_state = core.extract_run_state(rpc_data)
         t_path = core.find_transcript_path(eff_brain, conv_id)
         events, max_step = core.load_transcript(t_path)
@@ -425,6 +450,10 @@ def run_poll_cycle(
 
     if events_to_send and ceo_conv_id:
         ceo_rpc = core.fetch_conversation_state(ceo_conv_id)
+        rpc_calls_made += 1
+        ceo_rpc_err = str(ceo_rpc.get("error") or "") if isinstance(ceo_rpc, dict) else ""
+        if _is_fatal_rpc_error(ceo_rpc_err):
+            rpc_fatal_errors.append(ceo_rpc_err)
         ceo_run_state = core.extract_run_state(ceo_rpc)
         if ceo_run_state == "RUN_STATE_IDLE":
             custom_agent_spec = None
@@ -469,9 +498,17 @@ def run_poll_cycle(
                 _, pending_count_after = core.update_state(state_dir, _prune_sent)
             else:
                 delivery_error = str(send_res.get("error") or "send failed")
+                if _is_fatal_rpc_error(delivery_error):
+                    rpc_fatal_errors.append(delivery_error)
                 _append_log(log_path, f"战报投递失败：{delivery_error}")
         else:
             delivery_deferred = True
+
+    rpc_fatal_error = ""
+    if rpc_fatal_errors and (rpc_calls_made == 0 or len(rpc_fatal_errors) >= rpc_calls_made):
+        rpc_fatal_error = rpc_fatal_errors[0]
+    elif delivery_error and _is_fatal_rpc_error(delivery_error):
+        rpc_fatal_error = delivery_error
 
     return {
         "ok": True,
@@ -483,6 +520,7 @@ def run_poll_cycle(
         "delivered": delivered,
         "delivery_deferred": delivery_deferred,
         "delivery_error": delivery_error,
+        "rpc_fatal_error": rpc_fatal_error,
     }
 
 
@@ -544,6 +582,7 @@ def main() -> int:
 
     idle_since: Optional[float] = None
     cycle = 0
+    consecutive_rpc_failures = 0
     interval = max(5, int(args.interval))
     idle_exit_sec = max(1, int(args.idle_exit_minutes)) * 60
 
@@ -560,6 +599,21 @@ def main() -> int:
                 if not res.get("ok"):
                     _append_log(log_path, f"巡检返回异常: {res.get('error')}")
                     break
+                rpc_fatal = str(res.get("rpc_fatal_error") or "").strip()
+                if rpc_fatal:
+                    consecutive_rpc_failures += 1
+                    _append_log(
+                        log_path,
+                        f"cycle={cycle} RPC 连接/鉴权失败 ({consecutive_rpc_failures}/{MAX_CONSECUTIVE_RPC_FAILURES}): {rpc_fatal}",
+                    )
+                    if consecutive_rpc_failures >= MAX_CONSECUTIVE_RPC_FAILURES:
+                        _append_log(
+                            log_path,
+                            f"连续 {consecutive_rpc_failures} 次 RPC 连接拒绝或鉴权失败（宿主可能已重启导致端口/Token 变更），守护进程自动优雅退出并清理 PID 文件。",
+                        )
+                        break
+                else:
+                    consecutive_rpc_failures = 0
                 if res.get("new_events") or res.get("delivered") or res.get("delivery_error"):
                     _append_log(
                         log_path,
