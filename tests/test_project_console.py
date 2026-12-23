@@ -1661,6 +1661,18 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertIn("连续 5 次 RPC 连接拒绝或鉴权失败", log_txt)
         self.assertIn("自动优雅退出", log_txt)
 
+    def test_rules_forbid_console_subagent_bypass(self) -> None:
+        agents_path = os.path.join(PLUGIN_ROOT, "rules", "AGENTS.md")
+        skill_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "SKILL.md")
+        for path in (agents_path, skill_path):
+            with open(path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIn("invoke_subagent", content, path)
+            self.assertIn("swarm", content, path)
+            self.assertIn("绕开", content, path)
+            self.assertIn("正式派单", content, path)
+            self.assertIn("--model", content, path)
+
 
 if __name__ == "__main__":
     unittest.main()
