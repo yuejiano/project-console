@@ -111,68 +111,117 @@ def _ensure_company(state_dir: str, company_id: Optional[str]):
 
 def cmd_init(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
-    state = core.load_state(state_dir)
     ceo_conv_id = (args.ceo_id or core.get_current_conversation_id()).strip()
     workspace_dir = os.path.abspath(args.workspace or os.getcwd())
+    ws_norm = core.normalize_repo_path(workspace_dir)
     company_name = (args.name or os.path.basename(workspace_dir) or "project").strip()
-    company_id = core.slugify_id(args.company_id or company_name, fallback="project")
+    explicit_cid = (args.company_id or "").strip()
+    base_id = core.slugify_id(explicit_cid or company_name, fallback="project", hash_source=workspace_dir)
 
     src_cfg = core.extract_source_execution_config(ceo_conv_id) if ceo_conv_id else {}
     ws_uris = src_cfg.get("workspace_uris") or [core.path_to_file_uri(workspace_dir)]
     project_id = str(args.project_id or src_cfg.get("project_id") or core.get_current_project_id())
     environment_id = str(src_cfg.get("environment_id") or "")
 
-    comp_dir = core.get_company_dir(state_dir, company_id)
-    os.makedirs(comp_dir, exist_ok=True)
-    constraints_path = core.get_constraints_path(state_dir, company_id)
-    if not os.path.isfile(constraints_path):
-        with open(constraints_path, "w", encoding="utf-8") as fh:
-            fh.write(
-                f"# {company_name} 全局红线账本\n\n"
-                "## 1. 硬性红线（绝不可违背）\n"
-                "- 记录所有角色必须遵守的硬性业务约束、接口契约与禁止事项。\n\n"
-                "## 2. 保留约束与已定结论（严禁矫枉过正）\n"
-                "- 调整策略时不得擅自丢弃已确定的目标与范围。\n\n"
-                "## 3. 已踩坑与证伪路径（严禁重蹈覆辙）\n"
-                "- 员工轮岗或控制台交班时自动继承本账本。\n"
-            )
+    def _apply_init(st: Dict[str, Any]) -> Dict[str, Any]:
+        companies = st.setdefault("companies", {})
+        resolved_id = base_id
+        existing = companies.get(resolved_id)
+        # 未显式指定 --company-id 且派生 ID 未命中时，按标准化工作区路径反查既有老项目，防止中文老项目分裂出第二份账本
+        if not explicit_cid and not isinstance(existing, dict):
+            for cid_key, c_val in companies.items():
+                if not isinstance(c_val, dict):
+                    continue
+                c_ws = core.normalize_repo_path(str(c_val.get("workspace_dir") or ""))
+                if c_ws and c_ws == ws_norm:
+                    resolved_id = cid_key
+                    existing = c_val
+                    break
+        if isinstance(existing, dict):
+            existing_ws = core.normalize_repo_path(str(existing.get("workspace_dir") or ""))
+            if existing_ws and existing_ws != ws_norm:
+                if explicit_cid:
+                    return {
+                        "conflict": True,
+                        "error": (
+                            f"项目 ID `{resolved_id}` 已被其他工作区占用（{existing.get('workspace_dir')}），"
+                            f"拒绝覆盖为 {workspace_dir}。请更换 --company-id。"
+                        ),
+                    }
+                short_h = core.stable_short_hash(ws_norm, 6)
+                candidate = f"{resolved_id[:33]}-{short_h}"
+                suffix = 2
+                while isinstance(companies.get(candidate), dict):
+                    cand_ws = core.normalize_repo_path(str(companies[candidate].get("workspace_dir") or ""))
+                    if cand_ws == ws_norm:
+                        break
+                    candidate = f"{resolved_id[:30]}-{short_h}-{suffix}"
+                    suffix += 1
+                resolved_id = candidate
+                existing = companies.get(resolved_id)
 
-    existing = state["companies"].get(company_id) if isinstance(state["companies"], dict) else None
-    if isinstance(existing, dict):
-        ceo_gen = int(existing.get("ceo_generation", 1))
-        existing["name"] = company_name
-        existing["workspace_dir"] = workspace_dir
-        existing["workspace_uris"] = ws_uris
-        existing["project_id"] = project_id
-        existing["environment_id"] = environment_id
-        if ceo_conv_id:
-            existing["ceo_conversation_id"] = ceo_conv_id
-        existing["constraints_path"] = constraints_path
-        existing["updated_at"] = core.now_iso()
-        company = existing
-    else:
-        ceo_gen = 1
-        company = {
-            "company_id": company_id,
-            "name": company_name,
-            "workspace_dir": workspace_dir,
-            "workspace_uris": ws_uris,
-            "project_id": project_id,
-            "environment_id": environment_id,
-            "ceo_conversation_id": ceo_conv_id,
-            "ceo_generation": ceo_gen,
-            "ceo_history": [],
+        comp_dir = core.get_company_dir(state_dir, resolved_id)
+        os.makedirs(comp_dir, exist_ok=True)
+        constraints_path = core.get_constraints_path(state_dir, resolved_id)
+        if not os.path.isfile(constraints_path):
+            with open(constraints_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"# {company_name} 全局红线账本\n\n"
+                    "## 1. 硬性红线（绝不可违背）\n"
+                    "- 记录所有角色必须遵守的硬性业务约束、接口契约与禁止事项。\n\n"
+                    "## 2. 保留约束与已定结论（严禁矫枉过正）\n"
+                    "- 调整策略时不得擅自丢弃已确定的目标与范围。\n\n"
+                    "## 3. 已踩坑与证伪路径（严禁重蹈覆辙）\n"
+                    "- 员工轮岗或控制台交班时自动继承本账本。\n"
+                )
+
+        if isinstance(existing, dict):
+            ceo_gen = int(existing.get("ceo_generation", 1))
+            existing["name"] = company_name
+            existing["workspace_dir"] = workspace_dir
+            existing["workspace_uris"] = ws_uris
+            existing["project_id"] = project_id
+            existing["environment_id"] = environment_id
+            if ceo_conv_id:
+                existing["ceo_conversation_id"] = ceo_conv_id
+            existing["constraints_path"] = constraints_path
+            existing["updated_at"] = core.now_iso()
+        else:
+            ceo_gen = 1
+            companies[resolved_id] = {
+                "company_id": resolved_id,
+                "name": company_name,
+                "workspace_dir": workspace_dir,
+                "workspace_uris": ws_uris,
+                "project_id": project_id,
+                "environment_id": environment_id,
+                "ceo_conversation_id": ceo_conv_id,
+                "ceo_generation": ceo_gen,
+                "ceo_history": [],
+                "constraints_path": constraints_path,
+                "write_locks": {},
+                "workers": {},
+                "pending_events": [],
+                "created_at": core.now_iso(),
+                "updated_at": core.now_iso(),
+            }
+        st["active_company_id"] = resolved_id
+        return {
+            "conflict": False,
+            "company_id": resolved_id,
+            "ceo_gen": ceo_gen,
             "constraints_path": constraints_path,
-            "write_locks": {},
-            "workers": {},
-            "pending_events": [],
-            "created_at": core.now_iso(),
-            "updated_at": core.now_iso(),
         }
-        state["companies"][company_id] = company
 
-    state["active_company_id"] = company_id
-    state_path = core.save_state(state_dir, state)
+    _, init_res = core.update_state(state_dir, _apply_init)
+    if init_res.get("conflict"):
+        _print_output({"ok": False, "error": init_res["error"]}, args.json)
+        return 1
+
+    company_id = str(init_res["company_id"])
+    ceo_gen = int(init_res["ceo_gen"])
+    constraints_path = str(init_res["constraints_path"])
+    state_path = core.get_state_path(state_dir)
 
     pin_res: Optional[Dict[str, Any]] = None
     if args.pin and ceo_conv_id:
@@ -247,6 +296,7 @@ def cmd_board(args: argparse.Namespace) -> int:
             baseline_step=int(w.get("baseline_step", -1)),
             conv_dir=w_dir,
             dispatched_at=str(w.get("dispatched_at") or ""),
+            conv_id=w_cid,
         )
         wh = core.analyze_context_health(w_events, w_dir, app_data, profile=profile)
         worker_summaries.append({
@@ -261,6 +311,7 @@ def cmd_board(args: argparse.Namespace) -> int:
             "branch": w.get("branch") or "",
             "run_state": w_run_state,
             "diagnosis": wd["diagnosis"],
+            "startup_error": wd.get("startup_error", ""),
             "blocking_signals": wd["blocking_signals"],
             "max_step": wd["max_step"],
             "context_usage_pct": wh["context_usage_pct"],
@@ -314,6 +365,8 @@ def cmd_board(args: argparse.Namespace) -> int:
                 f"  - `{ws['worker_id']}` ({ws['display_role']}, {ws['mode']}, #{ws['generation']}) | "
                 f"状态={ws['status']} | 诊断={ws['diagnosis']} | 水位={ws['context_usage_pct']}%/{ws['health_level']}{rot_flag}{blk_flag}{sf_flag}"
             )
+            if ws.get("startup_error"):
+                lines.append(f"    启动报错：{ws['startup_error']}")
             if ws["task_title"]:
                 lines.append(f"    任务：{ws['task_title']}")
             if ws["latest_reply_preview"]:
@@ -325,14 +378,13 @@ def cmd_board(args: argparse.Namespace) -> int:
 
 def cmd_hire(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
-    state, cid, comp = _ensure_company(state_dir, args.company_id)
+    _, cid, comp = _ensure_company(state_dir, args.company_id)
     if not comp:
         _print_output({"ok": False, "error": "未找到活跃项目，请先运行 init"}, args.json)
         return 1
 
     worker_id = core.slugify_id(args.worker_id, fallback="worker")
-    workers = comp.setdefault("workers", {})
-    existing = workers.get(worker_id)
+    existing = (comp.get("workers") or {}).get(worker_id)
     if isinstance(existing, dict) and existing.get("status") != "archived" and not args.replace:
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker"}, args.json)
         return 1
@@ -350,7 +402,16 @@ def cmd_hire(args: argparse.Namespace) -> int:
 
     lock_acquired = False
     if mode == "write-shared":
-        ok_lock, lock_msg = core.acquire_write_lock(comp, repo_dir, worker_id)
+        def _reserve_lock(st: Dict[str, Any]) -> Tuple[bool, str]:
+            c_obj = (st.get("companies") or {}).get(cid)
+            if not isinstance(c_obj, dict):
+                return False, f"项目不存在: {cid}"
+            ex = (c_obj.get("workers") or {}).get(worker_id)
+            if isinstance(ex, dict) and ex.get("status") != "archived" and not args.replace:
+                return False, f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker"
+            return core.acquire_write_lock(c_obj, repo_dir, worker_id)
+
+        _, (ok_lock, lock_msg) = core.update_state(state_dir, _reserve_lock)
         if not ok_lock:
             _print_output({"ok": False, "error": lock_msg}, args.json)
             return 1
@@ -387,11 +448,18 @@ def cmd_hire(args: argparse.Namespace) -> int:
     custom_agent_spec = None
     cascade_config = None
     plan_execute = False
+    fallback_model = "pro"
     if args.model_from_ceo and ceo_id:
         ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
         src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
         plan_execute = bool(src_cfg.get("plan_execute"))
+        fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
         custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+        if plan_execute and not cascade_config:
+            cascade_config = {
+                "plannerConfig": {"planModel": fallback_model},
+                "conversationHistoryConfig": {},
+            }
 
     ws_uris = [core.path_to_file_uri(work_dir)] if mode == "worktree" else (comp.get("workspace_uris") or [core.path_to_file_uri(work_dir)])
     create_res = core.create_conversation_and_send(
@@ -405,10 +473,15 @@ def cmd_hire(args: argparse.Namespace) -> int:
         custom_agent_spec=custom_agent_spec,
         cascade_config=cascade_config,
         pinned=False,
+        fallback_model=fallback_model,
     )
     if not create_res.get("ok"):
         if lock_acquired:
-            core.release_write_lock(comp, repo_dir, worker_id)
+            def _rollback_lock(st: Dict[str, Any]) -> None:
+                c_obj = (st.get("companies") or {}).get(cid)
+                if isinstance(c_obj, dict):
+                    core.release_write_lock(c_obj, repo_dir, worker_id)
+            core.update_state(state_dir, _rollback_lock)
         if worktree_path:
             core.remove_git_worktree(repo_dir, worktree_path, force=True)
         _print_output({"ok": False, "error": create_res.get("error", "创建员工对话失败"), "detail": create_res.get("detail", "")}, args.json)
@@ -416,7 +489,7 @@ def cmd_hire(args: argparse.Namespace) -> int:
 
     new_conv_id = create_res["new_conversation_id"]
     now_str = core.now_iso()
-    workers[worker_id] = {
+    new_worker_entry = {
         "worker_id": worker_id,
         "role": args.role,
         "display_role": display_role,
@@ -440,9 +513,15 @@ def cmd_hire(args: argparse.Namespace) -> int:
         "created_at": now_str,
         "updated_at": now_str,
     }
-    comp["updated_at"] = now_str
-    state["companies"][cid] = comp
-    core.save_state(state_dir, state)
+
+    def _commit_hire(st: Dict[str, Any]) -> None:
+        c_obj = st.setdefault("companies", {}).get(cid)
+        if not isinstance(c_obj, dict):
+            raise core.CompanyNotFoundError(f"项目不存在: {cid}")
+        c_obj.setdefault("workers", {})[worker_id] = new_worker_entry
+        c_obj["updated_at"] = now_str
+
+    core.update_state(state_dir, _commit_hire)
 
     out = {
         "ok": True,
@@ -467,7 +546,7 @@ def cmd_hire(args: argparse.Namespace) -> int:
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
-    state, cid, comp = _ensure_company(state_dir, args.company_id)
+    _, cid, comp = _ensure_company(state_dir, args.company_id)
     if not comp:
         _print_output({"ok": False, "error": "未找到活跃项目"}, args.json)
         return 1
@@ -477,6 +556,20 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if not isinstance(w, dict) or w.get("status") == "archived":
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 不存在或已归档"}, args.json)
         return 1
+
+    current_rework = int(w.get("rework_round", 0))
+    if args.rework and current_rework >= 3 and not args.force:
+        _print_output({
+            "ok": False,
+            "rework_limit_reached": True,
+            "rework_round": current_rework,
+            "max_rework_rounds": 3,
+            "error": (
+                f"员工 `{worker_id}` 已达到返工上限（{current_rework}/3 轮），已硬拦截。"
+                "请停下来向老板汇报卡点与建议，或由老板确认后显式加 --force 强制打回。"
+            ),
+        }, args.json)
+        return 2
 
     conv_id = str(w.get("conversation_id") or "")
     t_path = core.find_transcript_path(core.get_brain_root(), conv_id)
@@ -497,14 +590,37 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 2
 
     mode = str(w.get("mode") or "readonly")
+    repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
+    lock_newly_acquired = False
+
+    def _rollback_disp_lock() -> None:
+        if not lock_newly_acquired:
+            return
+        def _rel(st: Dict[str, Any]) -> None:
+            c_obj = (st.get("companies") or {}).get(cid)
+            if isinstance(c_obj, dict):
+                core.release_write_lock(c_obj, repo_dir, worker_id)
+        core.update_state(state_dir, _rel)
+
     if mode == "write-shared":
-        ok_lock, lock_msg = core.acquire_write_lock(comp, str(w.get("repo_dir") or comp.get("workspace_dir")), worker_id)
+        def _acquire_disp_lock(st: Dict[str, Any]) -> Tuple[bool, str, bool]:
+            c_obj = (st.get("companies") or {}).get(cid)
+            if not isinstance(c_obj, dict):
+                return False, f"项目不存在: {cid}", False
+            norm_repo = core.normalize_repo_path(repo_dir)
+            prev_lock = (c_obj.get("write_locks") or {}).get(norm_repo)
+            already_held_by_self = isinstance(prev_lock, dict) and str(prev_lock.get("worker_id") or "") == worker_id
+            ok_l, msg_l = core.acquire_write_lock(c_obj, repo_dir, worker_id)
+            return ok_l, msg_l, bool(ok_l and not already_held_by_self)
+
+        _, (ok_lock, lock_msg, lock_newly_acquired) = core.update_state(state_dir, _acquire_disp_lock)
         if not ok_lock:
             _print_output({"ok": False, "error": lock_msg}, args.json)
             return 1
 
     prompt_body = _read_text_arg(args.prompt, args.prompt_file, "派单内容")
     if not prompt_body.strip():
+        _rollback_disp_lock()
         _print_output({"ok": False, "error": "必须提供 --prompt 或 --prompt-file"}, args.json)
         return 1
 
@@ -522,25 +638,56 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         is_followup=True,
     )
 
-    send_res = core.send_message_to_conversation(conv_id, ticket)
+    custom_agent_spec = None
+    cascade_config = None
+    src_cfg = core.extract_source_execution_config(conv_id, events) if conv_id else {}
+    if not core._has_effective_execution_config(src_cfg):
+        ceo_id = str(comp.get("ceo_conversation_id") or "")
+        if ceo_id:
+            ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+            src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+    if core._has_effective_execution_config(src_cfg):
+        custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+
+    try:
+        send_res = core.send_message_to_conversation(
+            conv_id,
+            ticket,
+            custom_agent_spec=custom_agent_spec,
+            cascade_config=cascade_config,
+        )
+    except Exception:
+        _rollback_disp_lock()
+        raise
     if not send_res.get("ok"):
+        _rollback_disp_lock()
         _print_output({"ok": False, "error": send_res.get("error", "派单失败"), "detail": send_res.get("detail", "")}, args.json)
         return 1
 
     now_str = core.now_iso()
-    w["task_title"] = task_title
-    w["status"] = "working"
-    w["baseline_step"] = max_step
-    w["dispatched_at"] = now_str
-    w["last_notified_step"] = None
-    w["last_notified_state"] = ""
-    if args.rework:
-        w["rework_round"] = int(w.get("rework_round", 0)) + 1
-    w.pop("last_report", None)
-    w["updated_at"] = now_str
-    comp["updated_at"] = now_str
-    state["companies"][cid] = comp
-    core.save_state(state_dir, state)
+
+    def _commit_dispatch(st: Dict[str, Any]) -> int:
+        c_obj = (st.get("companies") or {}).get(cid)
+        if not isinstance(c_obj, dict):
+            raise core.CompanyNotFoundError(f"项目不存在: {cid}")
+        cur_w = (c_obj.get("workers") or {}).get(worker_id)
+        if not isinstance(cur_w, dict):
+            raise ValueError(f"员工 `{worker_id}` 不存在")
+        cur_w["task_title"] = task_title
+        cur_w["status"] = "working"
+        cur_w["baseline_step"] = max_step
+        cur_w["dispatched_at"] = now_str
+        cur_w["last_notified_step"] = None
+        cur_w["last_notified_state"] = ""
+        cur_w.pop("blocked_at_step", None)
+        if args.rework:
+            cur_w["rework_round"] = int(cur_w.get("rework_round", 0)) + 1
+        cur_w.pop("last_report", None)
+        cur_w["updated_at"] = now_str
+        c_obj["updated_at"] = now_str
+        return int(cur_w.get("rework_round", 0))
+
+    _, new_rework_round = core.update_state(state_dir, _commit_dispatch)
 
     out = {
         "ok": True,
@@ -548,7 +695,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "conversation_id": conv_id,
         "task_title": task_title,
         "baseline_step": max_step,
-        "rework_round": w.get("rework_round", 0),
+        "rework_round": new_rework_round,
     }
     _print_output(out, args.json, [f"已向员工 `{worker_id}` 续派任务：{task_title}（基准步数={max_step}）"])
     return 0
@@ -573,6 +720,7 @@ def _inspect_single_worker(
         baseline_step=int(w.get("baseline_step", -1)),
         conv_dir=conv_dir,
         dispatched_at=str(w.get("dispatched_at") or ""),
+        conv_id=conv_id,
     )
     health = core.analyze_context_health(events, conv_dir, core.get_app_data_dir())
     reply_limit = 20000 if full_reply else 1200
@@ -595,6 +743,8 @@ def _inspect_single_worker(
         f"状态={w.get('status')} | 运行态={run_state} | 诊断={wd['diagnosis']} | 步数={max_step}（基准 {w.get('baseline_step', -1)}）",
         f"上下文={health['context_usage_pct']}% | 健康={health['health_level']} | 污染={health['pollution_level']} | 压缩适宜性={health['compaction_suitability']} | 建议轮岗={health['should_rotate']}",
     ]
+    if wd.get("startup_error"):
+        lines.append(f"启动报错：{wd['startup_error']}")
     if health["est_calls_to_compaction"] is not None:
         lines.append(f"预计剩余调用：约 {health['est_calls_to_compaction']} 次（近期增速 +{health['avg_tokens_per_call_recent']:,} tokens/call）")
     if health["recent_stateful_tools"]:
@@ -677,23 +827,29 @@ def cmd_audit(args: argparse.Namespace) -> int:
     violation = bool(mode == "readonly" and (len(worker_touched_changes) > 0 or len(touched_recent) > 0))
 
     lock_released = False
-    if args.accept:
-        w["status"] = "idle"
-        w["rework_round"] = 0
-        w["accepted_at"] = core.now_iso()
-        w["updated_at"] = core.now_iso()
-        if args.release_lock or mode == "write-shared":
-            ok_rel, rel_msg = core.release_write_lock(comp, str(w.get("repo_dir") or comp.get("workspace_dir")), worker_id)
-            lock_released = ok_rel and rel_msg == "released"
-        comp["updated_at"] = core.now_iso()
-        state["companies"][cid] = comp
-        core.save_state(state_dir, state)
-    elif args.release_lock:
-        ok_rel, rel_msg = core.release_write_lock(comp, str(w.get("repo_dir") or comp.get("workspace_dir")), worker_id)
-        lock_released = ok_rel and rel_msg == "released"
-        comp["updated_at"] = core.now_iso()
-        state["companies"][cid] = comp
-        core.save_state(state_dir, state)
+    if args.accept or args.release_lock:
+        repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
+        now_str = core.now_iso()
+
+        def _commit_audit(st: Dict[str, Any]) -> bool:
+            c_obj = (st.get("companies") or {}).get(cid)
+            if not isinstance(c_obj, dict):
+                return False
+            cur_w = (c_obj.get("workers") or {}).get(worker_id)
+            if isinstance(cur_w, dict) and args.accept:
+                cur_w["status"] = "idle"
+                cur_w["rework_round"] = 0
+                cur_w.pop("blocked_at_step", None)
+                cur_w["accepted_at"] = now_str
+                cur_w["updated_at"] = now_str
+            released = False
+            if args.release_lock or (args.accept and mode == "write-shared"):
+                ok_rel, rel_msg = core.release_write_lock(c_obj, repo_dir, worker_id)
+                released = ok_rel and rel_msg == "released"
+            c_obj["updated_at"] = now_str
+            return released
+
+        _, lock_released = core.update_state(state_dir, _commit_audit)
 
     out = {
         "ok": True,
@@ -756,11 +912,13 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
     custom_agent_spec = None
     cascade_config = None
     plan_execute = False
+    fallback_model = "pro"
     stateful_tools: List[str] = []
     if ref_id:
         ref_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ref_id))
         src_cfg = core.extract_source_execution_config(ref_id, ref_events)
         plan_execute = bool(src_cfg.get("plan_execute"))
+        fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
         custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
         old_health = core.analyze_context_health(ref_events, os.path.join(core.get_brain_root(), ref_id), core.get_app_data_dir())
         stateful_tools = list(old_health.get("recent_stateful_tools") or [])
@@ -794,6 +952,7 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         custom_agent_spec=custom_agent_spec,
         cascade_config=cascade_config,
         pinned=False,
+        fallback_model=fallback_model,
     )
     if not create_res.get("ok"):
         _print_output({"ok": False, "error": create_res.get("error", "轮岗创建新员工失败")}, args.json)
@@ -811,26 +970,35 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         archived_old = "error" not in arch_res
 
     now_str = core.now_iso()
-    w.setdefault("history", []).append({
-        "generation": old_gen,
-        "conversation_id": old_conv_id,
-        "rotated_at": now_str,
-    })
-    w["conversation_id"] = new_conv_id
-    w["generation"] = new_gen
-    w["title"] = new_title
-    w["task_title"] = task_title
-    w["status"] = "working"
-    w["baseline_step"] = -1
-    w["dispatched_at"] = now_str
-    w["last_notified_step"] = None
-    w["last_notified_state"] = ""
-    w["watermark_warned_conv_id"] = ""
-    w.pop("last_report", None)
-    w["updated_at"] = now_str
-    comp["updated_at"] = now_str
-    state["companies"][cid] = comp
-    core.save_state(state_dir, state)
+
+    def _commit_rotate(st: Dict[str, Any]) -> None:
+        c_obj = (st.get("companies") or {}).get(cid)
+        if not isinstance(c_obj, dict):
+            raise core.CompanyNotFoundError(f"项目不存在: {cid}")
+        cur_w = (c_obj.get("workers") or {}).get(worker_id)
+        if not isinstance(cur_w, dict):
+            raise ValueError(f"员工 `{worker_id}` 不存在")
+        cur_w.setdefault("history", []).append({
+            "generation": old_gen,
+            "conversation_id": old_conv_id,
+            "rotated_at": now_str,
+        })
+        cur_w["conversation_id"] = new_conv_id
+        cur_w["generation"] = new_gen
+        cur_w["title"] = new_title
+        cur_w["task_title"] = task_title
+        cur_w["status"] = "working"
+        cur_w["baseline_step"] = -1
+        cur_w["dispatched_at"] = now_str
+        cur_w["last_notified_step"] = None
+        cur_w["last_notified_state"] = ""
+        cur_w.pop("blocked_at_step", None)
+        cur_w["watermark_warned_conv_id"] = ""
+        cur_w.pop("last_report", None)
+        cur_w["updated_at"] = now_str
+        c_obj["updated_at"] = now_str
+
+    core.update_state(state_dir, _commit_rotate)
 
     out: Dict[str, Any] = {
         "ok": True,
@@ -914,10 +1082,12 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     custom_agent_spec = None
     cascade_config = None
     plan_execute = False
+    fallback_model = "pro"
     if old_ceo_id:
         old_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), old_ceo_id))
         src_cfg = core.extract_source_execution_config(old_ceo_id, old_events)
         plan_execute = bool(src_cfg.get("plan_execute"))
+        fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
         custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
 
     create_res = core.create_conversation_and_send(
@@ -931,6 +1101,7 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         custom_agent_spec=custom_agent_spec,
         cascade_config=cascade_config,
         pinned=True,
+        fallback_model=fallback_model,
     )
     if not create_res.get("ok"):
         _print_output({"ok": False, "error": create_res.get("error", "创建新项目控制台失败")}, args.json)
@@ -948,17 +1119,22 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         old_updated = "error" not in old_res
 
     now_str = core.now_iso()
-    comp.setdefault("ceo_history", []).append({
-        "generation": old_gen,
-        "conversation_id": old_ceo_id,
-        "handed_off_at": now_str,
-    })
-    comp["ceo_conversation_id"] = new_ceo_id
-    comp["ceo_generation"] = new_gen
-    comp["ceo_watermark_warned_conv_id"] = ""
-    comp["updated_at"] = now_str
-    state["companies"][cid] = comp
-    core.save_state(state_dir, state)
+
+    def _commit_handoff(st: Dict[str, Any]) -> None:
+        c_obj = (st.get("companies") or {}).get(cid)
+        if not isinstance(c_obj, dict):
+            raise core.CompanyNotFoundError(f"项目不存在: {cid}")
+        c_obj.setdefault("ceo_history", []).append({
+            "generation": old_gen,
+            "conversation_id": old_ceo_id,
+            "handed_off_at": now_str,
+        })
+        c_obj["ceo_conversation_id"] = new_ceo_id
+        c_obj["ceo_generation"] = new_gen
+        c_obj["ceo_watermark_warned_conv_id"] = ""
+        c_obj["updated_at"] = now_str
+
+    core.update_state(state_dir, _commit_handoff)
 
     all_warnings = [*warnings, *(create_res.get("warnings") or [])]
     out = {
@@ -1186,35 +1362,124 @@ def cmd_watch_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_report_target(
+    companies: Dict[str, Any],
+    explicit_cid: str,
+    worker_id: str,
+    curr_conv: str,
+) -> Tuple[str, Optional[Dict[str, Any]], Optional[str]]:
+    """防串台定位 report-done 目标 (company_id, company_obj, error_msg)。"""
+    if not isinstance(companies, dict) or not companies:
+        return "", None, "未找到对应项目"
+
+    wid_matches: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+    for c_id, c_obj in companies.items():
+        if not isinstance(c_obj, dict):
+            continue
+        w_obj = (c_obj.get("workers") or {}).get(worker_id)
+        if isinstance(w_obj, dict):
+            wid_matches.append((c_id, c_obj, w_obj))
+
+    # 1) 环境变量会话 ID 精准反查（防止旧工单带错 --company-id 或同名员工串写）
+    if curr_conv:
+        conv_matches = [
+            (c_id, c_obj, w_obj)
+            for c_id, c_obj, w_obj in wid_matches
+            if str(w_obj.get("conversation_id") or "").strip() == curr_conv
+        ]
+        if len(conv_matches) == 1:
+            return conv_matches[0][0], conv_matches[0][1], None
+        if len(conv_matches) > 1:
+            for c_id, c_obj, _ in conv_matches:
+                if explicit_cid and c_id == explicit_cid:
+                    return c_id, c_obj, None
+            return "", None, f"检测到多个项目存在相同会话与员工 `{worker_id}`，拒绝写入以防串台"
+
+    # 2) 显式 --company-id 命中且包含该员工
+    if explicit_cid and explicit_cid in companies:
+        target_comp = companies[explicit_cid]
+        if isinstance(target_comp, dict):
+            w_obj = (target_comp.get("workers") or {}).get(worker_id)
+            if isinstance(w_obj, dict):
+                reg_conv = str(w_obj.get("conversation_id") or "").strip()
+                if curr_conv and reg_conv and reg_conv != curr_conv:
+                    return (
+                        "",
+                        None,
+                        f"当前会话 `{curr_conv}` 与项目 `{explicit_cid}` 中员工 `{worker_id}` 登记会话不符，拒绝写入以防串台",
+                    )
+                return explicit_cid, target_comp, None
+
+    # 3) 按全局唯一 worker_id 反查归属（兼容拆账后旧工单仍携带旧 --company-id）
+    if len(wid_matches) == 1:
+        return wid_matches[0][0], wid_matches[0][1], None
+    if len(wid_matches) > 1:
+        hit_ids = ", ".join(c_id for c_id, _, _ in wid_matches)
+        return "", None, f"多个项目（{hit_ids}）均存在员工 `{worker_id}` 且无法通过会话确认归属，拒绝写入以防串台"
+
+    if explicit_cid and explicit_cid not in companies:
+        return "", None, f"项目不存在: {explicit_cid}"
+    return "", None, f"员工 `{worker_id}` 不存在"
+
+
 def cmd_report_done(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
-    state, cid, comp = _ensure_company(state_dir, args.company_id)
-    if not comp:
-        _print_output({"ok": False, "error": "未找到对应项目"}, args.json)
+    worker_id = args.worker_id.strip()
+    explicit_cid = (args.company_id or "").strip()
+    curr_conv = core.get_current_conversation_id()
+
+    state = core.load_state(state_dir)
+    cid, comp, err = _resolve_report_target(state.get("companies") or {}, explicit_cid, worker_id, curr_conv)
+    if err or not comp:
+        _print_output({"ok": False, "error": err or "未找到对应项目"}, args.json)
         return 1
 
-    worker_id = args.worker_id.strip()
     w = (comp.get("workers") or {}).get(worker_id)
     if not isinstance(w, dict):
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 不存在"}, args.json)
         return 1
 
     summary = _read_text_arg(args.summary, args.summary_file, "回报摘要").strip()
-    w["last_report"] = {
+    now_str = core.now_iso()
+    conv_id = str(w.get("conversation_id") or "").strip()
+    _, rep_max_step = core.load_transcript(core.find_transcript_path(core.get_brain_root(), conv_id)) if conv_id else ([], -1)
+    if rep_max_step < 0 and isinstance(w.get("last_seen_step"), int):
+        rep_max_step = int(w["last_seen_step"])
+    report_payload = {
         "status": args.status,
         "summary": core.truncate_text(summary or "员工已完成本轮任务", 600),
-        "reported_at": core.now_iso(),
+        "reported_at": now_str,
+        "reported_at_step": rep_max_step,
         "notified": False,
     }
-    w["updated_at"] = core.now_iso()
-    comp["updated_at"] = core.now_iso()
-    state["companies"][cid] = comp
-    core.save_state(state_dir, state)
 
+    def _commit_report(st: Dict[str, Any]) -> str:
+        t_cid, t_comp, t_err = _resolve_report_target(st.get("companies") or {}, cid, worker_id, curr_conv)
+        if t_err or not t_comp:
+            raise ValueError(t_err or f"员工 `{worker_id}` 不存在")
+        cur_w = (t_comp.get("workers") or {}).get(worker_id)
+        if not isinstance(cur_w, dict):
+            raise ValueError(f"员工 `{worker_id}` 不存在")
+        cur_w["last_report"] = report_payload
+        if rep_max_step >= 0:
+            cur_w["last_seen_step"] = rep_max_step
+        if args.status == "blocked":
+            cur_w["blocked_at_step"] = rep_max_step
+        else:
+            cur_w.pop("blocked_at_step", None)
+        cur_w["updated_at"] = now_str
+        t_comp["updated_at"] = now_str
+        return t_cid
+
+    _, final_cid = core.update_state(state_dir, _commit_report)
+
+    out: Dict[str, Any] = {"ok": True, "company_id": final_cid, "worker_id": worker_id, "status": args.status}
+    if explicit_cid and explicit_cid != final_cid:
+        out["rerouted_from_company_id"] = explicit_cid
     _print_output(
-        {"ok": True, "company_id": cid, "worker_id": worker_id, "status": args.status},
+        out,
         args.json,
-        [f"已记录员工 `{worker_id}` 回报（{args.status}），等待后台守护进程推送给项目控制台。"],
+        [f"已记录员工 `{worker_id}` 回报（{args.status}，项目={final_cid}），等待后台守护进程推送给项目控制台。"],
     )
     return 0
 
@@ -1242,12 +1507,21 @@ def cmd_cleanup_worktree(args: argparse.Namespace) -> int:
         _print_output(res, args.json)
         return 1
 
-    w["worktree_path"] = ""
-    w["work_dir"] = str(w.get("repo_dir") or comp.get("workspace_dir"))
-    w["updated_at"] = core.now_iso()
-    comp["updated_at"] = core.now_iso()
-    state["companies"][cid] = comp
-    core.save_state(state_dir, state)
+    now_str = core.now_iso()
+    fallback_work_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
+
+    def _commit_cleanup(st: Dict[str, Any]) -> None:
+        c_obj = (st.get("companies") or {}).get(cid)
+        if not isinstance(c_obj, dict):
+            return
+        cur_w = (c_obj.get("workers") or {}).get(worker_id)
+        if isinstance(cur_w, dict):
+            cur_w["worktree_path"] = ""
+            cur_w["work_dir"] = fallback_work_dir
+            cur_w["updated_at"] = now_str
+        c_obj["updated_at"] = now_str
+
+    core.update_state(state_dir, _commit_cleanup)
 
     _print_output({"ok": True, "worker_id": worker_id, "removed_worktree": wt_path}, args.json, [f"已清理独立分支目录：{wt_path}"])
     return 0
@@ -1277,12 +1551,21 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
         )
         archived_conv = "error" not in arch_res
 
-    core.release_write_lock(comp, str(w.get("repo_dir") or comp.get("workspace_dir")), worker_id)
-    w["status"] = "archived"
-    w["updated_at"] = core.now_iso()
-    comp["updated_at"] = core.now_iso()
-    state["companies"][cid] = comp
-    core.save_state(state_dir, state)
+    now_str = core.now_iso()
+    repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
+
+    def _commit_archive(st: Dict[str, Any]) -> None:
+        c_obj = (st.get("companies") or {}).get(cid)
+        if not isinstance(c_obj, dict):
+            return
+        core.release_write_lock(c_obj, repo_dir, worker_id)
+        cur_w = (c_obj.get("workers") or {}).get(worker_id)
+        if isinstance(cur_w, dict):
+            cur_w["status"] = "archived"
+            cur_w["updated_at"] = now_str
+        c_obj["updated_at"] = now_str
+
+    core.update_state(state_dir, _commit_archive)
 
     _print_output(
         {"ok": True, "worker_id": worker_id, "archived_conversation": archived_conv},
@@ -1298,9 +1581,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--company-id", default="", help="项目 ID（默认自动匹配当前控制台对话）")
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式")
 
+    # 允许全局参数同时放在子命令之前或之后（SUPPRESS 避免未显式传入时覆盖前置参数）
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument("--state-dir", default=argparse.SUPPRESS, help="状态目录覆盖")
+    sub_common.add_argument("--company-id", default=argparse.SUPPRESS, help="项目 ID（默认自动匹配当前控制台对话）")
+    sub_common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="输出 JSON 格式")
+
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="初始化并绑定当前对话为项目控制台")
+    p_init = sub.add_parser("init", parents=[sub_common], help="初始化并绑定当前对话为项目控制台")
     p_init.add_argument("--name", default="", help="项目名称")
     p_init.add_argument("--workspace", default="", help="主项目目录")
     p_init.add_argument("--ceo-id", default="", help="显式指定控制台对话 ID")
@@ -1308,11 +1597,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--pin", action="store_true", help="自动置顶并重命名当前控制台对话")
     p_init.set_defaults(func=cmd_init)
 
-    p_board = sub.add_parser("board", help="查看项目控制台全局看板")
+    p_board = sub.add_parser("board", parents=[sub_common], help="查看项目控制台全局看板")
     p_board.add_argument("--include-archived", action="store_true")
     p_board.set_defaults(func=cmd_board)
 
-    p_hire = sub.add_parser("hire", help="招聘并创建新员工对话")
+    p_hire = sub.add_parser("hire", parents=[sub_common], help="招聘并创建新员工对话")
     p_hire.add_argument("--worker-id", required=True)
     p_hire.add_argument("--role", default="worker")
     p_hire.add_argument("--display-role", default="")
@@ -1327,7 +1616,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hire.add_argument("--replace", action="store_true")
     p_hire.set_defaults(func=cmd_hire)
 
-    p_disp = sub.add_parser("dispatch", help="向已有员工续派任务或打回返工")
+    p_disp = sub.add_parser("dispatch", parents=[sub_common], help="向已有员工续派任务或打回返工")
     p_disp.add_argument("--worker-id", required=True)
     p_disp.add_argument("--task-title", default="")
     p_disp.add_argument("--prompt", default=None)
@@ -1336,20 +1625,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--force", action="store_true")
     p_disp.set_defaults(func=cmd_dispatch)
 
-    p_chk = sub.add_parser("check", help="查看单个或全部非归档员工详情、最新回复与健康度")
+    p_chk = sub.add_parser("check", parents=[sub_common], help="查看单个或全部非归档员工详情、最新回复与健康度")
     chk_group = p_chk.add_mutually_exclusive_group()
     chk_group.add_argument("--worker-id", default="", help="指定单个员工 ID")
     chk_group.add_argument("--all", action="store_true", help="批量查看全部非归档员工（默认）")
     p_chk.add_argument("--full-reply", action="store_true")
     p_chk.set_defaults(func=cmd_check)
 
-    p_aud = sub.add_parser("audit", help="对员工工作区做脏区隔离 Git 验收审计")
+    p_aud = sub.add_parser("audit", parents=[sub_common], help="对员工工作区做脏区隔离 Git 验收审计")
     p_aud.add_argument("--worker-id", required=True)
     p_aud.add_argument("--accept", action="store_true")
     p_aud.add_argument("--release-lock", action="store_true")
     p_aud.set_defaults(func=cmd_audit)
 
-    p_rot = sub.add_parser("rotate-worker", help="员工高水位透明轮岗")
+    p_rot = sub.add_parser("rotate-worker", parents=[sub_common], help="员工高水位透明轮岗")
     p_rot.add_argument("--worker-id", required=True)
     p_rot.add_argument("--task-title", default="")
     p_rot.add_argument("--handoff", default=None)
@@ -1358,48 +1647,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_rot.add_argument("--no-archive-old", dest="archive_old", action="store_false")
     p_rot.set_defaults(func=cmd_rotate_worker)
 
-    p_hceo = sub.add_parser("handoff-ceo", help="项目控制台自动置顶交班")
+    p_hceo = sub.add_parser("handoff-ceo", parents=[sub_common], help="项目控制台自动置顶交班")
     p_hceo.add_argument("--summary", default=None)
     p_hceo.add_argument("--summary-file", default=None)
     p_hceo.add_argument("--title", default="")
     p_hceo.add_argument("--dry-run", action="store_true")
     p_hceo.set_defaults(func=cmd_handoff_ceo)
 
-    p_cal = sub.add_parser("calibrate", help="纯本地只读历史校准（生成匿名预设）")
+    p_cal = sub.add_parser("calibrate", parents=[sub_common], help="纯本地只读历史校准（生成匿名预设）")
     p_cal.add_argument("--max-conversations", type=int, default=100)
     p_cal.set_defaults(func=cmd_calibrate)
 
-    p_evo = sub.add_parser("evolve", help="纯只读增量自迭代体检")
+    p_evo = sub.add_parser("evolve", parents=[sub_common], help="纯只读增量自迭代体检")
     p_evo.add_argument("--all", action="store_true")
     p_evo.add_argument("--max-conversations", type=int, default=30)
     p_evo.add_argument("--mark-reviewed", action="store_true")
     p_evo.set_defaults(func=cmd_evolve)
 
-    p_ws = sub.add_parser("watch-start", help="启动零轮询后台守护进程")
+    p_ws = sub.add_parser("watch-start", parents=[sub_common], help="启动零轮询后台守护进程")
     p_ws.add_argument("--interval", type=int, default=15)
     p_ws.add_argument("--idle-exit-minutes", type=int, default=30)
     p_ws.add_argument("--stall-minutes", type=int, default=5)
     p_ws.set_defaults(func=cmd_watch_start)
 
-    p_wst = sub.add_parser("watch-stop", help="停止零轮询后台守护进程")
+    p_wst = sub.add_parser("watch-stop", parents=[sub_common], help="停止零轮询后台守护进程")
     p_wst.set_defaults(func=cmd_watch_stop)
 
-    p_wstat = sub.add_parser("watch-status", help="查看零轮询后台守护进程状态")
+    p_wstat = sub.add_parser("watch-status", parents=[sub_common], help="查看零轮询后台守护进程状态")
     p_wstat.set_defaults(func=cmd_watch_status)
 
-    p_rep = sub.add_parser("report-done", help="供员工主动回报完工或阻塞")
+    p_rep = sub.add_parser("report-done", parents=[sub_common], help="供员工主动回报完工或阻塞")
     p_rep.add_argument("--worker-id", required=True)
     p_rep.add_argument("--status", choices=("done", "blocked"), default="done")
     p_rep.add_argument("--summary", default=None)
     p_rep.add_argument("--summary-file", default=None)
     p_rep.set_defaults(func=cmd_report_done)
 
-    p_cwt = sub.add_parser("cleanup-worktree", help="安全移除员工关联的 git worktree")
+    p_cwt = sub.add_parser("cleanup-worktree", parents=[sub_common], help="安全移除员工关联的 git worktree")
     p_cwt.add_argument("--worker-id", required=True)
     p_cwt.add_argument("--force", action="store_true")
     p_cwt.set_defaults(func=cmd_cleanup_worktree)
 
-    p_arch = sub.add_parser("archive-worker", help="归档不再需要的员工并释放写锁")
+    p_arch = sub.add_parser("archive-worker", parents=[sub_common], help="归档不再需要的员工并释放写锁")
     p_arch.add_argument("--worker-id", required=True)
     p_arch.set_defaults(func=cmd_archive_worker)
 
@@ -1412,7 +1701,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return int(args.func(args))
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, core.CompanyNotFoundError, ValueError) as exc:
         _print_output({"ok": False, "error": str(exc)}, args.json)
         return 1
 

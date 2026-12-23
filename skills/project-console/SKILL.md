@@ -45,10 +45,12 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 - 如首次使用发现看板提示“未校准”，可按需运行一次 `calibrate`（纯本地只读，匿名统计落盘 `<app_data_dir>/project-console-profile.json`）。
 
 ### 精确命令参数速查（直接套用，勿反复 `--help` 消耗步数）
-- `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`
+> 全局参数 `[--company-id <id>] [--state-dir <目录>] [--json]` 放在子命令**之前或之后**均可；显式传入不存在的 `--company-id` 会直接报错，不再静默回退到其他项目。
+
+- `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（中文项目名会自动结合工作区路径生成稳定唯一短哈希 ID，如 `proj-xxxxxx`）
 - `board [--include-archived] [--json]`
 - `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--no-model-from-ceo] [--replace]`
-- `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--rework] [--force]`
+- `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--rework] [--force]`（`--rework` 达到 3 轮上限会硬拦截，除非显式加 `--force`）
 - `check [--worker-id <id> | --all] [--full-reply] [--json]`（不传参数默认 `--all`，一次查全部非归档员工）
 - `audit --worker-id <id> [--accept] [--release-lock] [--json]`
 - `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--no-archive-old]`

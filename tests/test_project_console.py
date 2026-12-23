@@ -2,13 +2,15 @@
 """project-console（项目控制台）插件全量单元测试。"""
 
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from argparse import Namespace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -426,6 +428,745 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(payload["count"], 2)
         ids = {w["worker_id"] for w in payload["workers"]}
         self.assertEqual(ids, {"w1", "w2"})
+
+    def test_extract_config_skips_empty_user_input_and_plan_model_fallback(self) -> None:
+        valid_spec = {"builtinAgent": {"defaultAgent": {"planExecute": True}}}
+        valid_cfg = {
+            "plannerConfig": {
+                "planModel": "MODEL_PLACEHOLDER_M1",
+                "planExecuteConfig": {"executionModel": "MODEL_EXEC_1"},
+            }
+        }
+        fake_steps = {
+            "steps": [
+                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userAgentSpec": valid_spec, "userConfig": valid_cfg}},
+                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userAgentSpec": {}, "userConfig": {}}},
+                {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {}},
+            ]
+        }
+        with mock.patch.object(core, "call_language_server_service", side_effect=lambda method, body, timeout=8: (
+            fake_steps if method == "GetCascadeTrajectorySteps" else {"metadata": {"projectId": "p-x"}}
+        )):
+            cfg = core.extract_source_execution_config("ceo-1", events=[])
+        self.assertTrue(cfg["plan_execute"])
+        self.assertEqual(cfg["plan_model"], "MODEL_PLACEHOLDER_M1")
+        self.assertEqual(cfg["user_agent_spec"], valid_spec)
+
+        # planExecute 开启但 planModel 缺失时，自动回退 fallback_model_name 或 pro
+        with mock.patch.object(core, "normalize_plan_execute_model_enum", side_effect=lambda m, fallback_plan_model="": m):
+            spec1, cc1 = core.build_cascade_message_config({
+                "plan_execute": True,
+                "user_agent_spec": valid_spec,
+                "user_config": {"plannerConfig": {}},
+                "fallback_model_name": "gemini-4-neon",
+            })
+            self.assertEqual(spec1, valid_spec)
+            self.assertEqual(cc1["plannerConfig"]["planModel"], "gemini-4-neon")
+
+            spec2, cc2 = core.build_cascade_message_config({
+                "plan_execute": True,
+                "user_agent_spec": valid_spec,
+                "user_config": None,
+                "fallback_model_name": "",
+            })
+            self.assertEqual(spec2, valid_spec)
+            self.assertEqual(cc2["plannerConfig"]["planModel"], "pro")
+
+    def test_daemon_digest_and_dispatch_forward_model_config(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "m1"
+        state["companies"]["m1"] = {
+            "company_id": "m1",
+            "name": "ModelCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-m1",
+            "ceo_generation": 1,
+            "workers": {
+                "dev": {
+                    "worker_id": "dev",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "conversation_id": "w-m1",
+                    "status": "working",
+                    "baseline_step": 0,
+                    "dispatched_at": "2026-12-23T14:00:00Z",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-m1", ".system_generated", "logs", "transcript_full.jsonl"),
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-23T14:00:00Z", "content": "start"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:01:00Z", "content": "done"},
+            ],
+        )
+
+        expected_spec = {"builtinAgent": {"defaultAgent": {"planExecute": True}}}
+        expected_cc = {"plannerConfig": {"planModel": "pro"}, "conversationHistoryConfig": {}}
+
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": True, "user_agent_spec": expected_spec, "user_config": {"plannerConfig": {"planModel": "pro"}}}), \
+             mock.patch.object(core, "normalize_plan_execute_model_enum", side_effect=lambda m, fallback_plan_model="": m), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as mock_send:
+            res = daemon.run_poll_cycle(self.state_dir, "m1", brain_root=self.brain_root, app_data_dir=self.app_data)
+        self.assertTrue(res["delivered"])
+        self.assertEqual(mock_send.call_args.kwargs.get("custom_agent_spec"), expected_spec)
+        self.assertEqual(mock_send.call_args.kwargs.get("cascade_config"), expected_cc)
+
+        # 提取配置异常时降级纯文本发送且写入告警日志
+        st2 = core.load_state(self.state_dir)
+        st2["companies"]["m1"]["pending_events"] = [{
+            "type": "WORKER_DONE", "worker_id": "dev", "display_role": "研发",
+            "conversation_id": "w-m1", "step": 9, "summary": "ok", "created_at": "2026-12-23T14:05:00Z",
+        }]
+        core.save_state(self.state_dir, st2)
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "extract_source_execution_config", side_effect=RuntimeError("boom")), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as mock_send_fb:
+            res_fb = daemon.run_poll_cycle(self.state_dir, "m1", brain_root=self.brain_root, app_data_dir=self.app_data)
+        self.assertTrue(res_fb["delivered"])
+        self.assertIsNone(mock_send_fb.call_args.kwargs.get("custom_agent_spec"))
+        log_path = core.get_daemon_log_path(self.state_dir, "m1")
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertIn("提取控制台模型配置异常", fh.read())
+
+        # dispatch 续派同样透传模型配置
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": True, "user_agent_spec": expected_spec, "user_config": {"plannerConfig": {"planModel": "pro"}}}), \
+             mock.patch.object(core, "normalize_plan_execute_model_enum", side_effect=lambda m, fallback_plan_model="": m), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as mock_disp_send:
+            rc = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="m1", worker_id="dev", task_title="续派",
+                prompt="继续", prompt_file=None, rework=False, force=False, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_disp_send.call_args.kwargs.get("custom_agent_spec"), expected_spec)
+        self.assertEqual(mock_disp_send.call_args.kwargs.get("cascade_config"), expected_cc)
+
+    def test_dispatch_rework_limit_enforced(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "rw"
+        state["companies"]["rw"] = {
+            "company_id": "rw",
+            "name": "ReworkCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rw",
+            "workers": {
+                "dev": {
+                    "worker_id": "dev",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "conversation_id": "w-rw",
+                    "status": "review",
+                    "rework_round": 3,
+                    "baseline_step": 0,
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        buf = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc_blk = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="rw", worker_id="dev", task_title="第4次返工",
+                prompt="再改一次", prompt_file=None, rework=True, force=False, json=True,
+            ))
+        self.assertEqual(rc_blk, 2)
+        payload = json.loads("".join(buf))
+        self.assertTrue(payload["rework_limit_reached"])
+        self.assertEqual(payload["rework_round"], 3)
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}):
+            rc_force = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="rw", worker_id="dev", task_title="强制返工",
+                prompt="老板特批", prompt_file=None, rework=True, force=True, json=True,
+            ))
+        self.assertEqual(rc_force, 0)
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["rw"]["workers"]["dev"]["rework_round"], 4)
+
+    def test_path_to_file_uri_percent_encoding(self) -> None:
+        if os.name == "nt":
+            uri = core.path_to_file_uri(r"D:\Projects\中文项目\my project")
+            self.assertEqual(
+                uri,
+                "file:///d%3A/Projects/%E4%B8%AD%E6%96%87%E9%A1%B9%E7%9B%AE/my%20project",
+            )
+        else:
+            uri = core.path_to_file_uri("/tmp/中文项目/my project")
+            self.assertEqual(uri, "file:///tmp/%E4%B8%AD%E6%96%87%E9%A1%B9%E7%9B%AE/my%20project")
+
+    def test_watchdog_60s_grace_and_startup_error_diagnosis(self) -> None:
+        now_dt = datetime(2026, 12, 23, 15, 0, 0, tzinfo=timezone.utc)
+        now_ts = now_dt.timestamp()
+        # 45s < 60s 宽限期 -> 仍判定 ACTIVE_RUNNING
+        wd_grace = core.analyze_watchdog(
+            events=[],
+            run_state="RUN_STATE_IDLE",
+            baseline_step=-1,
+            now_ts=now_ts,
+            dispatched_at=(now_dt - timedelta(seconds=45)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            conv_id="c-grace",
+        )
+        self.assertEqual(wd_grace["diagnosis"], "ACTIVE_RUNNING")
+
+        # 超过 60s 且轨迹存在 CORTEX_STEP_TYPE_ERROR_MESSAGE -> STARTUP_ERROR
+        err_resp = {
+            "steps": [
+                {
+                    "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+                    "stepIndex": 0,
+                    "errorMessage": {"error": {"shortError": "model quota exhausted"}},
+                }
+            ]
+        }
+        with mock.patch.object(core, "call_language_server_service", return_value=err_resp):
+            wd_err = core.analyze_watchdog(
+                events=[],
+                run_state="RUN_STATE_IDLE",
+                baseline_step=-1,
+                now_ts=now_ts,
+                dispatched_at=(now_dt - timedelta(seconds=65)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                conv_id="c-err",
+            )
+        self.assertEqual(wd_err["diagnosis"], "STARTUP_ERROR")
+        self.assertIn("model quota exhausted", wd_err["startup_error"])
+
+        digest = daemon.format_digest_message("TestCo", "c1", [{
+            "type": "WORKER_STARTUP_ERROR",
+            "worker_id": "w1",
+            "display_role": "研发",
+            "summary": "首步报错：model quota exhausted",
+        }])
+        self.assertIn("[启动报错]", digest)
+        self.assertIn("model quota exhausted", digest)
+        self.assertNotIn("轻推", digest)
+
+        # check 文本输出也清晰展示启动报错原因
+        state = core.empty_state()
+        state["active_company_id"] = "se"
+        state["companies"]["se"] = {
+            "company_id": "se",
+            "name": "ErrCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-se",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "conversation_id": "c-err",
+                    "status": "blocked",
+                    "baseline_step": -1,
+                    "dispatched_at": (now_dt - timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        buf = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "call_language_server_service", return_value=err_resp), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_check(Namespace(state_dir="", company_id="se", worker_id="w1", all=False, full_reply=False, json=False))
+        self.assertEqual(rc, 0)
+        text_out = "".join(buf)
+        self.assertIn("STARTUP_ERROR", text_out)
+        self.assertIn("model quota exhausted", text_out)
+
+    def test_daemon_rechecks_and_heals_blocked_worker(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "heal"
+        state["companies"]["heal"] = {
+            "company_id": "heal",
+            "name": "HealCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-heal",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "conversation_id": "w-heal-1",
+                    "status": "blocked",
+                    "baseline_step": 0,
+                    "last_notified_state": "WORKER_NOT_AWAKENED",
+                    "last_notified_step": 0,
+                    "dispatched_at": "2026-12-23T14:00:00Z",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        # 1) 员工从 blocked 恢复运行 -> 自愈为 working
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-heal-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:01:00Z", "content": "开始干活"}],
+        )
+        now_ts = datetime(2026, 12, 23, 14, 1, 10, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}):
+            r1 = daemon.run_poll_cycle(self.state_dir, "heal", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+        self.assertEqual(r1["working_count"], 1)
+        w1 = core.load_state(self.state_dir)["companies"]["heal"]["workers"]["w1"]
+        self.assertEqual(w1["status"], "working")
+
+        # 2) 再模拟直接从 blocked 跳到完工（必须真实推进新步骤 step=2 > blocked_at_step=1）-> 自愈为 review 并入队 WORKER_DONE
+        st = core.load_state(self.state_dir)
+        st["companies"]["heal"]["workers"]["w1"]["status"] = "blocked"
+        st["companies"]["heal"]["workers"]["w1"]["blocked_at_step"] = 1
+        core.save_state(self.state_dir, st)
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-heal-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:01:00Z", "content": "开始干活"},
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:01:30Z", "content": "已推进完工"},
+            ],
+        )
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: (
+            {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid == "w-heal-1" else "RUN_STATE_RUNNING"}}}
+        )):
+            r2 = daemon.run_poll_cycle(self.state_dir, "heal", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 30)
+        self.assertEqual(r2["new_events"], 1)
+        st2 = core.load_state(self.state_dir)
+        self.assertEqual(st2["companies"]["heal"]["workers"]["w1"]["status"], "review")
+        self.assertEqual(st2["companies"]["heal"]["pending_events"][0]["type"], "WORKER_DONE")
+
+    def test_blocked_worker_not_flipped_to_done_until_new_step(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "blk"
+        state["companies"]["blk"] = {
+            "company_id": "blk",
+            "name": "BlockCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-blk",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "conversation_id": "w-blk-1",
+                    "status": "working",
+                    "baseline_step": 0,
+                    "dispatched_at": "2026-12-23T14:00:00Z",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        t_path = os.path.join(self.brain_root, "w-blk-1", ".system_generated", "logs", "transcript_full.jsonl")
+        _write_jsonl(
+            t_path,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-23T14:00:00Z", "content": "go"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:01:00Z", "content": "需要人工扫码登录"},
+            ],
+        )
+
+        # 员工在 step=3 主动回报 blocked（模拟员工本人会话 ID）
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "w-blk-1"}):
+            rc = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="blk", worker_id="w1", status="blocked",
+                summary="等待人工扫码", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        w_after_rep = core.load_state(self.state_dir)["companies"]["blk"]["workers"]["w1"]
+        self.assertEqual(w_after_rep["blocked_at_step"], 3)
+        self.assertEqual(w_after_rep["last_seen_step"], 3)
+
+        now_ts = datetime(2026, 12, 23, 14, 1, 30, tzinfo=timezone.utc).timestamp()
+        # 第 1 轮：消费 report-done blocked，置 blocked 并入队 WORKER_BLOCKED
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}):
+            r1 = daemon.run_poll_cycle(self.state_dir, "blk", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+        self.assertEqual(r1["new_events"], 1)
+        st1 = core.load_state(self.state_dir)
+        self.assertEqual(st1["companies"]["blk"]["workers"]["w1"]["status"], "blocked")
+        self.assertEqual(st1["companies"]["blk"]["workers"]["w1"]["blocked_at_step"], 3)
+        self.assertEqual(st1["companies"]["blk"]["pending_events"][0]["type"], "WORKER_BLOCKED")
+
+        # 第 2 轮：IDLE 且 max_step(3) > baseline_step(0)，但未超过 blocked_at_step(3) -> 严禁翻盘为 review / 刷假 WORKER_DONE
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: (
+            {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid == "w-blk-1" else "RUN_STATE_RUNNING"}}}
+        )):
+            r2 = daemon.run_poll_cycle(self.state_dir, "blk", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 15)
+        self.assertEqual(r2["new_events"], 0)
+        st2 = core.load_state(self.state_dir)
+        self.assertEqual(st2["companies"]["blk"]["workers"]["w1"]["status"], "blocked")
+        self.assertEqual(len(st2["companies"]["blk"]["pending_events"]), 1)
+
+        # 第 3 轮：RUNNING 且无 blocking_signals，但仍停在 step=3 -> 严禁误洗回 working
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}):
+            r3 = daemon.run_poll_cycle(self.state_dir, "blk", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 30)
+        self.assertEqual(r3["working_count"], 0)
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["blk"]["workers"]["w1"]["status"], "blocked")
+
+        # 第 4 轮：人工处理完毕，员工真实推进至 step=4（> blocked_at_step=3）-> RUNNING 自愈回 working
+        _write_jsonl(
+            t_path,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-23T14:00:00Z", "content": "go"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:01:00Z", "content": "需要人工扫码登录"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:02:10Z", "content": "扫码完成，继续执行"},
+            ],
+        )
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}):
+            r4 = daemon.run_poll_cycle(self.state_dir, "blk", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 80)
+        self.assertEqual(r4["working_count"], 1)
+        w4 = core.load_state(self.state_dir)["companies"]["blk"]["workers"]["w1"]
+        self.assertEqual(w4["status"], "working")
+        self.assertIsNone(w4.get("blocked_at_step"))
+
+        # 第 5 轮：再次进入 blocked（step=4）后，跳过 running 直接推进到 step=5 并 IDLE -> 正确自愈为 review 并入队 WORKER_DONE
+        st4 = core.load_state(self.state_dir)
+        st4["companies"]["blk"]["workers"]["w1"]["status"] = "blocked"
+        st4["companies"]["blk"]["workers"]["w1"]["blocked_at_step"] = 4
+        core.save_state(self.state_dir, st4)
+        _write_jsonl(
+            t_path,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-23T14:00:00Z", "content": "go"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:01:00Z", "content": "需要人工扫码登录"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:02:10Z", "content": "继续执行"},
+                {"step_index": 5, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:02:40Z", "content": "已全部完成"},
+            ],
+        )
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: (
+            {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid == "w-blk-1" else "RUN_STATE_RUNNING"}}}
+        )):
+            r5 = daemon.run_poll_cycle(self.state_dir, "blk", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 110)
+        self.assertEqual(r5["new_events"], 1)
+        st5 = core.load_state(self.state_dir)
+        self.assertEqual(st5["companies"]["blk"]["workers"]["w1"]["status"], "review")
+        self.assertEqual(st5["companies"]["blk"]["pending_events"][-1]["type"], "WORKER_DONE")
+
+    def test_chinese_project_names_unique_ids_and_conflict_guard(self) -> None:
+        ws1 = os.path.join(self.tmp.name, "ws_alpha")
+        ws2 = os.path.join(self.tmp.name, "ws_beta")
+        os.makedirs(ws1, exist_ok=True)
+        os.makedirs(ws2, exist_ok=True)
+
+        id1 = core.slugify_id("中文示例项目", fallback="project", hash_source=ws1)
+        id2 = core.slugify_id("中文示例项目", fallback="project", hash_source=ws2)
+        self.assertTrue(id1.startswith("proj-"))
+        self.assertTrue(id2.startswith("proj-"))
+        self.assertNotEqual(id1, id2)
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            rc1 = ctl.cmd_init(Namespace(state_dir="", company_id="", name="中文项目", workspace=ws1, ceo_id="ceo-1", project_id="", pin=False, json=True))
+            rc2 = ctl.cmd_init(Namespace(state_dir="", company_id="", name="中文项目", workspace=ws2, ceo_id="ceo-2", project_id="", pin=False, json=True))
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        comps = core.load_state(self.state_dir)["companies"]
+        self.assertEqual(len(comps), 2)
+
+        # 显式传入冲突的 company_id 必须拒绝覆盖
+        existing_id = next(iter(comps.keys()))
+        buf = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc_conflict = ctl.cmd_init(Namespace(state_dir="", company_id=existing_id, name="冒名项目", workspace=os.path.join(self.tmp.name, "ws_gamma"), ceo_id="ceo-3", project_id="", pin=False, json=True))
+        self.assertEqual(rc_conflict, 1)
+        self.assertIn("已被其他工作区占用", json.loads("".join(buf))["error"])
+
+    def test_existing_legacy_chinese_project_init_reuses_id_without_splitting(self) -> None:
+        ws_old = os.path.join(self.tmp.name, "legacy_cn_ws")
+        ws_new = os.path.join(self.tmp.name, "brand_new_cn_ws")
+        os.makedirs(ws_old, exist_ok=True)
+        os.makedirs(ws_new, exist_ok=True)
+
+        # 模拟历史账本中已存在 company_id="project" 的中文老项目（含在途员工）
+        st = core.empty_state()
+        st["active_company_id"] = "project"
+        st["companies"]["project"] = {
+            "company_id": "project",
+            "name": "中文示例项目",
+            "workspace_dir": ws_old,
+            "ceo_conversation_id": "ceo-old",
+            "ceo_generation": 2,
+            "constraints_path": os.path.join(core.get_company_dir(self.state_dir, "project"), "constraints.md"),
+            "write_locks": {},
+            "workers": {"w-old": {"worker_id": "w-old", "status": "working"}},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        # 同一老工作区不传 --company-id 重跑 init -> 必须平滑复用 "project"，不得分裂出 proj-xxxxxx
+        buf_old = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_old.append
+            rc_old = ctl.cmd_init(Namespace(state_dir="", company_id="", name="中文示例项目", workspace=ws_old, ceo_id="ceo-old-2", project_id="", pin=False, json=True))
+        self.assertEqual(rc_old, 0)
+        res_old = json.loads("".join(buf_old))
+        self.assertEqual(res_old["company_id"], "project")
+        st_after_old = core.load_state(self.state_dir)
+        self.assertEqual(list(st_after_old["companies"].keys()), ["project"])
+        self.assertIn("w-old", st_after_old["companies"]["project"]["workers"])
+        self.assertEqual(st_after_old["companies"]["project"]["ceo_generation"], 2)
+
+        # 另一个全新中文工作区 init -> 正常生成新短哈希 ID
+        buf_new = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_new.append
+            rc_new = ctl.cmd_init(Namespace(state_dir="", company_id="", name="中文示例项目", workspace=ws_new, ceo_id="ceo-new", project_id="", pin=False, json=True))
+        self.assertEqual(rc_new, 0)
+        res_new = json.loads("".join(buf_new))
+        self.assertTrue(res_new["company_id"].startswith("proj-"))
+        self.assertEqual(set(core.load_state(self.state_dir)["companies"].keys()), {"project", res_new["company_id"]})
+
+    def test_dispatch_write_shared_releases_lock_on_send_failure(self) -> None:
+        st = core.empty_state()
+        st["active_company_id"] = "dl"
+        st["companies"]["dl"] = {
+            "company_id": "dl",
+            "name": "LockCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-dl",
+            "write_locks": {},
+            "workers": {
+                "dev": {
+                    "worker_id": "dev",
+                    "display_role": "研发",
+                    "mode": "write-shared",
+                    "repo_dir": self.repo_dir,
+                    "work_dir": self.repo_dir,
+                    "conversation_id": "w-dl",
+                    "status": "idle",
+                    "baseline_step": 0,
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": False, "error": "rpc failed"}):
+            rc = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="dl", worker_id="dev", task_title="失败续派",
+                prompt="测试回滚", prompt_file=None, rework=False, force=False, json=True,
+            ))
+        self.assertEqual(rc, 1)
+        locks_after = core.load_state(self.state_dir)["companies"]["dl"]["write_locks"]
+        self.assertEqual(locks_after, {})
+
+    def test_report_done_cross_company_anti_misroute(self) -> None:
+        st = core.empty_state()
+        st["active_company_id"] = "project"
+        st["companies"]["project"] = {
+            "company_id": "project",
+            "name": "项目A",
+            "workspace_dir": os.path.join(self.tmp.name, "ws_a"),
+            "ceo_conversation_id": "ceo-a",
+            "workers": {
+                "shared-name": {
+                    "worker_id": "shared-name",
+                    "conversation_id": "conv-a",
+                    "status": "working",
+                }
+            },
+            "pending_events": [],
+        }
+        st["companies"]["proj-new001"] = {
+            "company_id": "proj-new001",
+            "name": "项目B",
+            "workspace_dir": os.path.join(self.tmp.name, "ws_b"),
+            "ceo_conversation_id": "ceo-b",
+            "workers": {
+                "shared-name": {
+                    "worker_id": "shared-name",
+                    "conversation_id": "conv-b",
+                    "status": "working",
+                },
+                "moved-worker": {
+                    "worker_id": "moved-worker",
+                    "conversation_id": "conv-moved",
+                    "status": "working",
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        # 1) 旧工单传了错误的 --company-id=project，但员工 moved-worker 已迁到 proj-new001 -> 自动精准路由到 proj-new001
+        buf1 = []
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-moved"}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf1.append
+            rc1 = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="project", worker_id="moved-worker",
+                status="done", summary="迁移后回报", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc1, 0)
+        res1 = json.loads("".join(buf1))
+        self.assertEqual(res1["company_id"], "proj-new001")
+        self.assertEqual(res1["rerouted_from_company_id"], "project")
+        st1 = core.load_state(self.state_dir)
+        self.assertEqual(st1["companies"]["proj-new001"]["workers"]["moved-worker"]["last_report"]["summary"], "迁移后回报")
+
+        # 2) 两家都有同名员工 shared-name，旧工单带了 --company-id=project，但当前会话是 conv-b -> 精准写回 proj-new001 不串写 project
+        buf2 = []
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-b"}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf2.append
+            rc2 = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="project", worker_id="shared-name",
+                status="done", summary="项目B的同名员工回报", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc2, 0)
+        self.assertEqual(json.loads("".join(buf2))["company_id"], "proj-new001")
+        st2 = core.load_state(self.state_dir)
+        self.assertNotIn("last_report", st2["companies"]["project"]["workers"]["shared-name"])
+        self.assertEqual(st2["companies"]["proj-new001"]["workers"]["shared-name"]["last_report"]["summary"], "项目B的同名员工回报")
+
+        # 3) 两家都有同名员工且会话未匹配 -> 拒绝写入以防串台
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "unknown-conv"}):
+            rc3 = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="project", worker_id="shared-name",
+                status="done", summary="不应写入", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc3, 1)
+
+        # 4) 未传 --company-id 且无会话环境变量时，全局唯一 worker_id 自动反查成功
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}):
+            rc4 = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="", worker_id="moved-worker",
+                status="done", summary="唯一ID反查回报", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc4, 0)
+        st4 = core.load_state(self.state_dir)
+        self.assertEqual(st4["companies"]["proj-new001"]["workers"]["moved-worker"]["last_report"]["summary"], "唯一ID反查回报")
+
+    def test_resolve_company_strict_raises_on_missing_id(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "real-co"
+        state["companies"]["real-co"] = {"company_id": "real-co", "ceo_conversation_id": "ceo-conv-1"}
+        with self.assertRaises(core.CompanyNotFoundError):
+            core.resolve_company(state, "does-not-exist")
+        cid, comp = core.resolve_company(state, "real-co")
+        self.assertEqual(cid, "real-co")
+        self.assertIsNotNone(comp)
+
+    def test_concurrent_state_updates_multiprocess_and_threads(self) -> None:
+        core.save_state(self.state_dir, core.empty_state())
+
+        # 多线程并发更新
+        errors = []
+        def _thread_worker(tid: int) -> None:
+            try:
+                for i in range(10):
+                    key = f"t-{tid}-{i}"
+                    core.update_state(self.state_dir, lambda st, k=key: st["companies"].__setitem__(k, {"v": 1}))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_thread_worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+        # 真实多进程并发更新（独立子进程调用 update_state）
+        helper_code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import console_core as core; "
+            "sd, pid_tag = sys.argv[2], sys.argv[3]; "
+            "[core.update_state(sd, lambda st, k=f'{pid_tag}-{i}': st['companies'].__setitem__(k, {'v': 1})) for i in range(8)]"
+        )
+        procs = [
+            subprocess.Popen([sys.executable, "-B", "-c", helper_code, SCRIPTS_DIR, self.state_dir, f"p{p}"])
+            for p in range(4)
+        ]
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=20), 0)
+
+        final_state = core.load_state(self.state_dir)
+        self.assertEqual(len(final_state["companies"]), 4 * 10 + 4 * 8)
+
+    def test_daemon_preserves_concurrent_pending_events_on_delivery(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "ev"
+        state["companies"]["ev"] = {
+            "company_id": "ev",
+            "name": "EvCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ev",
+            "workers": {},
+            "pending_events": [{
+                "type": "WORKER_DONE", "worker_id": "w1", "display_role": "研发",
+                "conversation_id": "c1", "step": 1, "summary": "first", "created_at": "2026-12-23T14:00:00Z",
+            }],
+        }
+        core.save_state(self.state_dir, state)
+
+        def _send_and_inject(conv_id, text, custom_agent_spec=None, cascade_config=None, timeout=15):
+            core.update_state(self.state_dir, lambda st: st["companies"]["ev"]["pending_events"].append({
+                "type": "WORKER_DONE", "worker_id": "w2", "display_role": "测试",
+                "conversation_id": "c2", "step": 2, "summary": "concurrent", "created_at": "2026-12-23T14:00:01Z",
+            }))
+            return {"ok": True}
+
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "send_message_to_conversation", side_effect=_send_and_inject):
+            res = daemon.run_poll_cycle(self.state_dir, "ev", brain_root=self.brain_root, app_data_dir=self.app_data)
+
+        self.assertTrue(res["delivered"])
+        self.assertEqual(res["pending_count"], 1)
+        remaining = core.load_state(self.state_dir)["companies"]["ev"]["pending_events"]
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0]["worker_id"], "w2")
+
+    def test_cli_global_args_before_and_after_subcommand(self) -> None:
+        ctl_path = os.path.join(SCRIPTS_DIR, "console_ctl.py")
+        env = os.environ.copy()
+        env["PROJECT_CONSOLE_STATE_DIR"] = self.state_dir
+        env["ANTIGRAVITY_APP_DATA_DIR"] = self.app_data
+        env["ANTIGRAVITY_LS_ADDRESS"] = ""
+        env["ANTIGRAVITY_CSRF_TOKEN"] = ""
+
+        p_init = subprocess.run(
+            [sys.executable, "-B", ctl_path, "init", "--name", "ArgsCo", "--workspace", self.repo_dir, "--company-id", "argsco", "--json"],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(p_init.returncode, 0, p_init.stderr or p_init.stdout)
+        self.assertTrue(json.loads(p_init.stdout)["ok"])
+
+        # 前置全局参数
+        p_before = subprocess.run(
+            [sys.executable, "-B", ctl_path, "--company-id", "argsco", "--json", "watch-status"],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(p_before.returncode, 0, p_before.stderr or p_before.stdout)
+        self.assertEqual(json.loads(p_before.stdout)["company_id"], "argsco")
+
+        # 后置全局参数
+        p_after = subprocess.run(
+            [sys.executable, "-B", ctl_path, "watch-status", "--company-id", "argsco", "--json"],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(p_after.returncode, 0, p_after.stderr or p_after.stdout)
+        self.assertEqual(json.loads(p_after.stdout)["company_id"], "argsco")
+
+        # 混用（前置 --state-dir，后置 --company-id 和 --json）
+        p_mix = subprocess.run(
+            [sys.executable, "-B", ctl_path, "--state-dir", self.state_dir, "watch-status", "--company-id", "argsco", "--json"],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(p_mix.returncode, 0, p_mix.stderr or p_mix.stdout)
+        self.assertEqual(json.loads(p_mix.stdout)["company_id"], "argsco")
+
+        # 不存在的 --company-id 必须返回非 0 并精确报错
+        p_miss = subprocess.run(
+            [sys.executable, "-B", ctl_path, "watch-status", "--company-id", "nope-id", "--json"],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+        )
+        self.assertEqual(p_miss.returncode, 1)
+        self.assertIn("nope-id", p_miss.stdout)
 
 
 if __name__ == "__main__":

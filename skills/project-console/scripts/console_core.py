@@ -11,7 +11,9 @@
 - 原子持久化账本、单项目写锁互斥与 git worktree 并行隔离。
 """
 
+import contextlib
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -19,21 +21,43 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    import msvcrt  # type: ignore
+except ImportError:
+    msvcrt = None  # type: ignore
+
+try:
+    import fcntl  # type: ignore
+except ImportError:
+    fcntl = None  # type: ignore
 
 
 DEFAULT_COMPACTION_THRESHOLD = 500_000
+UNAWAKENED_GRACE_SECONDS = 60
 STATE_FILENAME = "state.json"
+STATE_LOCK_FILENAME = ".state.lock"
 CONSTRAINTS_FILENAME = "constraints.md"
 DAEMON_PID_FILENAME = "daemon.pid"
 DAEMON_LOG_FILENAME = "daemon.log"
 PROFILE_FILENAME = "project-console-profile.json"
 FALLBACK_PROFILE_FILENAME = "side-leader-profile.json"
 EVOLVE_STATE_FILENAME = "project-console-evolve-state.json"
+
+
+class CompanyNotFoundError(ValueError):
+    """显式指定的项目 ID 在账本中不存在时抛出。"""
+
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: Dict[str, threading.Lock] = {}
 
 TRANSIENT_API_ERROR_MARKERS: Tuple[str, ...] = (
     "api error (attempt",
@@ -202,18 +226,33 @@ def normalize_repo_path(path: str) -> str:
     return os.path.normcase(cleaned)
 
 
+def stable_short_hash(text: str, length: int = 6) -> str:
+    digest = hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+    return digest[: max(4, length)]
+
+
 def path_to_file_uri(path: str) -> str:
     abs_p = os.path.abspath(path).replace("\\", "/")
-    if re.match(r"^[A-Za-z]:/", abs_p):
-        return f"file:///{abs_p}"
+    m = re.match(r"^([A-Za-z]):(/.*)$", abs_p)
+    if m:
+        drive = m.group(1).lower()
+        encoded_rest = urllib.parse.quote(m.group(2), safe="/-._~")
+        return f"file:///{drive}%3A{encoded_rest}"
+    encoded = urllib.parse.quote(abs_p, safe="/-._~")
     if abs_p.startswith("/"):
-        return f"file://{abs_p}"
-    return f"file:///{abs_p}"
+        return f"file://{encoded}"
+    return f"file:///{encoded}"
 
 
-def slugify_id(raw: str, fallback: str = "project") -> str:
+def slugify_id(raw: str, fallback: str = "project", hash_source: str = "") -> str:
     s = re.sub(r"[^a-zA-Z0-9_-]+", "-", (raw or "").strip()).strip("-").lower()
-    return s[:40] if s else fallback
+    if s:
+        return s[:40]
+    seed = normalize_repo_path(hash_source) if hash_source else (raw or "").strip()
+    if seed:
+        prefix = "proj" if fallback == "project" else fallback
+        return f"{prefix}-{stable_short_hash(seed, 6)}"
+    return fallback
 
 
 def parse_iso_datetime(ts: str) -> Optional[datetime]:
@@ -439,6 +478,8 @@ def extract_source_execution_config(
         if isinstance(steps_resp, dict) and "error" not in steps_resp:
             steps = steps_resp.get("steps")
             if isinstance(steps, list):
+                fallback_spec: Optional[Dict[str, Any]] = None
+                fallback_cfg: Optional[Dict[str, Any]] = None
                 for step in reversed(steps):
                     if not isinstance(step, dict):
                         continue
@@ -448,12 +489,33 @@ def extract_source_execution_config(
                     if not isinstance(ui, dict):
                         continue
                     raw_spec = ui.get("userAgentSpec")
-                    if isinstance(raw_spec, dict) and raw_spec:
-                        user_agent_spec = raw_spec
+                    spec_dict = raw_spec if isinstance(raw_spec, dict) and raw_spec else None
                     raw_cfg = ui.get("userConfig")
-                    if isinstance(raw_cfg, dict) and raw_cfg:
-                        user_config = raw_cfg
-                    break
+                    cfg_dict = raw_cfg if isinstance(raw_cfg, dict) and raw_cfg else None
+                    if spec_dict is None and cfg_dict is None:
+                        continue
+                    planner_sub = cfg_dict.get("plannerConfig") if isinstance(cfg_dict, dict) else None
+                    has_model_cfg = bool(
+                        spec_dict
+                        or (
+                            isinstance(planner_sub, dict)
+                            and any(
+                                planner_sub.get(k) is not None
+                                for k in ("planModel", "planExecuteConfig", "requestedModel")
+                            )
+                        )
+                        or (isinstance(cfg_dict, dict) and isinstance(cfg_dict.get("executorConfig"), dict) and cfg_dict["executorConfig"])
+                    )
+                    if has_model_cfg:
+                        user_agent_spec = spec_dict
+                        user_config = cfg_dict
+                        break
+                    if fallback_cfg is None and cfg_dict is not None:
+                        fallback_cfg = cfg_dict
+                        fallback_spec = spec_dict
+                if user_agent_spec is None and user_config is None and (fallback_spec or fallback_cfg):
+                    user_agent_spec = fallback_spec
+                    user_config = fallback_cfg
 
         if isinstance(user_agent_spec, dict):
             builtin = user_agent_spec.get("builtinAgent")
@@ -596,13 +658,22 @@ def build_cascade_message_config(
         dict(raw_spec) if isinstance(raw_spec, dict) and raw_spec else None
     )
 
+    is_plan_execute = bool(source_cfg.get("plan_execute"))
+    if not is_plan_execute and isinstance(custom_agent_spec, dict):
+        builtin = custom_agent_spec.get("builtinAgent")
+        default_agent = builtin.get("defaultAgent") if isinstance(builtin, dict) else None
+        if isinstance(default_agent, dict) and default_agent.get("planExecute") is True:
+            is_plan_execute = True
+
+    fallback_model_name = str(source_cfg.get("fallback_model_name") or "").strip()
+
     user_config = source_cfg.get("user_config")
     cascade_config: Optional[Dict[str, Any]] = None
     if isinstance(user_config, dict):
         compact_cc: Dict[str, Any] = {}
         raw_pc = user_config.get("plannerConfig")
+        compact_pc: Dict[str, Any] = {}
         if isinstance(raw_pc, dict):
-            compact_pc: Dict[str, Any] = {}
             for key in (
                 "planModel",
                 "planExecuteConfig",
@@ -613,18 +684,32 @@ def build_cascade_message_config(
             ):
                 if key in raw_pc and raw_pc[key] is not None:
                     compact_pc[key] = raw_pc[key]
-            if source_cfg.get("plan_execute") and compact_pc.get("planModel"):
-                compact_pc["planModel"] = normalize_plan_execute_model_enum(
-                    str(compact_pc["planModel"])
-                )
-            if compact_pc:
-                compact_cc["plannerConfig"] = compact_pc
+        if is_plan_execute:
+            raw_pm = str(compact_pc.get("planModel") or "").strip()
+            if not raw_pm:
+                raw_pm = fallback_model_name or "pro"
+            compact_pc["planModel"] = normalize_plan_execute_model_enum(
+                raw_pm,
+                fallback_plan_model=fallback_model_name,
+            )
+        if compact_pc:
+            compact_cc["plannerConfig"] = compact_pc
         if isinstance(user_config.get("executorConfig"), dict):
             compact_cc["executorConfig"] = user_config["executorConfig"]
         if compact_cc:
             raw_chc = user_config.get("conversationHistoryConfig")
             compact_cc["conversationHistoryConfig"] = dict(raw_chc) if isinstance(raw_chc, dict) else {}
             cascade_config = compact_cc
+    elif is_plan_execute:
+        raw_pm = str(source_cfg.get("plan_model") or "").strip() or fallback_model_name or "pro"
+        resolved_pm = normalize_plan_execute_model_enum(
+            raw_pm,
+            fallback_plan_model=fallback_model_name,
+        )
+        cascade_config = {
+            "plannerConfig": {"planModel": resolved_pm},
+            "conversationHistoryConfig": {},
+        }
 
     return custom_agent_spec, cascade_config
 
@@ -1310,6 +1395,70 @@ def read_file_tail(path: str, max_bytes: int = 8192, max_lines: int = 20) -> str
         return ""
 
 
+def _extract_error_text_from_step(step: Dict[str, Any]) -> str:
+    candidates: List[Any] = []
+    err_msg = step.get("errorMessage")
+    if isinstance(err_msg, dict):
+        nested = err_msg.get("error")
+        if isinstance(nested, dict):
+            candidates.extend(
+                nested.get(k) for k in ("shortError", "userErrorMessage", "message", "fullError")
+            )
+        elif isinstance(nested, str):
+            candidates.append(nested)
+        candidates.extend(
+            err_msg.get(k) for k in ("shortError", "userErrorMessage", "message", "fullError")
+        )
+    elif isinstance(err_msg, str):
+        candidates.append(err_msg)
+
+    raw_err = step.get("error")
+    if isinstance(raw_err, dict):
+        candidates.extend(
+            raw_err.get(k) for k in ("shortError", "userErrorMessage", "message", "fullError")
+        )
+    elif isinstance(raw_err, str):
+        candidates.append(raw_err)
+
+    candidates.extend(step.get(k) for k in ("shortError", "userErrorMessage", "message", "fullError"))
+    for val in candidates:
+        if isinstance(val, str) and val.strip():
+            return truncate_text(re.sub(r"\s+", " ", val.strip()), 300, compact=True)
+    return ""
+
+
+def inspect_trajectory_startup_error(conv_id: str, baseline_step: int = -1) -> str:
+    """当会话停在空闲且无新 transcript 步骤时，检查轨迹是否存在首步/启动报错。"""
+    if not conv_id:
+        return ""
+    resp = call_language_server_service(
+        "GetCascadeTrajectorySteps",
+        {"cascadeId": conv_id},
+        timeout=8,
+    )
+    if not isinstance(resp, dict) or "error" in resp:
+        return ""
+    steps = resp.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return ""
+    for idx in range(len(steps) - 1, -1, -1):
+        step = steps[idx]
+        if not isinstance(step, dict):
+            continue
+        if step.get("type") != "CORTEX_STEP_TYPE_ERROR_MESSAGE":
+            continue
+        step_idx_raw = step.get("stepIndex")
+        if not isinstance(step_idx_raw, int):
+            step_idx_raw = step.get("step_index")
+        eff_idx = step_idx_raw if isinstance(step_idx_raw, int) else idx
+        if baseline_step >= 0 and eff_idx <= baseline_step:
+            continue
+        msg = _extract_error_text_from_step(step)
+        if msg:
+            return msg
+    return ""
+
+
 def analyze_watchdog(
     events: List[Dict[str, Any]],
     run_state: str,
@@ -1318,6 +1467,7 @@ def analyze_watchdog(
     conv_dir: str = "",
     now_ts: Optional[float] = None,
     dispatched_at: str = "",
+    conv_id: str = "",
 ) -> Dict[str, Any]:
     now_epoch_val = float(now_ts) if now_ts is not None else now_epoch()
     max_step = -1
@@ -1394,14 +1544,20 @@ def analyze_watchdog(
     stall_sec = max(1, stall_minutes) * 60
     dispatch_dt = parse_iso_datetime(dispatched_at)
     since_dispatch_sec = max(0, int(now_epoch_val - dispatch_dt.timestamp())) if dispatch_dt else None
+    startup_error = ""
 
     if run_state == "RUN_STATE_IDLE":
         if max_step > baseline_step:
             diagnosis = "IDLE_DONE"
-        elif since_dispatch_sec is not None and since_dispatch_sec < 25:
+        elif since_dispatch_sec is not None and since_dispatch_sec < UNAWAKENED_GRACE_SECONDS:
             diagnosis = "ACTIVE_RUNNING"
         else:
-            diagnosis = "IDLE_NOT_AWAKENED"
+            if conv_id:
+                startup_error = inspect_trajectory_startup_error(conv_id, baseline_step=baseline_step)
+            if startup_error:
+                diagnosis = "STARTUP_ERROR"
+            else:
+                diagnosis = "IDLE_NOT_AWAKENED"
     elif run_state == "RUN_STATE_RUNNING":
         if blocking_signals:
             diagnosis = "STALLED_OR_BLOCKED"
@@ -1420,6 +1576,7 @@ def analyze_watchdog(
 
     return {
         "diagnosis": diagnosis,
+        "startup_error": startup_error,
         "max_step": max_step,
         "last_event_at": last_event_at,
         "idle_seconds": idle_seconds,
@@ -1443,11 +1600,116 @@ def empty_state() -> Dict[str, Any]:
     }
 
 
+def _get_thread_lock(state_dir: str) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(state_dir))
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def state_file_lock(
+    state_dir: str,
+    timeout: float = 15.0,
+    stale_seconds: float = 60.0,
+):
+    """跨进程 + 跨线程账本文件锁（Windows: msvcrt.locking，POSIX: fcntl.flock，兜底 O_EXCL）。
+
+    注意：使用非重入线程锁以避免与 Windows msvcrt 字节锁句柄重入冲突；
+    加锁前仅在确实需要初始化空锁文件时安全补写占位字节。
+    """
+    os.makedirs(state_dir, exist_ok=True)
+    lock_path = os.path.join(state_dir, STATE_LOCK_FILENAME)
+    thread_lock = _get_thread_lock(state_dir)
+    deadline = time.monotonic() + max(0.5, float(timeout))
+
+    if not thread_lock.acquire(timeout=max(0.5, float(timeout))):
+        raise TimeoutError(f"获取账本线程锁超时: {lock_path}")
+
+    fh = None
+    locked_os = False
+    excl_fd: Optional[int] = None
+    try:
+        if msvcrt is not None or fcntl is not None:
+            fh = open(lock_path, "a+b")
+            fd = fh.fileno()
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    if msvcrt is not None:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked_os = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"获取账本文件锁超时: {lock_path}")
+                    time.sleep(0.025)
+            try:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"0")
+                    fh.flush()
+            except OSError:
+                pass
+        else:
+            # 兜底独占锁文件（支持 stale 锁回收）
+            while True:
+                try:
+                    excl_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                    os.write(excl_fd, f"{os.getpid()}:{now_iso()}".encode("utf-8"))
+                    locked_os = True
+                    break
+                except FileExistsError:
+                    try:
+                        age = time.time() - os.path.getmtime(lock_path)
+                        if age >= stale_seconds:
+                            os.remove(lock_path)
+                            continue
+                    except OSError:
+                        pass
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"获取账本独占锁超时: {lock_path}")
+                    time.sleep(0.03)
+        yield lock_path
+    finally:
+        if excl_fd is not None:
+            try:
+                os.close(excl_fd)
+            except OSError:
+                pass
+            if locked_os:
+                try:
+                    os.remove(lock_path)
+                except OSError:
+                    pass
+        elif fh is not None:
+            if locked_os:
+                try:
+                    fd = fh.fileno()
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    if msvcrt is not None:
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    elif fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+        thread_lock.release()
+
+
 def load_state(state_dir: str) -> Dict[str, Any]:
     fp = get_state_path(state_dir)
     if not os.path.isfile(fp):
         return empty_state()
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             with open(fp, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -1458,18 +1720,18 @@ def load_state(state_dir: str) -> Dict[str, Any]:
                 return data
             return empty_state()
         except Exception:
-            if attempt < 2:
-                time.sleep(0.05)
+            if attempt < 4:
+                time.sleep(0.04 * (attempt + 1))
     return empty_state()
 
 
-def save_state(state_dir: str, state: Dict[str, Any]) -> str:
+def _save_state_unlocked(state_dir: str, state: Dict[str, Any]) -> str:
     os.makedirs(state_dir, exist_ok=True)
     target = get_state_path(state_dir)
     payload = json.dumps(state, ensure_ascii=False, indent=2)
 
     last_exc: Optional[Exception] = None
-    for attempt in range(5):
+    for attempt in range(8):
         fd = -1
         tmp_path = ""
         try:
@@ -1493,17 +1755,38 @@ def save_state(state_dir: str, state: Dict[str, Any]) -> str:
                     os.remove(tmp_path)
                 except OSError:
                     pass
-            if attempt < 4:
-                time.sleep(0.08 * (attempt + 1))
+            if attempt < 7:
+                time.sleep(0.04 * (attempt + 1))
     raise RuntimeError(f"原子写入账本失败: {last_exc}")
+
+
+def save_state(state_dir: str, state: Dict[str, Any], timeout: float = 15.0) -> str:
+    with state_file_lock(state_dir, timeout=timeout):
+        return _save_state_unlocked(state_dir, state)
+
+
+def update_state(
+    state_dir: str,
+    mutator: Callable[[Dict[str, Any]], Any],
+    timeout: float = 15.0,
+) -> Tuple[Dict[str, Any], Any]:
+    """事务式更新账本：加锁 -> 重读磁盘最新状态 -> 执行 mutator 增量修改 -> 原子替换落盘 -> 解锁。"""
+    with state_file_lock(state_dir, timeout=timeout):
+        state = load_state(state_dir)
+        result = mutator(state)
+        _save_state_unlocked(state_dir, state)
+        return state, result
 
 
 def resolve_company(state: Dict[str, Any], company_id: Optional[str] = None) -> Tuple[str, Optional[Dict[str, Any]]]:
     companies = state.get("companies") or {}
     if not isinstance(companies, dict):
-        return "", None
-    if company_id and company_id in companies:
-        return company_id, companies[company_id]
+        companies = {}
+    explicit_id = (company_id or "").strip()
+    if explicit_id:
+        if explicit_id in companies:
+            return explicit_id, companies[explicit_id]
+        raise CompanyNotFoundError(f"项目不存在: {explicit_id}")
     curr_conv = get_current_conversation_id()
     if curr_conv:
         for cid, comp in companies.items():

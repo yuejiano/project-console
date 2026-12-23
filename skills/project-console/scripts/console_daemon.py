@@ -31,6 +31,10 @@ def _event_dedup_key(ev: Dict[str, Any]) -> str:
     return f"{ev.get('type', '')}:{ev.get('worker_id', '')}:{ev.get('step', '')}:{ev.get('conversation_id', '')}"
 
 
+def _event_fingerprint(ev: Dict[str, Any]) -> str:
+    return f"{_event_dedup_key(ev)}|{ev.get('created_at', '')}"
+
+
 def format_digest_message(company_name: str, company_id: str, events: List[Dict[str, Any]]) -> str:
     """将待汇报事件合并成一条结构简洁、低噪声的项目控制台战报消息。"""
     lines: List[str] = [
@@ -45,6 +49,8 @@ def format_digest_message(company_name: str, company_id: str, events: List[Dict[
         summary = str(ev.get("summary") or "").strip()
         if ev_type == "WORKER_DONE":
             lines.append(f"{idx}. [完工待验] 员工 `{wid}`（{role}）已完成本轮工作：{summary}")
+        elif ev_type == "WORKER_STARTUP_ERROR":
+            lines.append(f"{idx}. [启动报错] 员工 `{wid}`（{role}）启动失败：{summary}")
         elif ev_type == "WORKER_NOT_AWAKENED":
             lines.append(f"{idx}. [未唤醒告警] 员工 `{wid}`（{role}）派单后处于空闲未启动：{summary}")
         elif ev_type == "WORKER_BLOCKED":
@@ -59,7 +65,7 @@ def format_digest_message(company_name: str, company_id: str, events: List[Dict[
     lines.append("")
     lines.append(
         "请项目控制台按 `project-console` SOP 处理：完工项先运行 `audit`/`check` 验收（不合格直接打回，上限 3 轮），"
-        "阻塞项用通俗大白话提醒老板点对应对话处理，高水位项按需轮岗或向老板申请置顶交班。"
+        "启动报错项请核查报错原因并修复重派，阻塞项用通俗大白话提醒老板点对应对话处理，高水位项按需轮岗或向老板申请置顶交班。"
     )
     return "\n".join(lines)
 
@@ -79,59 +85,86 @@ def run_poll_cycle(
     now_epoch_val = float(now_ts) if now_ts is not None else core.now_epoch()
 
     state = core.load_state(state_dir)
-    cid, company = core.resolve_company(state, company_id)
+    try:
+        cid, company = core.resolve_company(state, company_id)
+    except core.CompanyNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
     if not company:
         return {"ok": False, "error": f"project not found: {company_id}"}
 
-    workers = company.get("workers") or {}
-    pending_events: List[Dict[str, Any]] = list(company.get("pending_events") or [])
-    existing_keys = {_event_dedup_key(e) for e in pending_events}
+    log_path = core.get_daemon_log_path(state_dir, cid)
+    workers_snapshot = dict(company.get("workers") or {})
+    ceo_conv_snapshot = str(company.get("ceo_conversation_id") or "").strip()
+    ceo_warned_snapshot = str(company.get("ceo_watermark_warned_conv_id") or "")
 
-    def _enqueue(ev: Dict[str, Any]) -> bool:
-        key = _event_dedup_key(ev)
-        if key in existing_keys:
-            return False
-        existing_keys.add(key)
-        pending_events.append(ev)
-        return True
-
-    new_events_count = 0
+    worker_updates: Dict[str, Dict[str, Any]] = {}
+    new_events_to_add: List[Dict[str, Any]] = []
     working_count = 0
-    state_dirty = False
 
-    for wid, w in workers.items():
-        if not isinstance(w, dict) or w.get("status") != "working":
+    for wid, w_raw in workers_snapshot.items():
+        if not isinstance(w_raw, dict):
             continue
-        working_count += 1
-        conv_id = str(w.get("conversation_id") or "").strip()
+        orig_status = str(w_raw.get("status") or "")
+        if orig_status not in ("working", "blocked"):
+            continue
+        conv_id = str(w_raw.get("conversation_id") or "").strip()
         if not conv_id:
+            if orig_status == "working":
+                working_count += 1
             continue
 
-        last_report = w.get("last_report")
+        snap_dispatched_at = str(w_raw.get("dispatched_at") or "")
+        w_patch: Dict[str, Any] = {}
+        report_mark_notified = False
+        report_ts_check = ""
+
+        last_report = w_raw.get("last_report")
         if isinstance(last_report, dict) and last_report.get("notified") is False:
             rep_status = str(last_report.get("status") or "done")
             rep_summary = str(last_report.get("summary") or "员工已主动回报").strip()
             rep_ts = str(last_report.get("reported_at") or core.now_iso())
+            t_path_rep = core.find_transcript_path(eff_brain, conv_id)
+            _, rep_transcript_step = core.load_transcript(t_path_rep)
+            rep_recorded_step = last_report.get("reported_at_step")
+            if isinstance(rep_recorded_step, int) and rep_recorded_step > rep_transcript_step:
+                eff_rep_step = rep_recorded_step
+            elif rep_transcript_step >= 0:
+                eff_rep_step = rep_transcript_step
+            elif isinstance(w_raw.get("last_seen_step"), int):
+                eff_rep_step = int(w_raw["last_seen_step"])
+            else:
+                eff_rep_step = int(w_raw.get("baseline_step", -1))
+
             if rep_status == "blocked":
-                w["status"] = "blocked"
+                w_patch["status"] = "blocked"
+                w_patch["blocked_at_step"] = eff_rep_step
+                w_patch["last_seen_step"] = eff_rep_step
                 ev_type = "WORKER_BLOCKED"
             else:
-                w["status"] = "review"
+                w_patch["status"] = "review"
+                w_patch["blocked_at_step"] = None
+                w_patch["last_seen_step"] = eff_rep_step
                 ev_type = "WORKER_DONE"
-            last_report["notified"] = True
-            w["last_notified_state"] = ev_type
-            w["last_notified_step"] = int(w.get("last_seen_step", -1))
-            if _enqueue({
+            report_mark_notified = True
+            report_ts_check = rep_ts
+            w_patch["last_notified_state"] = ev_type
+            w_patch["last_notified_step"] = eff_rep_step
+            new_events_to_add.append({
                 "type": ev_type,
                 "worker_id": wid,
-                "display_role": w.get("display_role") or w.get("role") or wid,
+                "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
                 "conversation_id": conv_id,
                 "step": f"report:{rep_ts}",
                 "summary": rep_summary,
                 "created_at": rep_ts,
-            }):
-                new_events_count += 1
-            state_dirty = True
+            })
+            worker_updates[wid] = {
+                "conv_id": conv_id,
+                "dispatched_at": snap_dispatched_at,
+                "patch": w_patch,
+                "report_mark_notified": report_mark_notified,
+                "report_ts_check": report_ts_check,
+            }
             continue
 
         rpc_data = core.fetch_conversation_state(conv_id)
@@ -140,8 +173,7 @@ def run_poll_cycle(
         events, max_step = core.load_transcript(t_path)
         conv_dir = os.path.join(eff_brain, conv_id)
 
-        baseline_step = int(w.get("baseline_step", -1))
-        dispatched_at = str(w.get("dispatched_at") or "")
+        baseline_step = int(w_raw.get("baseline_step", -1))
         wd = core.analyze_watchdog(
             events=events,
             run_state=run_state,
@@ -149,7 +181,8 @@ def run_poll_cycle(
             stall_minutes=stall_minutes,
             conv_dir=conv_dir,
             now_ts=now_epoch_val,
-            dispatched_at=dispatched_at,
+            dispatched_at=snap_dispatched_at,
+            conv_id=conv_id,
         )
         health = core.analyze_context_health(
             events=events,
@@ -157,79 +190,127 @@ def run_poll_cycle(
             app_data_dir=eff_app_data,
         )
 
-        w["last_run_state"] = run_state
-        w["last_seen_step"] = max_step
-        w["last_diagnosis"] = wd["diagnosis"]
-        w["last_health_level"] = health["health_level"]
-        w["last_context_usage_pct"] = health["context_usage_pct"]
+        w_patch["last_run_state"] = run_state
+        w_patch["last_seen_step"] = max_step
+        w_patch["last_diagnosis"] = wd["diagnosis"]
+        w_patch["last_health_level"] = health["health_level"]
+        w_patch["last_context_usage_pct"] = health["context_usage_pct"]
+        if wd.get("startup_error"):
+            w_patch["last_startup_error"] = wd["startup_error"]
         if health.get("recent_stateful_tools"):
-            w["last_stateful_tools"] = health["recent_stateful_tools"]
-        state_dirty = True
+            w_patch["last_stateful_tools"] = health["recent_stateful_tools"]
 
-        last_notified_step = w.get("last_notified_step")
-        last_notified_state = str(w.get("last_notified_state") or "")
+        last_notified_step = w_raw.get("last_notified_step")
+        last_notified_state = str(w_raw.get("last_notified_state") or "")
         diag = wd["diagnosis"]
+        eff_status = orig_status
         stateful_note = ""
         if health.get("recent_stateful_tools"):
             stateful_note = f"（涉及活状态：{', '.join(health['recent_stateful_tools'])}）"
 
+        # blocked 员工只有真实推进了新步骤（max_step > blocked_at_step）且无未解除阻塞信号时，才允许转 review 或自愈回 working
+        raw_blocked_step = w_raw.get("blocked_at_step")
+        if isinstance(raw_blocked_step, int):
+            blocked_at_step = raw_blocked_step
+        elif last_notified_state in ("WORKER_NOT_AWAKENED", "WORKER_STARTUP_ERROR"):
+            blocked_at_step = baseline_step
+        elif isinstance(w_raw.get("last_seen_step"), int):
+            blocked_at_step = int(w_raw["last_seen_step"])
+        else:
+            blocked_at_step = baseline_step
+        can_heal_from_blocked = (orig_status != "blocked") or (
+            max_step > blocked_at_step and not wd.get("blocking_signals")
+        )
+
         if diag == "IDLE_DONE":
-            if not (last_notified_state == "WORKER_DONE" and last_notified_step == max_step):
-                w["status"] = "review"
-                w["last_notified_state"] = "WORKER_DONE"
-                w["last_notified_step"] = max_step
+            if can_heal_from_blocked and not (last_notified_state == "WORKER_DONE" and last_notified_step == max_step):
+                eff_status = "review"
+                w_patch["status"] = "review"
+                w_patch["blocked_at_step"] = None
+                w_patch["last_notified_state"] = "WORKER_DONE"
+                w_patch["last_notified_step"] = max_step
                 preview = core.truncate_text(wd["latest_reply_preview"].replace("\n", " "), 180, compact=True)
                 summary = (preview or f"步数已推进至 {max_step}，请执行 audit/check 验收。") + stateful_note
-                if _enqueue({
+                new_events_to_add.append({
                     "type": "WORKER_DONE",
                     "worker_id": wid,
-                    "display_role": w.get("display_role") or w.get("role") or wid,
+                    "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
                     "conversation_id": conv_id,
                     "step": max_step,
                     "summary": summary,
                     "created_at": core.now_iso(),
-                }):
-                    new_events_count += 1
+                })
+
+        elif diag == "STARTUP_ERROR":
+            if not (last_notified_state == "WORKER_STARTUP_ERROR" and last_notified_step == baseline_step):
+                eff_status = "blocked"
+                w_patch["status"] = "blocked"
+                w_patch["blocked_at_step"] = baseline_step
+                w_patch["last_notified_state"] = "WORKER_STARTUP_ERROR"
+                w_patch["last_notified_step"] = baseline_step
+                err_txt = str(wd.get("startup_error") or "未知启动错误")
+                new_events_to_add.append({
+                    "type": "WORKER_STARTUP_ERROR",
+                    "worker_id": wid,
+                    "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
+                    "conversation_id": conv_id,
+                    "step": baseline_step,
+                    "summary": f"标题：{w_raw.get('title') or wid}；首步报错：{err_txt}",
+                    "created_at": core.now_iso(),
+                })
 
         elif diag == "IDLE_NOT_AWAKENED":
             if not (last_notified_state == "WORKER_NOT_AWAKENED" and last_notified_step == baseline_step):
-                w["status"] = "blocked"
-                w["last_notified_state"] = "WORKER_NOT_AWAKENED"
-                w["last_notified_step"] = baseline_step
-                if _enqueue({
+                eff_status = "blocked"
+                w_patch["status"] = "blocked"
+                w_patch["blocked_at_step"] = baseline_step
+                w_patch["last_notified_state"] = "WORKER_NOT_AWAKENED"
+                w_patch["last_notified_step"] = baseline_step
+                new_events_to_add.append({
                     "type": "WORKER_NOT_AWAKENED",
                     "worker_id": wid,
-                    "display_role": w.get("display_role") or w.get("role") or wid,
+                    "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
                     "conversation_id": conv_id,
                     "step": baseline_step,
-                    "summary": f"标题：{w.get('title') or wid}；派单后超过 25s 仍无新步骤，请人工在对应对话轻推唤醒。",
+                    "summary": (
+                        f"标题：{w_raw.get('title') or wid}；"
+                        f"派单后超过 {core.UNAWAKENED_GRACE_SECONDS}s 仍无新步骤（未发现启动报错），请人工在对应对话轻推唤醒。"
+                    ),
                     "created_at": core.now_iso(),
-                }):
-                    new_events_count += 1
+                })
 
         elif diag == "STALLED_OR_BLOCKED":
             if not (last_notified_state == "WORKER_BLOCKED" and last_notified_step == max_step):
-                w["status"] = "blocked"
-                w["last_notified_state"] = "WORKER_BLOCKED"
-                w["last_notified_step"] = max_step
+                eff_status = "blocked"
+                w_patch["status"] = "blocked"
+                w_patch["blocked_at_step"] = max_step
+                w_patch["last_notified_state"] = "WORKER_BLOCKED"
+                w_patch["last_notified_step"] = max_step
                 sigs = "、".join(wd.get("blocking_signals") or []) or f"停滞超过 {stall_minutes} 分钟无新日志"
-                if _enqueue({
+                new_events_to_add.append({
                     "type": "WORKER_BLOCKED",
                     "worker_id": wid,
-                    "display_role": w.get("display_role") or w.get("role") or wid,
+                    "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
                     "conversation_id": conv_id,
                     "step": max_step,
-                    "summary": f"标题：{w.get('title') or wid}；原因：{sigs}。{stateful_note}",
+                    "summary": f"标题：{w_raw.get('title') or wid}；原因：{sigs}。{stateful_note}",
                     "created_at": core.now_iso(),
-                }):
-                    new_events_count += 1
+                })
 
-        if health.get("should_rotate") and w.get("watermark_warned_conv_id") != conv_id:
-            w["watermark_warned_conv_id"] = conv_id
-            if _enqueue({
+        elif orig_status == "blocked" and diag in ("ACTIVE_RUNNING", "ACTIVE_BACKGROUND_TASK", "WAITING_SUBAGENT"):
+            if can_heal_from_blocked:
+                eff_status = "working"
+                w_patch["status"] = "working"
+                w_patch["blocked_at_step"] = None
+                w_patch["last_notified_state"] = ""
+                w_patch["last_notified_step"] = None
+
+        if health.get("should_rotate") and w_raw.get("watermark_warned_conv_id") != conv_id:
+            w_patch["watermark_warned_conv_id"] = conv_id
+            new_events_to_add.append({
                 "type": "WORKER_HIGH_WATERMARK",
                 "worker_id": wid,
-                "display_role": w.get("display_role") or w.get("role") or wid,
+                "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
                 "conversation_id": conv_id,
                 "step": max_step,
                 "summary": (
@@ -237,75 +318,160 @@ def run_poll_cycle(
                     f"污染={health['pollution_level']}（压缩 {health['compaction_count']} 次）。{stateful_note}"
                 ),
                 "created_at": core.now_iso(),
-            }):
-                new_events_count += 1
+            })
 
-    ceo_conv_id = str(company.get("ceo_conversation_id") or "").strip()
-    if check_ceo_health and ceo_conv_id:
-        ceo_t_path = core.find_transcript_path(eff_brain, ceo_conv_id)
+        if eff_status == "working":
+            working_count += 1
+
+        worker_updates[wid] = {
+            "conv_id": conv_id,
+            "dispatched_at": snap_dispatched_at,
+            "patch": w_patch,
+            "report_mark_notified": False,
+            "report_ts_check": "",
+        }
+
+    ceo_patch: Dict[str, Any] = {}
+    if check_ceo_health and ceo_conv_snapshot:
+        ceo_t_path = core.find_transcript_path(eff_brain, ceo_conv_snapshot)
         ceo_events, ceo_max_step = core.load_transcript(ceo_t_path)
         ceo_health = core.analyze_context_health(
             events=ceo_events,
-            conv_dir=os.path.join(eff_brain, ceo_conv_id),
+            conv_dir=os.path.join(eff_brain, ceo_conv_snapshot),
             app_data_dir=eff_app_data,
         )
-        company["ceo_last_health_level"] = ceo_health["health_level"]
-        company["ceo_last_context_usage_pct"] = ceo_health["context_usage_pct"]
-        state_dirty = True
+        ceo_patch["ceo_last_health_level"] = ceo_health["health_level"]
+        ceo_patch["ceo_last_context_usage_pct"] = ceo_health["context_usage_pct"]
         if (
             (ceo_health["context_usage_pct"] >= 75.0 or ceo_health["health_level"] == "CRITICAL")
-            and company.get("ceo_watermark_warned_conv_id") != ceo_conv_id
+            and ceo_warned_snapshot != ceo_conv_snapshot
         ):
-            company["ceo_watermark_warned_conv_id"] = ceo_conv_id
-            if _enqueue({
+            ceo_patch["ceo_watermark_warned_conv_id"] = ceo_conv_snapshot
+            new_events_to_add.append({
                 "type": "CEO_HIGH_WATERMARK",
                 "worker_id": "控制台",
                 "display_role": "项目控制台",
-                "conversation_id": ceo_conv_id,
+                "conversation_id": ceo_conv_snapshot,
                 "step": ceo_max_step,
                 "summary": (
                     f"占用 {ceo_health['context_usage_pct']}% | 健康={ceo_health['health_level']} | "
                     f"污染={ceo_health['pollution_level']}（压缩 {ceo_health['compaction_count']} 次）。"
                 ),
                 "created_at": core.now_iso(),
-            }):
-                new_events_count += 1
+            })
 
+    # 锁内事务 1：仅合并当前公司的巡检增量变更，并读取最新待投递事件快照
+    def _merge_poll(st: Dict[str, Any]) -> Dict[str, Any]:
+        companies = st.setdefault("companies", {})
+        comp = companies.get(cid)
+        if not isinstance(comp, dict):
+            return {"missing": True}
+        comp_workers = comp.setdefault("workers", {})
+        for w_id, upd in worker_updates.items():
+            cur_w = comp_workers.get(w_id)
+            if not isinstance(cur_w, dict):
+                continue
+            if str(cur_w.get("conversation_id") or "").strip() != upd["conv_id"]:
+                continue
+            if str(cur_w.get("dispatched_at") or "") != upd["dispatched_at"]:
+                continue
+            for pk, pv in upd["patch"].items():
+                if pv is None and pk == "blocked_at_step":
+                    cur_w.pop("blocked_at_step", None)
+                else:
+                    cur_w[pk] = pv
+            if upd["report_mark_notified"]:
+                cur_rep = cur_w.get("last_report")
+                if isinstance(cur_rep, dict) and str(cur_rep.get("reported_at") or "") == upd["report_ts_check"]:
+                    cur_rep["notified"] = True
+
+        for ck, cv in ceo_patch.items():
+            comp[ck] = cv
+
+        cur_pending: List[Dict[str, Any]] = list(comp.get("pending_events") or [])
+        cur_keys = {_event_dedup_key(e) for e in cur_pending}
+        added = 0
+        for ev in new_events_to_add:
+            key = _event_dedup_key(ev)
+            if key in cur_keys:
+                continue
+            cur_keys.add(key)
+            cur_pending.append(ev)
+            added += 1
+        comp["pending_events"] = cur_pending
+        comp["daemon_last_heartbeat_at"] = core.now_iso()
+        return {
+            "missing": False,
+            "new_events": added,
+            "events_to_send": list(cur_pending),
+            "ceo_conv_id": str(comp.get("ceo_conversation_id") or "").strip(),
+            "company_name": str(comp.get("name") or cid),
+        }
+
+    _, merge_res = core.update_state(state_dir, _merge_poll)
+    if merge_res.get("missing"):
+        return {"ok": False, "error": f"project not found: {cid}"}
+
+    new_events_count = int(merge_res["new_events"])
+    events_to_send: List[Dict[str, Any]] = merge_res["events_to_send"]
+    ceo_conv_id = str(merge_res["ceo_conv_id"] or "")
+    company_name = str(merge_res["company_name"] or cid)
+
+    # 锁外投递战报（透传双模型配置，失败/缺失则降级纯文本并记告警日志）
     delivered = False
     delivery_deferred = False
     delivery_error = ""
-    if pending_events and ceo_conv_id:
+    pending_count_after = len(events_to_send)
+
+    if events_to_send and ceo_conv_id:
         ceo_rpc = core.fetch_conversation_state(ceo_conv_id)
         ceo_run_state = core.extract_run_state(ceo_rpc)
         if ceo_run_state == "RUN_STATE_IDLE":
-            msg_text = format_digest_message(
-                str(company.get("name") or cid),
-                cid,
-                pending_events,
+            custom_agent_spec = None
+            cascade_config = None
+            try:
+                ceo_t_path = core.find_transcript_path(eff_brain, ceo_conv_id)
+                ceo_evs, _ = core.load_transcript(ceo_t_path)
+                src_cfg = core.extract_source_execution_config(ceo_conv_id, ceo_evs)
+                custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+                if custom_agent_spec is None and cascade_config is None:
+                    _append_log(log_path, f"战报投递告警：未能从控制台 {ceo_conv_id} 提取到有效模型配置，将降级纯文本发送。")
+            except Exception as exc:
+                _append_log(log_path, f"战报投递告警：提取控制台模型配置异常 ({type(exc).__name__}: {exc})，将降级纯文本发送。")
+                custom_agent_spec = None
+                cascade_config = None
+
+            msg_text = format_digest_message(company_name, cid, events_to_send)
+            send_res = core.send_message_to_conversation(
+                ceo_conv_id,
+                msg_text,
+                custom_agent_spec=custom_agent_spec,
+                cascade_config=cascade_config,
             )
-            send_res = core.send_message_to_conversation(ceo_conv_id, msg_text)
             if send_res.get("ok"):
                 delivered = True
-                company["last_digest_sent_at"] = core.now_iso()
-                company["last_digest_count"] = len(pending_events)
-                pending_events = []
-                state_dirty = True
+                sent_fps = {_event_fingerprint(e) for e in events_to_send}
+                sent_count = len(events_to_send)
+
+                # 锁内事务 2：按事件指纹精准移除已发条目，保留投递期间并发新增的事件
+                def _prune_sent(st: Dict[str, Any]) -> int:
+                    comp = (st.get("companies") or {}).get(cid)
+                    if not isinstance(comp, dict):
+                        return 0
+                    cur_pending = list(comp.get("pending_events") or [])
+                    remaining = [e for e in cur_pending if _event_fingerprint(e) not in sent_fps]
+                    comp["pending_events"] = remaining
+                    comp["last_digest_sent_at"] = core.now_iso()
+                    comp["last_digest_count"] = sent_count
+                    comp["daemon_last_heartbeat_at"] = core.now_iso()
+                    return len(remaining)
+
+                _, pending_count_after = core.update_state(state_dir, _prune_sent)
             else:
                 delivery_error = str(send_res.get("error") or "send failed")
-                state_dirty = True
+                _append_log(log_path, f"战报投递失败：{delivery_error}")
         else:
             delivery_deferred = True
-
-    if pending_events != (company.get("pending_events") or []):
-        company["pending_events"] = pending_events
-        state_dirty = True
-
-    company["daemon_last_heartbeat_at"] = core.now_iso()
-    state_dirty = True
-
-    if state_dirty:
-        state["companies"][cid] = company
-        core.save_state(state_dir, state)
 
     return {
         "ok": True,
@@ -313,7 +479,7 @@ def run_poll_cycle(
         "ceo_conversation_id": ceo_conv_id,
         "working_count": working_count,
         "new_events": new_events_count,
-        "pending_count": len(pending_events),
+        "pending_count": pending_count_after,
         "delivered": delivered,
         "delivery_deferred": delivery_deferred,
         "delivery_error": delivery_error,
