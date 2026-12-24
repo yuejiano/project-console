@@ -53,7 +53,8 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 - `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（员工模型优先级：显式 `--model`/`--worker-model` > 本地 `project-console-profile.json` 的 `default_worker_model` > 默认 `Gemini Helium (High)` 单模型直跑；控制台大脑模型始终由用户自选并保留；传 `--model inherit` 或 `--model-from-ceo` 才继承控制台模型）
 - `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派默认延续员工自身模型或默认 `Gemini Helium (High)`，绝不拉回控制台大脑模型；`--rework` 达到 3 轮上限会硬拦截，除非显式加 `--force`）
 - `check [--worker-id <id> | --all] [--full-reply] [--max-chars <N>] [--json]`（默认优先展示主动回报摘要 + 最新回复末尾 `1,200` 字并附日志路径；`--full-reply` 上限为 `4,000` 字，确需更多再显式传 `--max-chars`）
-- `audit --worker-id <id> [--accept] [--release-lock] [--full-diff] [--json]`（默认仅对本员工触碰文件算 `diff_stat` 并折叠工作区其他脏文件前 5 个；加 `--full-diff` 才展开全仓）
+- `audit --worker-id <id> [--accept] [--release-lock] [--full-diff] [--json]`（默认仅对本员工触碰文件算 `diff_stat` 并折叠工作区其他脏文件前 5 个；加 `--full-diff` 才展开全仓；`--accept` 对空闲非阻塞员工自动消未读小蓝点，守护也会静默补消尾句）
+- `clear-unread [--worker-id <id> | --all] [--json]`（批量清理已验收/已归档且空闲员工的历史遗留未读小蓝点，跳过运行中与阻塞员工）
 - `model-advice [--all-companies] [--dismiss] [--json]`（基于近 6 轮滑动窗口纯本地 0 Token 评估控制台大脑升/降级建议；加 `--dismiss` 记录拒绝并冷却 6 轮防打扰，升级告警永不被屏蔽）
 - `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（默认延续老员工模型或 `Gemini Helium (High)`，仅显式 `--model inherit` 才继承控制台）
 - `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--dry-run]`（默认 100% 保留控制台大脑当前模型与双模型/单模型态；传 `--model recommended` 或 `--apply-advice` 一键按最新升降级建议自动新开置顶切模，无建议时安全保留原模型）

@@ -20,6 +20,7 @@ import console_core as core  # noqa: E402
 
 MAX_CONSECUTIVE_RPC_FAILURES = 5
 DEFAULT_DEBOUNCE_SECONDS = 45
+BLOCKING_DIAGNOSES = ("STALLED_OR_BLOCKED", "STARTUP_ERROR", "IDLE_NOT_AWAKENED")
 FATAL_RPC_ERROR_MARKERS = (
     "http 401",
     "http 403",
@@ -123,11 +124,26 @@ def run_poll_cycle(
     working_count = 0
     rpc_calls_made = 0
     rpc_fatal_errors: List[str] = []
+    marked_read_count = 0
+    idle_unread_candidates: List[Tuple[str, Dict[str, Any]]] = []
 
     for wid, w_raw in workers_snapshot.items():
         if not isinstance(w_raw, dict):
             continue
         orig_status = str(w_raw.get("status") or "")
+        if orig_status in ("idle", "archived"):
+            conv_id_idle = str(w_raw.get("conversation_id") or "").strip()
+            last_diag = str(w_raw.get("last_diagnosis") or "").strip()
+            last_rep = w_raw.get("last_report")
+            rep_is_blocked = isinstance(last_rep, dict) and str(last_rep.get("status") or "") == "blocked"
+            if (
+                conv_id_idle
+                and w_raw.get("blocked_at_step") is None
+                and last_diag not in BLOCKING_DIAGNOSES
+                and not rep_is_blocked
+            ):
+                idle_unread_candidates.append((wid, w_raw))
+            continue
         if orig_status not in ("working", "blocked"):
             continue
         conv_id = str(w_raw.get("conversation_id") or "").strip()
@@ -358,6 +374,41 @@ def run_poll_cycle(
             "report_ts_check": "",
         }
 
+    # 已验收/已归档员工尾句自动补消未读小蓝点（严格幂等防刷 RPC，绝不触碰 working/review/blocked）
+    if idle_unread_candidates:
+        traj_res = core.fetch_all_trajectory_summaries()
+        if traj_res.get("ok"):
+            summaries = traj_res.get("summaries") or {}
+            for wid, w_raw in idle_unread_candidates:
+                conv_id_idle = str(w_raw.get("conversation_id") or "").strip()
+                snap_disp_idle = str(w_raw.get("dispatched_at") or "")
+                summary = summaries.get(conv_id_idle)
+                if not isinstance(summary, dict):
+                    continue
+                info = core.extract_trajectory_unread_info(summary)
+                if not info["is_idle"] or not info["needs_mark_read"]:
+                    continue
+                last_mod = info["last_modified_time"]
+                prev_marked_mod = str(w_raw.get("last_marked_read_modified_time") or "")
+                if last_mod and last_mod == prev_marked_mod:
+                    continue
+                if not last_mod and info["marked_as_unread"] and prev_marked_mod == "__marked_unread_cleared__":
+                    continue
+                mr = core.mark_conversation_read(conv_id_idle, last_modified_time=last_mod)
+                if mr.get("ok"):
+                    marked_read_count += 1
+                    idle_patch: Dict[str, Any] = {
+                        "last_marked_read_at": core.now_iso(),
+                        "last_marked_read_modified_time": last_mod or "__marked_unread_cleared__",
+                    }
+                    worker_updates[wid] = {
+                        "conv_id": conv_id_idle,
+                        "dispatched_at": snap_disp_idle,
+                        "patch": idle_patch,
+                        "report_mark_notified": False,
+                        "report_ts_check": "",
+                    }
+
     ceo_patch: Dict[str, Any] = {}
     if check_ceo_health and ceo_conv_snapshot:
         ceo_t_path = core.find_transcript_path(eff_brain, ceo_conv_snapshot)
@@ -544,6 +595,7 @@ def run_poll_cycle(
         "debounce_deferred": debounce_deferred,
         "delivery_error": delivery_error,
         "rpc_fatal_error": rpc_fatal_error,
+        "marked_read_count": marked_read_count,
     }
 
 
@@ -640,12 +692,13 @@ def main() -> int:
                         break
                 else:
                     consecutive_rpc_failures = 0
-                if res.get("new_events") or res.get("delivered") or res.get("delivery_error"):
+                if res.get("new_events") or res.get("delivered") or res.get("delivery_error") or res.get("marked_read_count"):
                     _append_log(
                         log_path,
                         f"cycle={cycle} working={res.get('working_count')} "
                         f"new={res.get('new_events')} pending={res.get('pending_count')} "
                         f"delivered={res.get('delivered')} deferred={res.get('delivery_deferred')} "
+                        f"marked_read={res.get('marked_read_count', 0)} "
                         f"err={res.get('delivery_error')}",
                     )
                 if res.get("working_count", 0) == 0 and res.get("pending_count", 0) == 0:

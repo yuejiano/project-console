@@ -166,6 +166,87 @@ def _print_output(data: Dict[str, Any], as_json: bool, text_lines: Optional[List
         print("\n".join(text_lines))
 
 
+_BLOCKING_DIAGNOSES = ("STALLED_OR_BLOCKED", "STARTUP_ERROR", "IDLE_NOT_AWAKENED")
+
+
+def _is_worker_blocked_or_waiting(w: Dict[str, Any], events: Optional[List[Dict[str, Any]]] = None) -> Tuple[bool, str]:
+    """判定员工是否处于阻塞、启动报错、未唤醒或等待人工交互态（命中时严禁自动消蓝点）。"""
+    status = str(w.get("status") or "").strip()
+    if status == "blocked":
+        return True, "worker_blocked"
+    if w.get("blocked_at_step") is not None:
+        return True, "unresolved_blocked_step"
+    diag = str(w.get("last_diagnosis") or "").strip()
+    if diag in _BLOCKING_DIAGNOSES:
+        return True, f"blocking_diagnosis:{diag}"
+    last_report = w.get("last_report")
+    if isinstance(last_report, dict) and str(last_report.get("status") or "") == "blocked":
+        return True, "last_report_blocked"
+    if events:
+        pending = core.detect_pending_user_interaction(events)
+        if pending:
+            return True, f"pending_user_interaction:{','.join(pending)}"
+    return False, ""
+
+
+def _try_mark_conversation_read(
+    conv_id: str,
+    *,
+    w: Optional[Dict[str, Any]] = None,
+    events: Optional[List[Dict[str, Any]]] = None,
+    summary: Optional[Dict[str, Any]] = None,
+    check_blocking: bool = True,
+    allow_already_read_skip: bool = False,
+) -> Dict[str, Any]:
+    """安全温和地尝试消除已完工空闲员工未读小蓝点；失败或遇非空闲/阻塞态绝不抛错。"""
+    cid = str(conv_id or "").strip()
+    if not cid:
+        return {"ok": False, "skipped": True, "reason": "empty_conversation_id"}
+
+    if check_blocking and isinstance(w, dict):
+        is_blk, blk_reason = _is_worker_blocked_or_waiting(w, events=events)
+        if is_blk:
+            return {"ok": False, "skipped": True, "reason": blk_reason}
+
+    eff_summary = summary
+    if eff_summary is None:
+        traj_res = core.fetch_all_trajectory_summaries()
+        if traj_res.get("ok"):
+            summaries = traj_res.get("summaries") or {}
+            cand = summaries.get(cid)
+            if isinstance(cand, dict):
+                eff_summary = cand
+
+    last_mod = ""
+    if isinstance(eff_summary, dict):
+        info = core.extract_trajectory_unread_info(eff_summary)
+        if not info["is_idle"]:
+            return {"ok": False, "skipped": True, "reason": f"not_idle:{info['status'] or 'UNKNOWN'}"}
+        if allow_already_read_skip and not info["needs_mark_read"]:
+            return {"ok": True, "skipped": True, "already_read": True, "last_modified_time": info["last_modified_time"]}
+        last_mod = info["last_modified_time"]
+    else:
+        rpc_data = core.fetch_conversation_state(cid)
+        run_state = core.extract_run_state(rpc_data)
+        if run_state != "RUN_STATE_IDLE":
+            return {"ok": False, "skipped": True, "reason": f"not_idle:{run_state}"}
+
+    mark_res = core.mark_conversation_read(cid, last_modified_time=last_mod)
+    if mark_res.get("ok"):
+        return {
+            "ok": True,
+            "skipped": False,
+            "last_modified_time": last_mod,
+            "last_user_view_time": mark_res.get("last_user_view_time", ""),
+        }
+    return {
+        "ok": False,
+        "skipped": False,
+        "reason": str(mark_res.get("error") or "rpc_failed"),
+        "last_modified_time": last_mod,
+    }
+
+
 def _ensure_company(state_dir: str, company_id: Optional[str]):
     state = core.load_state(state_dir)
     cid, comp = core.resolve_company(state, company_id)
@@ -1064,9 +1145,12 @@ def cmd_audit(args: argparse.Namespace) -> int:
     )
 
     lock_released = False
+    mark_read_res: Optional[Dict[str, Any]] = None
+    marked_read = False
     if args.accept or args.release_lock:
         repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
         now_str = core.now_iso()
+        worker_snapshot_before_accept = dict(w)
 
         def _commit_audit(st: Dict[str, Any]) -> bool:
             c_obj = (st.get("companies") or {}).get(cid)
@@ -1088,6 +1172,34 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
         _, lock_released = core.update_state(state_dir, _commit_audit)
 
+        if args.accept and conv_id:
+            mark_read_res = _try_mark_conversation_read(
+                conv_id,
+                w=worker_snapshot_before_accept,
+                events=events,
+                check_blocking=True,
+                allow_already_read_skip=False,
+            )
+            if mark_read_res.get("ok") and not mark_read_res.get("skipped"):
+                marked_read = True
+                mark_ts = core.now_iso()
+                mark_mod = str(mark_read_res.get("last_modified_time") or "")
+
+                def _record_mark_read(st: Dict[str, Any]) -> None:
+                    c_obj = (st.get("companies") or {}).get(cid)
+                    if not isinstance(c_obj, dict):
+                        return
+                    cur_w = (c_obj.get("workers") or {}).get(worker_id)
+                    if not isinstance(cur_w, dict):
+                        return
+                    if str(cur_w.get("conversation_id") or "").strip() != conv_id:
+                        return
+                    cur_w["last_marked_read_at"] = mark_ts
+                    if mark_mod:
+                        cur_w["last_marked_read_modified_time"] = mark_mod
+
+                core.update_state(state_dir, _record_mark_read)
+
     out = {
         "ok": True,
         "worker_id": worker_id,
@@ -1098,8 +1210,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
         "readonly_shell_write_warnings": readonly_shell_write_warnings,
         "accepted": bool(args.accept),
         "lock_released": lock_released,
+        "marked_read": marked_read,
         "git_audit": git_audit,
     }
+    if mark_read_res is not None:
+        out["mark_read_result"] = mark_read_res
     lines = [
         f"=== 验收审计：`{worker_id}`（模式={mode}） ===",
         f"目录：{work_dir} | 分支：{git_audit.get('branch') or 'N/A'} | 员工本轮触碰改动：{len(worker_touched_changes)} 个 | 工作区其他已有改动：{len(git_audit.get('other_workspace_changes') or [])} 个 | 未跟踪新文件：{len(git_audit.get('untracked_files') or [])} 个",
@@ -1127,7 +1242,12 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if git_audit.get("diff_stat"):
         lines.append("\n" + git_audit["diff_stat"])
     if args.accept:
-        lines.append(f"\n已验收通过，员工 `{worker_id}` 转为 idle" + ("，并已释放主仓写锁。" if lock_released else "。"))
+        accept_suffix = "，并已释放主仓写锁" if lock_released else ""
+        if marked_read:
+            accept_suffix += "，已自动标为已读"
+        elif mark_read_res and mark_read_res.get("skipped"):
+            accept_suffix += "（未自动标为已读，保留蓝点供核查）"
+        lines.append(f"\n已验收通过，员工 `{worker_id}` 转为 idle{accept_suffix}。")
     _print_output(out, args.json, lines)
     return 0
 
@@ -1299,6 +1419,7 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
 
     new_conv_id = create_res["new_conversation_id"]
     archived_old = False
+    old_marked_read = False
     if args.archive_old and old_conv_id:
         arch_res = core.update_conversation_annotations(
             old_conv_id,
@@ -1307,6 +1428,8 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
             tags=["project-console", "worker-retired", f"project:{cid}"],
         )
         archived_old = "error" not in arch_res
+        mr = _try_mark_conversation_read(old_conv_id, w=w, check_blocking=True, allow_already_read_skip=False)
+        old_marked_read = bool(mr.get("ok") and not mr.get("skipped"))
 
     now_str = core.now_iso()
 
@@ -1350,6 +1473,7 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         "new_conversation_id": new_conv_id,
         "generation": new_gen,
         "archived_old": archived_old,
+        "old_marked_read": old_marked_read,
         "title": new_title,
         "work_dir": work_dir,
     }
@@ -2075,6 +2199,151 @@ def cmd_cleanup_worktree(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_clear_unread(args: argparse.Namespace) -> int:
+    state_dir = core.get_state_dir(args.state_dir or None)
+    _, cid, comp = _ensure_company(state_dir, args.company_id)
+    if not comp:
+        _print_output({"ok": False, "error": "未找到活跃项目"}, args.json)
+        return 1
+
+    workers = comp.get("workers") or {}
+    worker_id = str(getattr(args, "worker_id", "") or "").strip()
+    clear_all = bool(getattr(args, "all", False) or not worker_id)
+    if not clear_all:
+        if not isinstance(workers.get(worker_id), dict):
+            _print_output({"ok": False, "error": f"员工 `{worker_id}` 不存在"}, args.json)
+            return 1
+        target_items = [(worker_id, workers[worker_id])]
+    else:
+        target_items = [(wid, w) for wid, w in workers.items() if isinstance(w, dict)]
+
+    traj_res = core.fetch_all_trajectory_summaries()
+    if not traj_res.get("ok"):
+        _print_output(
+            {"ok": False, "error": f"读取会话轨迹摘要失败: {traj_res.get('error', 'unknown error')}"},
+            args.json,
+        )
+        return 1
+    summaries = traj_res.get("summaries") or {}
+
+    cleared: List[Dict[str, Any]] = []
+    already_read: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+    ledger_updates: Dict[str, Dict[str, str]] = {}
+
+    for wid, w in target_items:
+        w_status = str(w.get("status") or "").strip()
+        conv_id = str(w.get("conversation_id") or "").strip()
+        if w_status not in ("idle", "archived"):
+            skipped.append({"worker_id": wid, "conversation_id": conv_id, "reason": f"status:{w_status or 'unknown'}"})
+            continue
+        is_blk, blk_reason = _is_worker_blocked_or_waiting(w)
+        if is_blk:
+            skipped.append({"worker_id": wid, "conversation_id": conv_id, "reason": blk_reason})
+            continue
+        if not conv_id:
+            skipped.append({"worker_id": wid, "conversation_id": "", "reason": "empty_conversation_id"})
+            continue
+
+        # 先检查当前主对话，再检查已轮岗历史对话（仅处理 IDLE 且确实未读的会话）
+        summary = summaries.get(conv_id)
+        if not isinstance(summary, dict):
+            skipped.append({"worker_id": wid, "conversation_id": conv_id, "reason": "trajectory_not_found"})
+        else:
+            info = core.extract_trajectory_unread_info(summary)
+            if not info["is_idle"]:
+                skipped.append({"worker_id": wid, "conversation_id": conv_id, "reason": f"not_idle:{info['status'] or 'UNKNOWN'}"})
+            elif not info["needs_mark_read"]:
+                already_read.append({"worker_id": wid, "conversation_id": conv_id})
+            else:
+                mr = core.mark_conversation_read(conv_id, last_modified_time=info["last_modified_time"])
+                if mr.get("ok"):
+                    cleared.append({
+                        "worker_id": wid,
+                        "conversation_id": conv_id,
+                        "last_user_view_time": mr.get("last_user_view_time", ""),
+                    })
+                    ledger_updates[wid] = {
+                        "conv_id": conv_id,
+                        "at": core.now_iso(),
+                        "last_modified_time": info["last_modified_time"],
+                    }
+                else:
+                    errors.append({
+                        "worker_id": wid,
+                        "conversation_id": conv_id,
+                        "error": str(mr.get("error") or "rpc_failed"),
+                    })
+
+        # 顺便清理该已完工/已归档员工 history 中遗留的空闲未读老对话
+        for h in (w.get("history") or []):
+            if not isinstance(h, dict):
+                continue
+            h_cid = str(h.get("conversation_id") or "").strip()
+            if not h_cid or h_cid == conv_id:
+                continue
+            h_sum = summaries.get(h_cid)
+            if not isinstance(h_sum, dict):
+                continue
+            h_info = core.extract_trajectory_unread_info(h_sum)
+            if not h_info["is_idle"] or not h_info["needs_mark_read"]:
+                continue
+            h_mr = core.mark_conversation_read(h_cid, last_modified_time=h_info["last_modified_time"])
+            if h_mr.get("ok"):
+                cleared.append({
+                    "worker_id": wid,
+                    "conversation_id": h_cid,
+                    "history": True,
+                    "last_user_view_time": h_mr.get("last_user_view_time", ""),
+                })
+            else:
+                errors.append({
+                    "worker_id": wid,
+                    "conversation_id": h_cid,
+                    "history": True,
+                    "error": str(h_mr.get("error") or "rpc_failed"),
+                })
+
+    if ledger_updates:
+        def _commit_cleared(st: Dict[str, Any]) -> None:
+            c_obj = (st.get("companies") or {}).get(cid)
+            if not isinstance(c_obj, dict):
+                return
+            c_workers = c_obj.get("workers") or {}
+            for w_id, upd in ledger_updates.items():
+                cur_w = c_workers.get(w_id)
+                if not isinstance(cur_w, dict):
+                    continue
+                if str(cur_w.get("conversation_id") or "").strip() != upd["conv_id"]:
+                    continue
+                cur_w["last_marked_read_at"] = upd["at"]
+                if upd["last_modified_time"]:
+                    cur_w["last_marked_read_modified_time"] = upd["last_modified_time"]
+
+        core.update_state(state_dir, _commit_cleared)
+
+    out = {
+        "ok": True,
+        "company_id": cid,
+        "cleared_count": len(cleared),
+        "already_read_count": len(already_read),
+        "skipped_count": len(skipped),
+        "error_count": len(errors),
+        "cleared": cleared,
+        "already_read": already_read,
+        "skipped": skipped,
+        "errors": errors,
+    }
+    lines = [
+        f"未读小蓝点清理完成：已消除 {len(cleared)} 个（原已读 {len(already_read)} 个，跳过 {len(skipped)} 个"
+        + (f"，失败 {len(errors)} 个" if errors else "")
+        + "）。"
+    ]
+    _print_output(out, args.json, lines)
+    return 0
+
+
 def cmd_archive_worker(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
     state, cid, comp = _ensure_company(state_dir, args.company_id)
@@ -2090,6 +2359,9 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
 
     conv_id = str(w.get("conversation_id") or "")
     archived_conv = False
+    marked_read = False
+    mark_ts = ""
+    mark_mod = ""
     if conv_id:
         arch_res = core.update_conversation_annotations(
             conv_id,
@@ -2098,6 +2370,11 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
             tags=["project-console", "worker-retired", f"project:{cid}"],
         )
         archived_conv = "error" not in arch_res
+        mr = _try_mark_conversation_read(conv_id, w=w, check_blocking=True, allow_already_read_skip=False)
+        if mr.get("ok") and not mr.get("skipped"):
+            marked_read = True
+            mark_ts = core.now_iso()
+            mark_mod = str(mr.get("last_modified_time") or "")
 
     now_str = core.now_iso()
     repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
@@ -2110,15 +2387,20 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
         cur_w = (c_obj.get("workers") or {}).get(worker_id)
         if isinstance(cur_w, dict):
             cur_w["status"] = "archived"
+            if marked_read:
+                cur_w["last_marked_read_at"] = mark_ts
+                if mark_mod:
+                    cur_w["last_marked_read_modified_time"] = mark_mod
             cur_w["updated_at"] = now_str
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_archive)
 
+    arch_msg = f"员工 `{worker_id}` 已归档并释放相关写锁" + ("，并已自动标为已读。" if marked_read else "。")
     _print_output(
-        {"ok": True, "worker_id": worker_id, "archived_conversation": archived_conv},
+        {"ok": True, "worker_id": worker_id, "archived_conversation": archived_conv, "marked_read": marked_read},
         args.json,
-        [f"员工 `{worker_id}` 已归档并释放相关写锁。"],
+        [arch_msg],
     )
     return 0
 
@@ -2253,6 +2535,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_arch = sub.add_parser("archive-worker", parents=[sub_common], help="归档不再需要的员工并释放写锁")
     p_arch.add_argument("--worker-id", required=True)
     p_arch.set_defaults(func=cmd_archive_worker)
+
+    p_cu = sub.add_parser("clear-unread", parents=[sub_common], help="清理已完工且空闲员工的未读小蓝点")
+    cu_group = p_cu.add_mutually_exclusive_group()
+    cu_group.add_argument("--worker-id", default="", help="指定单个员工 ID")
+    cu_group.add_argument("--all", action="store_true", help="清理全部已验收/已归档且空闲员工（默认）")
+    p_cu.set_defaults(func=cmd_clear_unread)
 
     return parser
 

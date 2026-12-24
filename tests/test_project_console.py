@@ -2629,6 +2629,481 @@ class TestProjectConsolePlugin(unittest.TestCase):
         with open(templates_path, "r", encoding="utf-8") as fh:
             self.assertIn("错峰", fh.read())
 
+    def test_mark_conversation_read_timestamp_and_merge(self) -> None:
+        fixed_now = datetime(2026, 12, 24, 11, 10, 0, 123000, tzinfo=timezone.utc)
+        # 1) lastModifiedTime 早于 now -> 取 now
+        ts_now = core.compute_last_user_view_time("2026-12-24T11:08:15.201732300Z", now_dt=fixed_now)
+        self.assertEqual(ts_now, "2026-12-24T11:10:00.123Z")
+        # 2) lastModifiedTime 晚于 now -> 取 lastModifiedTime + 1s（兼容纳秒精度）
+        ts_future = core.compute_last_user_view_time("2026-12-24T11:10:05.987654321Z", now_dt=fixed_now)
+        self.assertEqual(ts_future, "2026-12-24T11:10:06.987Z")
+        # 3) 缺失或非法时间 -> 取 now
+        self.assertEqual(core.compute_last_user_view_time("", now_dt=fixed_now), "2026-12-24T11:10:00.123Z")
+        self.assertEqual(core.compute_last_user_view_time("not-a-timestamp", now_dt=fixed_now), "2026-12-24T11:10:00.123Z")
+
+        # 4) mark_conversation_read 透传 mergeAnnotations=True 并设置 lastUserViewTime + markedAsUnread=False
+        captured = {}
+
+        def _fake_ls(method: str, body: dict, timeout: int = 10):
+            captured["method"] = method
+            captured["body"] = body
+            return {}
+
+        with mock.patch.object(core, "call_language_server_service", side_effect=_fake_ls):
+            res = core.mark_conversation_read(
+                "conv-read-1",
+                last_modified_time="2026-12-24T11:10:05.500000000Z",
+                now_dt=fixed_now,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured["method"], "UpdateConversationAnnotations")
+        self.assertEqual(captured["body"]["cascadeId"], "conv-read-1")
+        self.assertTrue(captured["body"]["mergeAnnotations"])
+        self.assertEqual(
+            captured["body"]["annotations"],
+            {"lastUserViewTime": "2026-12-24T11:10:06.500Z", "markedAsUnread": False},
+        )
+
+        # 5) RPC 报错或异常时温和降级不崩溃
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "HTTP 500"}):
+            res_err = core.mark_conversation_read("conv-read-1", now_dt=fixed_now)
+        self.assertFalse(res_err["ok"])
+        self.assertIn("HTTP 500", res_err["error"])
+
+        with mock.patch.object(core, "call_language_server_service", side_effect=RuntimeError("boom")):
+            res_exc = core.mark_conversation_read("conv-read-1", now_dt=fixed_now)
+        self.assertFalse(res_exc["ok"])
+        self.assertIn("boom", res_exc["error"])
+
+        # 6) extract_trajectory_unread_info 纳秒级比较与边界
+        info_ns = core.extract_trajectory_unread_info({
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "lastModifiedTime": "2026-12-24T11:08:15.201732300Z",
+            "annotations": {"lastUserViewTime": "2026-12-24T11:08:15.201Z"},
+        })
+        self.assertTrue(info_ns["is_idle"])
+        self.assertTrue(info_ns["needs_mark_read"])
+
+        info_missing = core.extract_trajectory_unread_info({
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "lastModifiedTime": "2026-12-24T11:08:15.201Z",
+            "annotations": {},
+        })
+        self.assertTrue(info_missing["needs_mark_read"])
+
+        info_flag = core.extract_trajectory_unread_info({
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "lastModifiedTime": "2026-12-24T11:08:15.201Z",
+            "annotations": {"lastUserViewTime": "2026-12-24T11:09:00.000Z", "markedAsUnread": True},
+        })
+        self.assertTrue(info_flag["needs_mark_read"])
+        self.assertTrue(info_flag["marked_as_unread"])
+
+        info_done = core.extract_trajectory_unread_info({
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "lastModifiedTime": "2026-12-24T11:08:15.201Z",
+            "annotations": {"lastUserViewTime": "2026-12-24T11:08:16.201Z", "markedAsUnread": False},
+        })
+        self.assertFalse(info_done["needs_mark_read"])
+
+        info_running = core.extract_trajectory_unread_info({
+            "status": "CASCADE_RUN_STATUS_RUNNING",
+            "lastModifiedTime": "2026-12-24T11:08:15.201Z",
+            "annotations": {},
+        })
+        self.assertFalse(info_running["is_idle"])
+
+    def test_audit_accept_marks_read_and_skips_blocked_or_running(self) -> None:
+        self._init_git_repo()
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "proj-1", "environment_id": ""}):
+            ctl.cmd_init(Namespace(
+                state_dir="", company_id="ur", name="UnreadCo", workspace=self.repo_dir,
+                ceo_id="ceo-ur", project_id="", pin=False, json=True,
+            ))
+
+        def _seed_worker(wid: str, cid: str, status: str, **extra) -> None:
+            def _mut(st: dict) -> None:
+                st["companies"]["ur"]["workers"][wid] = {
+                    "worker_id": wid,
+                    "role": "dev",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "repo_dir": self.repo_dir,
+                    "work_dir": self.repo_dir,
+                    "conversation_id": cid,
+                    "generation": 1,
+                    "history": [],
+                    "title": wid,
+                    "task_title": wid,
+                    "status": status,
+                    "baseline_step": -1,
+                    "dispatched_at": "2026-12-24T10:00:00Z",
+                    "rework_round": 0,
+                    **extra,
+                }
+            core.update_state(self.state_dir, _mut)
+
+        _seed_worker("w-ok", "c-ok", "review")
+        _seed_worker("w-run", "c-run", "review")
+        _seed_worker("w-blk", "c-blk", "blocked", blocked_at_step=3, last_diagnosis="STALLED_OR_BLOCKED")
+        _seed_worker("w-fail", "c-fail", "review")
+
+        summaries = {
+            "c-ok": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:00:00.123Z", "annotations": {}},
+            "c-run": {"status": "CASCADE_RUN_STATUS_RUNNING", "lastModifiedTime": "2026-12-24T11:00:00.123Z", "annotations": {}},
+            "c-blk": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:00:00.123Z", "annotations": {}},
+            "c-fail": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:05:00.000Z", "annotations": {}},
+        }
+
+        # 1) 空闲无阻塞员工自动消蓝点并写入元数据 + 输出提示
+        buf_ok = []
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True, "last_user_view_time": "2026-12-24T11:00:01.123Z"}) as mock_mr, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_ok.append
+            rc = ctl.cmd_audit(Namespace(state_dir="", company_id="ur", worker_id="w-ok", accept=True, release_lock=False, json=False))
+        self.assertEqual(rc, 0)
+        self.assertIn("已自动标为已读", "".join(buf_ok))
+        mock_mr.assert_called_once_with("c-ok", last_modified_time="2026-12-24T11:00:00.123Z")
+        w_ok = core.load_state(self.state_dir)["companies"]["ur"]["workers"]["w-ok"]
+        self.assertEqual(w_ok["status"], "idle")
+        self.assertTrue(w_ok.get("last_marked_read_at"))
+        self.assertEqual(w_ok.get("last_marked_read_modified_time"), "2026-12-24T11:00:00.123Z")
+
+        # 2) 运行中员工绝不消蓝点
+        buf_run = []
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read") as mock_mr_run, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_run.append
+            rc_run = ctl.cmd_audit(Namespace(state_dir="", company_id="ur", worker_id="w-run", accept=True, release_lock=False, json=True))
+        self.assertEqual(rc_run, 0)
+        res_run = json.loads("".join(buf_run))
+        self.assertFalse(res_run["marked_read"])
+        mock_mr_run.assert_not_called()
+
+        # 3) blocked 员工绝不消蓝点
+        buf_blk = []
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read") as mock_mr_blk, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_blk.append
+            rc_blk = ctl.cmd_audit(Namespace(state_dir="", company_id="ur", worker_id="w-blk", accept=True, release_lock=False, json=True))
+        self.assertEqual(rc_blk, 0)
+        res_blk = json.loads("".join(buf_blk))
+        self.assertFalse(res_blk["marked_read"])
+        mock_mr_blk.assert_not_called()
+
+        # 4) mark_conversation_read 失败不崩 audit --accept
+        buf_fail = []
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": False, "error": "network down"}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_fail.append
+            rc_fail = ctl.cmd_audit(Namespace(state_dir="", company_id="ur", worker_id="w-fail", accept=True, release_lock=False, json=True))
+        self.assertEqual(rc_fail, 0)
+        res_fail = json.loads("".join(buf_fail))
+        self.assertTrue(res_fail["accepted"])
+        self.assertFalse(res_fail["marked_read"])
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["ur"]["workers"]["w-fail"]["status"], "idle")
+
+    def test_daemon_auto_clears_idle_trailing_unread_idempotently(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "dm-ur"
+        state["companies"]["dm-ur"] = {
+            "company_id": "dm-ur",
+            "name": "DaemonUnread",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-dm-ur",
+            "workers": {
+                "w-idle": {
+                    "worker_id": "w-idle",
+                    "display_role": "研发",
+                    "conversation_id": "c-idle",
+                    "status": "idle",
+                    "dispatched_at": "2026-12-24T10:00:00Z",
+                    "last_marked_read_modified_time": "2026-12-24T11:00:00.000Z",
+                },
+                "w-arch": {
+                    "worker_id": "w-arch",
+                    "display_role": "调研",
+                    "conversation_id": "c-arch",
+                    "status": "archived",
+                    "dispatched_at": "2026-12-24T10:00:00Z",
+                },
+                "w-work": {
+                    "worker_id": "w-work",
+                    "display_role": "在途",
+                    "conversation_id": "c-work",
+                    "status": "working",
+                    "baseline_step": 0,
+                    "dispatched_at": "2026-12-24T11:00:00Z",
+                },
+                "w-rev": {
+                    "worker_id": "w-rev",
+                    "display_role": "待验",
+                    "conversation_id": "c-rev",
+                    "status": "review",
+                    "dispatched_at": "2026-12-24T10:00:00Z",
+                },
+                "w-blk": {
+                    "worker_id": "w-blk",
+                    "display_role": "阻塞",
+                    "conversation_id": "c-blk",
+                    "status": "blocked",
+                    "baseline_step": 0,
+                    "blocked_at_step": 1,
+                    "last_diagnosis": "STALLED_OR_BLOCKED",
+                    "dispatched_at": "2026-12-24T10:00:00Z",
+                },
+                "w-idle-blk": {
+                    "worker_id": "w-idle-blk",
+                    "display_role": "残留阻塞",
+                    "conversation_id": "c-idle-blk",
+                    "status": "idle",
+                    "last_diagnosis": "STARTUP_ERROR",
+                    "dispatched_at": "2026-12-24T10:00:00Z",
+                },
+                "w-idle-run": {
+                    "worker_id": "w-idle-run",
+                    "display_role": "真实运行中",
+                    "conversation_id": "c-idle-run",
+                    "status": "idle",
+                    "dispatched_at": "2026-12-24T10:00:00Z",
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        summaries_round1 = {
+            # 已验收员工吐了新尾句 T2 > view > T1
+            "c-idle": {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "lastModifiedTime": "2026-12-24T11:02:00.500Z",
+                "annotations": {"lastUserViewTime": "2026-12-24T11:00:01.000Z"},
+            },
+            # 已归档员工缺失 lastUserViewTime
+            "c-arch": {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "lastModifiedTime": "2026-12-24T10:30:00.000Z",
+                "annotations": {},
+            },
+            # 以下均不得被消蓝点
+            "c-work": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:05:00.000Z", "annotations": {}},
+            "c-rev": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:05:00.000Z", "annotations": {}},
+            "c-blk": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:05:00.000Z", "annotations": {}},
+            "c-idle-blk": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:05:00.000Z", "annotations": {}},
+            "c-idle-run": {"status": "CASCADE_RUN_STATUS_RUNNING", "lastModifiedTime": "2026-12-24T11:05:00.000Z", "annotations": {}},
+        }
+
+        now_ts = datetime(2026, 12, 24, 11, 10, 0, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries_round1}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True, "last_user_view_time": "2026-12-24T11:02:01.500Z"}) as mock_mr:
+            r1 = daemon.run_poll_cycle(self.state_dir, "dm-ur", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["marked_read_count"], 2)
+        called_ids = {c.args[0] for c in mock_mr.call_args_list}
+        self.assertEqual(called_ids, {"c-idle", "c-arch"})
+        self.assertEqual(r1["rpc_fatal_error"], "")
+
+        # 第 2 轮：即使服务端回显尚未刷新，因 last_marked_read_modified_time 相同，必须严格幂等不再刷 RPC
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries_round1}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}) as mock_mr2:
+            r2 = daemon.run_poll_cycle(self.state_dir, "dm-ur", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+        self.assertEqual(r2["marked_read_count"], 0)
+        mock_mr2.assert_not_called()
+
+        # 第 3 轮：c-idle 又吐了更新尾句 T3，精准补消一次
+        summaries_round3 = dict(summaries_round1)
+        summaries_round3["c-idle"] = {
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "lastModifiedTime": "2026-12-24T11:03:00.000Z",
+            "annotations": {"lastUserViewTime": "2026-12-24T11:02:01.500Z"},
+        }
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries_round3}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}) as mock_mr3:
+            r3 = daemon.run_poll_cycle(self.state_dir, "dm-ur", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+        self.assertEqual(r3["marked_read_count"], 1)
+        mock_mr3.assert_called_once_with("c-idle", last_modified_time="2026-12-24T11:03:00.000Z")
+
+    def test_clear_unread_command_filtering_and_idempotency(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "proj-1", "environment_id": ""}):
+            ctl.cmd_init(Namespace(
+                state_dir="", company_id="cu", name="ClearUnreadCo", workspace=self.repo_dir,
+                ceo_id="ceo-cu", project_id="", pin=False, json=True,
+            ))
+
+        def _seed(st: dict) -> None:
+            st["companies"]["cu"]["workers"] = {
+                "w-idle-unread": {
+                    "worker_id": "w-idle-unread",
+                    "conversation_id": "cu-1",
+                    "status": "idle",
+                    "history": [{"generation": 1, "conversation_id": "cu-1-old"}],
+                },
+                "w-idle-read": {
+                    "worker_id": "w-idle-read",
+                    "conversation_id": "cu-2",
+                    "status": "idle",
+                },
+                "w-arch-unread": {
+                    "worker_id": "w-arch-unread",
+                    "conversation_id": "cu-3",
+                    "status": "archived",
+                },
+                "w-working": {
+                    "worker_id": "w-working",
+                    "conversation_id": "cu-4",
+                    "status": "working",
+                },
+                "w-blocked": {
+                    "worker_id": "w-blocked",
+                    "conversation_id": "cu-5",
+                    "status": "blocked",
+                    "blocked_at_step": 2,
+                },
+                "w-idle-running": {
+                    "worker_id": "w-idle-running",
+                    "conversation_id": "cu-6",
+                    "status": "idle",
+                },
+            }
+
+        core.update_state(self.state_dir, _seed)
+
+        summaries = {
+            "cu-1": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:00:00.000Z", "annotations": {}},
+            "cu-1-old": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T09:00:00.000Z", "annotations": {}},
+            "cu-2": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:00:00.000Z", "annotations": {"lastUserViewTime": "2026-12-24T11:00:05.000Z"}},
+            "cu-3": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T10:00:00.000Z", "annotations": {"markedAsUnread": True, "lastUserViewTime": "2026-12-24T10:01:00.000Z"}},
+            "cu-4": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:00:00.000Z", "annotations": {}},
+            "cu-5": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:00:00.000Z", "annotations": {}},
+            "cu-6": {"status": "CASCADE_RUN_STATUS_RUNNING", "lastModifiedTime": "2026-12-24T11:00:00.000Z", "annotations": {}},
+        }
+
+        buf = []
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True, "last_user_view_time": "2026-12-24T11:01:00.000Z"}) as mock_mr, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_clear_unread(Namespace(state_dir="", company_id="cu", worker_id="", all=True, json=True))
+        self.assertEqual(rc, 0)
+        res = json.loads("".join(buf))
+        self.assertEqual(res["cleared_count"], 3)
+        self.assertEqual(res["already_read_count"], 1)
+        self.assertEqual(res["skipped_count"], 3)
+        cleared_cids = {x["conversation_id"] for x in res["cleared"]}
+        self.assertEqual(cleared_cids, {"cu-1", "cu-1-old", "cu-3"})
+        self.assertEqual(mock_mr.call_count, 3)
+
+        # 按单员工清理指定 w-idle-read（已读 -> 0 清理）
+        buf_single = []
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read") as mock_mr_s, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_single.append
+            rc_s = ctl.cmd_clear_unread(Namespace(state_dir="", company_id="cu", worker_id="w-idle-read", all=False, json=True))
+        self.assertEqual(rc_s, 0)
+        res_s = json.loads("".join(buf_single))
+        self.assertEqual(res_s["cleared_count"], 0)
+        self.assertEqual(res_s["already_read_count"], 1)
+        mock_mr_s.assert_not_called()
+
+    def test_archive_and_rotate_worker_mark_read(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "proj-1", "environment_id": ""}):
+            ctl.cmd_init(Namespace(
+                state_dir="", company_id="ar", name="ArchRotCo", workspace=self.repo_dir,
+                ceo_id="ceo-ar", project_id="", pin=False, json=True,
+            ))
+
+        def _seed(st: dict) -> None:
+            st["companies"]["ar"]["workers"] = {
+                "w-arch": {
+                    "worker_id": "w-arch",
+                    "role": "dev",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "repo_dir": self.repo_dir,
+                    "work_dir": self.repo_dir,
+                    "conversation_id": "ar-c1",
+                    "generation": 1,
+                    "status": "idle",
+                },
+                "w-arch-blk": {
+                    "worker_id": "w-arch-blk",
+                    "role": "dev",
+                    "display_role": "阻塞研发",
+                    "mode": "readonly",
+                    "repo_dir": self.repo_dir,
+                    "work_dir": self.repo_dir,
+                    "conversation_id": "ar-c-blk",
+                    "generation": 1,
+                    "status": "blocked",
+                    "blocked_at_step": 1,
+                },
+                "w-rot": {
+                    "worker_id": "w-rot",
+                    "role": "dev",
+                    "display_role": "轮岗研发",
+                    "mode": "readonly",
+                    "repo_dir": self.repo_dir,
+                    "work_dir": self.repo_dir,
+                    "conversation_id": "ar-c2",
+                    "generation": 1,
+                    "status": "idle",
+                },
+            }
+
+        core.update_state(self.state_dir, _seed)
+
+        summaries = {
+            "ar-c1": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:00:00.000Z", "annotations": {}},
+            "ar-c-blk": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:00:00.000Z", "annotations": {}},
+            "ar-c2": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:01:00.000Z", "annotations": {}},
+        }
+
+        # 1) archive-worker 空闲员工自动消蓝点并落账
+        with mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True, "last_user_view_time": "2026-12-24T11:00:01.000Z"}) as mock_mr_a:
+            rc_a = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="ar", worker_id="w-arch", json=True))
+        self.assertEqual(rc_a, 0)
+        mock_mr_a.assert_called_once_with("ar-c1", last_modified_time="2026-12-24T11:00:00.000Z")
+        w_a = core.load_state(self.state_dir)["companies"]["ar"]["workers"]["w-arch"]
+        self.assertEqual(w_a["status"], "archived")
+        self.assertEqual(w_a.get("last_marked_read_modified_time"), "2026-12-24T11:00:00.000Z")
+
+        # 2) archive-worker blocked 员工绝不误消蓝点
+        with mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read") as mock_mr_ab:
+            rc_ab = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="ar", worker_id="w-arch-blk", json=True))
+        self.assertEqual(rc_ab, 0)
+        mock_mr_ab.assert_not_called()
+
+        # 3) rotate-worker 归档老员工时同步消蓝点
+        buf_rot = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ar-c3", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True, "last_user_view_time": "2026-12-24T11:01:01.000Z"}) as mock_mr_r, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_rot.append
+            rc_r = ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="ar", worker_id="w-rot", task_title="接力",
+                handoff="继续", handoff_file=None, model=None, archive_old=True, json=True,
+            ))
+        self.assertEqual(rc_r, 0)
+        res_r = json.loads("".join(buf_rot))
+        self.assertTrue(res_r["old_marked_read"])
+        mock_mr_r.assert_called_once_with("ar-c2", last_modified_time="2026-12-24T11:01:00.000Z")
+
 
 if __name__ == "__main__":
     unittest.main()

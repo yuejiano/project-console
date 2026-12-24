@@ -8,6 +8,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from console_state import get_current_project_id, truncate_text
@@ -254,6 +255,152 @@ def update_conversation_annotations(
         {"conversationId": conv_id, "annotations": annotations},
         timeout=10,
     )
+
+
+def _parse_rfc3339_utc(ts: str) -> Optional[datetime]:
+    """安全解析 RFC3339 UTC 时间戳（兼容纳秒精度 9 位小数），失败返回 None。"""
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)$", raw)
+    if not m:
+        return None
+    head, frac, tz_part = m.group(1), m.group(2) or "", m.group(3) or ""
+    if frac:
+        frac_us = (frac + "000000")[:6]
+        normalized = f"{head}.{frac_us}{tz_part}"
+    else:
+        normalized = f"{head}{tz_part}"
+    try:
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _format_rfc3339_ms_utc(dt: datetime) -> str:
+    """格式化为标准 RFC3339 UTC 毫秒时间戳（...Z），与宿主已读时间格式一致。"""
+    utc_dt = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc_dt.microsecond // 1000:03d}Z"
+
+
+def compute_last_user_view_time(
+    last_modified_time: str = "",
+    now_dt: Optional[datetime] = None,
+) -> str:
+    """计算已读时间：max(now_utc, lastModifiedTime + 1s)，输出 RFC3339 UTC 毫秒格式。"""
+    if now_dt is None:
+        base_now = datetime.now(timezone.utc)
+    elif now_dt.tzinfo is None:
+        base_now = now_dt.replace(tzinfo=timezone.utc)
+    else:
+        base_now = now_dt.astimezone(timezone.utc)
+    mod_dt = _parse_rfc3339_utc(last_modified_time)
+    target = max(base_now, mod_dt + timedelta(seconds=1)) if mod_dt is not None else base_now
+    return _format_rfc3339_ms_utc(target)
+
+
+def fetch_all_trajectory_summaries(timeout: int = 10) -> Dict[str, Any]:
+    """调用 GetAllCascadeTrajectories 获取所有会话轨迹摘要（含 lastModifiedTime 与已读标记）。"""
+    ls_fn = _resolve_hook("call_language_server_service", call_language_server_service)
+    try:
+        resp = ls_fn("GetAllCascadeTrajectories", {}, timeout=timeout)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "summaries": {}}
+    if not isinstance(resp, dict) or "error" in resp:
+        err = str(resp.get("error") or "unexpected response") if isinstance(resp, dict) else "unexpected response"
+        return {"ok": False, "error": err, "summaries": {}}
+    summaries = resp.get("trajectorySummaries")
+    if not isinstance(summaries, dict):
+        summaries = {}
+    return {"ok": True, "summaries": summaries}
+
+
+def extract_trajectory_unread_info(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """从 GetAllCascadeTrajectories 单条摘要提取运行态与未读小蓝点判定信息。"""
+    if not isinstance(summary, dict):
+        return {
+            "status": "",
+            "is_idle": False,
+            "last_modified_time": "",
+            "last_user_view_time": "",
+            "marked_as_unread": False,
+            "needs_mark_read": False,
+        }
+    status = str(summary.get("status") or "").strip()
+    ann = summary.get("annotations") if isinstance(summary.get("annotations"), dict) else {}
+    last_mod = str(summary.get("lastModifiedTime") or "").strip()
+    last_view = str(ann.get("lastUserViewTime") or "").strip()
+    marked_unread = bool(ann.get("markedAsUnread") is True)
+
+    needs_mark_read = False
+    if marked_unread:
+        needs_mark_read = True
+    elif last_mod:
+        mod_dt = _parse_rfc3339_utc(last_mod)
+        view_dt = _parse_rfc3339_utc(last_view)
+        if mod_dt is not None:
+            needs_mark_read = (view_dt is None) or (mod_dt > view_dt)
+        elif not last_view:
+            needs_mark_read = True
+
+    return {
+        "status": status,
+        "is_idle": status == "CASCADE_RUN_STATUS_IDLE",
+        "last_modified_time": last_mod,
+        "last_user_view_time": last_view,
+        "marked_as_unread": marked_unread,
+        "needs_mark_read": needs_mark_read,
+    }
+
+
+def mark_conversation_read(
+    cascade_id: str,
+    *,
+    last_modified_time: str = "",
+    timeout: int = 10,
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """温和调用 UpdateConversationAnnotations 合并写入已读时间并清除 markedAsUnread。"""
+    cid = str(cascade_id or "").strip()
+    if not cid:
+        return {"ok": False, "error": "empty conversation_id"}
+    last_user_view_time = compute_last_user_view_time(last_modified_time, now_dt=now_dt)
+    ls_fn = _resolve_hook("call_language_server_service", call_language_server_service)
+    body = {
+        "cascadeId": cid,
+        "mergeAnnotations": True,
+        "annotations": {
+            "lastUserViewTime": last_user_view_time,
+            "markedAsUnread": False,
+        },
+    }
+    try:
+        resp = ls_fn("UpdateConversationAnnotations", body, timeout=timeout)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "last_user_view_time": last_user_view_time,
+        }
+    if not isinstance(resp, dict):
+        return {
+            "ok": False,
+            "error": "unexpected RPC response",
+            "last_user_view_time": last_user_view_time,
+        }
+    if "error" in resp:
+        return {
+            "ok": False,
+            "error": str(resp.get("error") or "RPC error"),
+            "detail": str(resp.get("detail") or ""),
+            "last_user_view_time": last_user_view_time,
+        }
+    return {"ok": True, "last_user_view_time": last_user_view_time}
 
 
 def _extract_workspace_uris(meta_resp: Dict[str, Any]) -> List[str]:
@@ -918,6 +1065,8 @@ _ORIG_HOOKS: Dict[str, Any] = {
     "call_language_server_service": call_language_server_service,
     "fetch_conversation_state": fetch_conversation_state,
     "update_conversation_annotations": update_conversation_annotations,
+    "fetch_all_trajectory_summaries": fetch_all_trajectory_summaries,
+    "mark_conversation_read": mark_conversation_read,
     "normalize_plan_execute_model_enum": normalize_plan_execute_model_enum,
     "send_message_to_conversation": send_message_to_conversation,
 }
