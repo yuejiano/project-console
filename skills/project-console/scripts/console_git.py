@@ -121,13 +121,13 @@ def remove_git_worktree(repo_path: str, worktree_dir: str, force: bool = False) 
 
 
 def _to_repo_rel_norm(file_path: str, repo_root: str) -> str:
-    abs_p = os.path.abspath(os.path.normpath(file_path))
-    abs_root = os.path.abspath(os.path.normpath(repo_root))
+    real_p = os.path.normcase(os.path.realpath(os.path.normpath(file_path)))
+    real_root = os.path.normcase(os.path.realpath(os.path.normpath(repo_root)))
     try:
-        rel = os.path.relpath(abs_p, abs_root)
+        rel = os.path.relpath(real_p, real_root)
     except ValueError:
-        return os.path.normcase(abs_p.replace("\\", "/"))
-    return os.path.normcase(rel.replace("\\", "/"))
+        return os.path.normcase(real_p).replace("\\", "/")
+    return os.path.normcase(rel).replace("\\", "/")
 
 
 def run_git_audit(

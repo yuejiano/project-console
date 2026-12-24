@@ -57,9 +57,9 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 - `clear-unread [--worker-id <id> | --all] [--json]`（批量清理已验收/已归档且空闲员工的历史遗留未读小蓝点，跳过运行中与阻塞员工）
 - `cleanup-handoffs [--all-companies] [--dry-run] [--json]`（跳过当前活跃控制台，批量补归档历史已交班且未归档的旧控制台并消蓝点）
 - `model-advice [--all-companies] [--dismiss] [--json]`（近 6 轮滑动窗口 + 非对称防横跳冷却与 ROI 稳赚门控，默认全自动开启 `auto_model_switch=True`；升级止损可打破冷却期）
-- `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--json]`（自检 `auto_eligible`：达标自动合成精简摘要并调用 `handoff-ceo --model recommended` 置顶切模，未传 `--title` 自动生成 `[项目控制台] 项目名 #N`；未达标 0 副作用静默返回）
+- `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--allow-custom-title] [--json]`（自检 `auto_eligible`：达标自动合成精简摘要并调用 `handoff-ceo --model recommended` 置顶切模，默认硬锁统一标题 `[项目控制台] 项目名 #N`，未加 `--allow-custom-title` 的自定义 `--title` 会被自动忽略；未达标 0 副作用静默返回）
 - `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（默认延续老员工模型或 `Gemini Helium (High)`，仅显式 `--model inherit` 才继承控制台）
-- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认自动生成统一对齐标题 `[项目控制台] 项目名 #N`，除非用户明确指定否则不要传 `--title`；默认 100% 保留控制台大脑当前模型与双模型/单模型态，自动取消置顶、改名为 `[已交班] 项目名 #N`、归档旧窗并消蓝点；传 `--no-archive-old` 可跳过归档）
+- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认硬锁统一对齐标题 `[项目控制台] 项目名 #N`，自动忽略未加 `--allow-custom-title` 的自定义 `--title`；默认 100% 保留控制台大脑当前模型与双模型/单模型态，自动取消置顶、改名为 `[已交班] 项目名 #N`、归档旧窗并消蓝点；传 `--no-archive-old` 可跳过归档）
 - `cleanup-worktree --worker-id <id> [--force] [--delete-branch]`
 - `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（自动按会话 ID / 唯一员工 ID 防串台精准路由）
 - `calibrate [--max-conversations 100]`（重新校准时保留自定义 `default_worker_model` 与 `stateful_tools`） | `evolve [--all] [--max-conversations 30] [--mark-reviewed]`（顺带输出各控制台模型配比建议）

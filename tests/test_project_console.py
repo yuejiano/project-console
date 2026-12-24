@@ -5016,6 +5016,214 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(mock_as_create.call_args.kwargs.get("title"), "[项目控制台] 中文示例项目 #3")
         self.assertEqual(mock_as_upd.call_args_list[0].kwargs.get("title"), "[已交班] 中文示例项目 #2")
 
+    def test_console_title_hard_lock_parser_and_override(self) -> None:
+        # 1) argparse 兼容保留 --title，并新增默认 False 的 --allow-custom-title
+        parser = ctl.build_parser()
+        p_h_def = parser.parse_args(["handoff-ceo", "--summary", "交班", "--title", "任意非标标题"])
+        self.assertEqual(p_h_def.title, "任意非标标题")
+        self.assertFalse(p_h_def.allow_custom_title)
+        p_h_allow = parser.parse_args(["handoff-ceo", "--summary", "交班", "--title", "自定义名", "--allow-custom-title"])
+        self.assertTrue(p_h_allow.allow_custom_title)
+
+        p_a_def = parser.parse_args(["auto-switch", "--title", "任意非标标题"])
+        self.assertEqual(p_a_def.title, "任意非标标题")
+        self.assertFalse(p_a_def.allow_custom_title)
+        p_a_allow = parser.parse_args(["auto-switch", "--title", "自定义名", "--allow-custom-title"])
+        self.assertTrue(p_a_allow.allow_custom_title)
+
+        # 初始化测试项目（第 1 班）
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "proj-lock", "environment_id": ""}):
+            rc_init = ctl.cmd_init(Namespace(
+                state_dir="", company_id="lock-co", name="示例项目", workspace=self.repo_dir,
+                ceo_id="ceo-lock-1", project_id="", pin=False, json=True,
+            ))
+        self.assertEqual(rc_init, 0)
+
+        # 2) handoff-ceo 未带 --allow-custom-title 传非标标题：强制忽略并输出 stderr 提示与 JSON ignored_custom_title
+        out_buf: list[str] = []
+        err_buf: list[str] = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-lock-2", "via": "StartCascade"}) as mock_h_create, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr") as fake_err:
+            fake_out.write.side_effect = out_buf.append
+            fake_err.write.side_effect = err_buf.append
+            rc_h_ign = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="lock-co", summary="交班硬锁", summary_file=None,
+                title="任意非标名", model=None, apply_advice=False, archive_old=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_h_ign, 0)
+        self.assertEqual(mock_h_create.call_args.kwargs.get("title"), "[项目控制台] 示例项目 #2")
+        res_h_ign = json.loads("".join(out_buf))
+        self.assertEqual(res_h_ign["new_title"], "[项目控制台] 示例项目 #2")
+        self.assertEqual(res_h_ign["ignored_custom_title"], "任意非标名")
+        self.assertIn("任意非标名", "".join(err_buf))
+        self.assertIn("--allow-custom-title", "".join(err_buf))
+
+        # 3) handoff-ceo 同时传 --allow-custom-title 与非标标题：正常采用自定义标题且无 ignored_custom_title
+        out_buf2: list[str] = []
+        err_buf2: list[str] = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-lock-3", "via": "StartCascade"}) as mock_h_allow, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr") as fake_err:
+            fake_out.write.side_effect = out_buf2.append
+            fake_err.write.side_effect = err_buf2.append
+            rc_h_allow = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="lock-co", summary="交班显式覆盖", summary_file=None,
+                title="自定义名", allow_custom_title=True, model=None, apply_advice=False,
+                archive_old=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_h_allow, 0)
+        self.assertEqual(mock_h_allow.call_args.kwargs.get("title"), "自定义名")
+        res_h_allow = json.loads("".join(out_buf2))
+        self.assertEqual(res_h_allow["new_title"], "自定义名")
+        self.assertNotIn("ignored_custom_title", res_h_allow)
+        self.assertEqual("".join(err_buf2), "")
+
+        # 4) auto-switch 达标时：未带 --allow-custom-title 强制忽略（含 dry-run 与真实执行），显式允许则透传生效
+        fake_advice = {
+            "auto_eligible": True,
+            "auto_action": "downgrade",
+            "auto_switch_enabled": True,
+            "recommended_model": "helium-high",
+            "recommended_model_label": "Gemini Helium (High)",
+            "current_model_label": "Gemini Neon (High)",
+            "roi_gate_reason": "测试达标",
+        }
+        dry_out_buf: list[str] = []
+        dry_err_buf: list[str] = []
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr") as fake_err:
+            fake_out.write.side_effect = dry_out_buf.append
+            fake_err.write.side_effect = dry_err_buf.append
+            rc_as_dry = ctl.cmd_auto_switch(Namespace(
+                state_dir="", company_id="lock-co", summary=None, summary_file=None,
+                title="旧版非标标题", allow_custom_title=False, dry_run=True, json=True,
+            ))
+        self.assertEqual(rc_as_dry, 0)
+        res_as_dry = json.loads("".join(dry_out_buf))
+        self.assertEqual(res_as_dry["new_title"], "[项目控制台] 示例项目 #4")
+        self.assertEqual(res_as_dry["ignored_custom_title"], "旧版非标标题")
+        self.assertIn("旧版非标标题", "".join(dry_err_buf))
+
+        as_out_buf: list[str] = []
+        as_err_buf: list[str] = []
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-lock-4", "via": "StartCascade"}) as mock_as_ign, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr") as fake_err:
+            fake_out.write.side_effect = as_out_buf.append
+            fake_err.write.side_effect = as_err_buf.append
+            rc_as_ign = ctl.cmd_auto_switch(Namespace(
+                state_dir="", company_id="lock-co", summary=None, summary_file=None,
+                title="旧版非标标题", dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_as_ign, 0)
+        self.assertEqual(mock_as_ign.call_args.kwargs.get("title"), "[项目控制台] 示例项目 #4")
+        res_as_ign = json.loads("".join(as_out_buf))
+        self.assertEqual(res_as_ign["new_title"], "[项目控制台] 示例项目 #4")
+        self.assertEqual(res_as_ign["ignored_custom_title"], "旧版非标标题")
+        self.assertIn("旧版非标标题", "".join(as_err_buf))
+
+        as_allow_buf: list[str] = []
+        as_allow_err: list[str] = []
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-lock-5", "via": "StartCascade"}) as mock_as_allow, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr") as fake_err:
+            fake_out.write.side_effect = as_allow_buf.append
+            fake_err.write.side_effect = as_allow_err.append
+            rc_as_allow = ctl.cmd_auto_switch(Namespace(
+                state_dir="", company_id="lock-co", summary=None, summary_file=None,
+                title="自定义名", allow_custom_title=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_as_allow, 0)
+        self.assertEqual(mock_as_allow.call_args.kwargs.get("title"), "自定义名")
+        res_as_allow = json.loads("".join(as_allow_buf))
+        self.assertEqual(res_as_allow["new_title"], "自定义名")
+        self.assertNotIn("ignored_custom_title", res_as_allow)
+        self.assertEqual("".join(as_allow_err), "")
+
+        # 5) 传与标准标题完全一致的 --title（未加 --allow-custom-title）：不触发忽略提示或 ignored_custom_title
+        same_buf: list[str] = []
+        same_err: list[str] = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-lock-6", "via": "StartCascade"}) as mock_h_same, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr") as fake_err:
+            fake_out.write.side_effect = same_buf.append
+            fake_err.write.side_effect = same_err.append
+            rc_same = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="lock-co", summary="交班同标", summary_file=None,
+                title="[项目控制台] 示例项目 #6", allow_custom_title=False, model=None,
+                apply_advice=False, archive_old=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_same, 0)
+        self.assertEqual(mock_h_same.call_args.kwargs.get("title"), "[项目控制台] 示例项目 #6")
+        res_same = json.loads("".join(same_buf))
+        self.assertNotIn("ignored_custom_title", res_same)
+        self.assertEqual("".join(same_err), "")
+
+        # 6) 非 JSON 模式下忽略非标标题也会在文本输出包含提示
+        txt_out_buf: list[str] = []
+        txt_err_buf: list[str] = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-lock-7", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr") as fake_err:
+            fake_out.write.side_effect = txt_out_buf.append
+            fake_err.write.side_effect = txt_err_buf.append
+            rc_txt = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="lock-co", summary="非JSON提示", summary_file=None,
+                title="旧版标题文本", allow_custom_title=False, model=None,
+                apply_advice=False, archive_old=True, dry_run=False, json=False,
+            ))
+        self.assertEqual(rc_txt, 0)
+        self.assertIn("旧版标题文本", "".join(txt_out_buf))
+        self.assertIn("--allow-custom-title", "".join(txt_out_buf))
+        self.assertIn("旧版标题文本", "".join(txt_err_buf))
+
+    def test_to_repo_rel_norm_resolves_short_and_long_paths(self) -> None:
+        # 模拟 Windows 8.3 短路径（如 RUNNER~1）与 git 返回的长路径（如 runneradmin）混用
+        root_parent = os.path.dirname(self.repo_dir)
+        short_base = os.path.join(root_parent, "RUNNER~1", "repo")
+        long_base = os.path.join(root_parent, "runneradmin", "repo")
+        short_file = os.path.join(short_base, "src", "app.py")
+        long_file = os.path.join(long_base, "src", "app.py")
+
+        def _fake_realpath(p: str) -> str:
+            return p.replace("RUNNER~1", "runneradmin")
+
+        with mock.patch("os.path.realpath", side_effect=_fake_realpath):
+            self.assertEqual(core._to_repo_rel_norm(short_file, long_base), "src/app.py")
+            self.assertEqual(core._to_repo_rel_norm(long_file, short_base), "src/app.py")
+            # 模拟大小写不敏感平台下的目录与文件名大小写差异
+            upper_short = os.path.join(root_parent, "RUNNER~1", "repo", "Docs", "README.md")
+            with mock.patch("os.path.normcase", side_effect=lambda s: s.lower()):
+                self.assertEqual(core._to_repo_rel_norm(upper_short, long_base), "docs/readme.md")
+
 
 if __name__ == "__main__":
     unittest.main()

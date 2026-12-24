@@ -10,9 +10,13 @@
 - **跨平台测试校验**：核查并确保单元测试在 Windows 与 POSIX（Ubuntu）环境下均兼容通过。
 
 ### Changed
+- **控制台标题硬锁（防旧会话覆盖）**：`handoff-ceo` 与 `auto-switch` 新增 `--allow-custom-title` 开关并保留 `--title` 兼容参数；默认硬锁统一格式 `[项目控制台] 项目名 #N`，未带 `--allow-custom-title` 传入非标 `--title` 时强制忽略并输出 stderr / 非 JSON 提示（JSON 仅在忽略时附带 `ignored_custom_title`）。
 - **统一控制台标题规范**：封装 `_format_console_title` 与 `_format_handed_off_title`，所有控制台命名入口（`init --pin`、`handoff-ceo`、`auto-switch`）统一生成 `[项目控制台] 项目名 #N`，已交班旧窗统一为 `[已交班] 项目名 #N`（`cleanup-handoffs` 继续兼容已有 `[已交班]` 前缀的历史窗口）。
 - **清理文档诱导与内部痕迹**：移除 `SKILL.md` / `README.md` 中诱导手动覆盖 `--title` 的提示，清理对外文档与主控脚本注释中的旧内部来源表述（代码兼容别名保留并标注 `legacy alias`）。
 - **完善许可证与忽略规则**：补全 `LICENSE` 版权信息为 `Copyright (c) 2026 yuejiano`，完善 `.gitignore`（补充 `.env`、`*.log`、`*.pid`、`.vscode/`、`.idea/`、`*.swp` 等）。
+
+### Fixed
+- **Windows 8.3 短路径审计失配**：将 `console_git.py` 中 `_to_repo_rel_norm` 的路径规范化改为 `os.path.normcase(os.path.realpath(os.path.normpath(...)))`，修复 Windows CI 环境下短路径（如 `RUNNER~1`）与 `git` 返回长路径（如 `runneradmin`）前缀失配导致审计归类错误的问题，并补充跨平台回归单测。
 
 ## [1.0.0] - 2026-12
 

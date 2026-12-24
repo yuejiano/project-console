@@ -1,5 +1,8 @@
 # 项目控制台 (Project Console)
 
+[![CI](https://github.com/yuejiano/project-console/actions/workflows/ci.yml/badge.svg)](https://github.com/yuejiano/project-console/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 面向 **Google Antigravity** 的单项目多智能体协作插件。你只需要在一个主对话窗口里**提目标、看战报、拍板关键决策**，无需自己操心拆几个角色、派几个人或手动维护多个窗口——调研、编码、测试与试错报错会交给各自独立的员工对话并发推进，完工或卡住时由零轮询后台守护自动汇总唤醒控制台。
 
 - **开源协议**：MIT
@@ -113,7 +116,7 @@ rm -rf "$PLUGIN_DIR"
   - 示例：`[项目控制台] DemoApp #3`、`[项目控制台] WebApp #4`、`[项目控制台] DocsSite #6`
 - **已交班旧控制台**：`[已交班] 项目名 #N`（自动取消置顶、归档并消除未读小蓝点）
 
-`init` 的项目名默认取当前左侧项目根文件夹名；`handoff-ceo` / `auto-switch` 交班时默认自动生成统一对齐标题。**无特殊需求禁止自拟 `--title` 覆盖，以免破坏列表对齐。**
+`init` 的项目名默认取当前左侧项目根文件夹名；`handoff-ceo` / `auto-switch` 交班时默认硬锁为统一对齐标题 `[项目控制台] 项目名 #N`，**自动忽略未加 `--allow-custom-title` 的自定义 `--title`**（防止旧会话破坏列表对齐；如确需显式覆盖，须同时传入 `--allow-custom-title`）。
 
 ---
 
@@ -207,10 +210,10 @@ project-console/
 | 检查与审计 | `audit` | `--worker-id <id> [--accept] [--release-lock] [--full-diff]` 对员工工作区做脏区隔离 Git 验收审计与只读写命令风险扫描 |
 | 检查与审计 | `clear-unread` | `[--worker-id <id> \| --all]` 批量清理已验收/已归档且空闲员工的遗留未读小蓝点 |
 | 轮岗与交班 | `rotate-worker` | `--worker-id <id> [--task-title <标题>] (--handoff <文本> \| --handoff-file <文件>) [--model <模型\|inherit>] [--no-archive-old]` 员工高水位透明轮岗接力 |
-| 轮岗与交班 | `handoff-ceo` | `(--summary <文本> \| --summary-file <文件>) [--title <标题>] [--model <模型\|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]` 控制台自动置顶交班（默认生成 `[项目控制台] 项目名 #N`，旧窗改名 `[已交班] 项目名 #N` 并归档） |
+| 轮岗与交班 | `handoff-ceo` | `(--summary <文本> \| --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <模型\|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]` 控制台自动置顶交班（默认硬锁 `[项目控制台] 项目名 #N` 并自动忽略未加 `--allow-custom-title` 的自定义 `--title`，旧窗改名 `[已交班] 项目名 #N` 并归档） |
 | 轮岗与交班 | `cleanup-handoffs` | `[--all-companies] [--dry-run]` 跳过当前活跃控制台，批量补归档历史已交班且未归档的旧控制台并消蓝点 |
 | 模型与体检 | `model-advice` | `[--all-companies] [--dismiss]` 基于近 6 轮窗口评估控制台模型升降级建议与 ROI 自动切模门控（`--dismiss` 冷却 6 轮） |
-| 模型与体检 | `auto-switch` | `[--summary <文本> \| --summary-file <文件>] [--title <标题>] [--dry-run]` 自检 `auto_eligible`，达标自动置顶切模（默认统一标题），未达标 0 副作用静默返回 |
+| 模型与体检 | `auto-switch` | `[--summary <文本> \| --summary-file <文件>] [--title <标题>] [--allow-custom-title] [--dry-run]` 自检 `auto_eligible`，达标自动置顶切模（默认硬锁统一标题并忽略未加 `--allow-custom-title` 的自定义 `--title`），未达标 0 副作用静默返回 |
 | 模型与体检 | `calibrate` | `[--max-conversations 100]` 纯本地只读扫描历史对话生成匿名校准配置（保留用户自定义 `default_worker_model` 与 `stateful_tools`） |
 | 模型与体检 | `evolve` | `[--all] [--max-conversations 30] [--mark-reviewed]` 纯只读增量自迭代体检，输出分层改进提案 |
 | 守护进程 | `watch-start` | `[--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5] [--debounce-seconds 45]` 启动零轮询后台守护（宿主支持时优先用 `IsDaemon=True` 直接运行 `console_daemon.py`） |

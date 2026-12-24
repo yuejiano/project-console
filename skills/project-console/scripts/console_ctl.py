@@ -271,6 +271,22 @@ def _format_handed_off_title(comp_name: str, gen: int) -> str:
     return f"[已交班] {comp_name} #{gen}"
 
 
+def _resolve_console_handoff_title(
+    comp_name: str,
+    new_gen: int,
+    raw_title: Optional[str],
+    allow_custom_title: bool,
+) -> Tuple[str, str]:
+    """解析交班目标标题，默认硬锁为统一标准格式，返回 (new_title, ignored_custom_title)。"""
+    standard_title = _format_console_title(comp_name, new_gen)
+    requested_title = str(raw_title or "").strip()
+    if allow_custom_title and requested_title:
+        return requested_title, ""
+    if requested_title and requested_title != standard_title:
+        return standard_title, requested_title
+    return standard_title, ""
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
     ceo_conv_id = (args.ceo_id or core.get_current_conversation_id()).strip()
@@ -1525,11 +1541,22 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     old_gen = int(comp.get("ceo_generation", 1))
     comp_name = str(comp.get("name") or cid)
     new_gen = old_gen + 1
-    new_title = (args.title or _format_console_title(comp_name, new_gen)).strip()
+    allow_custom_title = bool(getattr(args, "allow_custom_title", False))
+    new_title, ignored_custom_title = _resolve_console_handoff_title(
+        comp_name, new_gen, getattr(args, "title", ""), allow_custom_title
+    )
     archive_old = bool(getattr(args, "archive_old", True))
 
     warnings: List[str] = []
-    if not args.title and ("[续]" in comp_name):
+    ignore_title_notice = ""
+    if ignored_custom_title:
+        ignore_title_notice = (
+            f"已忽略未加 --allow-custom-title 的非标标题“{ignored_custom_title}”，"
+            f"强制使用标准标题“{new_title}”。"
+        )
+        warnings.append(ignore_title_notice)
+        print(f"[project-console] {ignore_title_notice}", file=sys.stderr)
+    if new_title == _format_console_title(comp_name, new_gen) and ("[续]" in comp_name):
         warnings.append("项目名中包含旧 [续] 标记，建议清理项目名并保留默认统一标题格式“[项目控制台] 项目名 #N”。")
 
     active_lines: List[str] = []
@@ -1606,6 +1633,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             "prompt_preview": prompt,
             "warnings": warnings,
         }
+        if ignored_custom_title:
+            dry_out["ignored_custom_title"] = ignored_custom_title
         if advice_used is not None:
             dry_out["advice_verdict"] = advice_used.get("verdict")
             dry_out["recommended_model"] = advice_used.get("recommended_model") or ""
@@ -1836,6 +1865,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "old_marked_read": old_marked_read,
         "warnings": all_warnings,
     }
+    if ignored_custom_title:
+        out["ignored_custom_title"] = ignored_custom_title
     if old_archive_warning:
         out["old_archive_warning"] = old_archive_warning
     if old_mark_read_result is not None:
@@ -1860,6 +1891,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "- 后台守护进程将在下一轮自动改向新项目控制台投递战报。",
         "- 请点击左侧列表顶部置顶的新项目控制台窗口继续指挥。",
     ]
+    if ignore_title_notice:
+        lines.insert(1, f"- 提示：{ignore_title_notice}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -1935,6 +1968,7 @@ def cmd_auto_switch(args: argparse.Namespace) -> int:
     custom_summary = _read_text_arg(getattr(args, "summary", None), getattr(args, "summary_file", None), "交班摘要")
     eff_summary = custom_summary.strip() or _build_auto_switch_summary(comp, cid, advice)
     eff_title = str(getattr(args, "title", "") or "").strip()
+    allow_custom_title = bool(getattr(args, "allow_custom_title", False))
 
     handoff_args = argparse.Namespace(
         state_dir=args.state_dir,
@@ -1942,6 +1976,7 @@ def cmd_auto_switch(args: argparse.Namespace) -> int:
         summary=eff_summary,
         summary_file=None,
         title=eff_title,
+        allow_custom_title=allow_custom_title,
         model="recommended",
         apply_advice=True,
         archive_old=True,
@@ -1949,23 +1984,43 @@ def cmd_auto_switch(args: argparse.Namespace) -> int:
         json=bool(getattr(args, "json", False)),
     )
     if getattr(args, "dry_run", False):
-        dry_out = {
+        comp_name = str(comp.get("name") or cid)
+        new_gen = int(comp.get("ceo_generation", 1)) + 1
+        new_title, ignored_custom_title = _resolve_console_handoff_title(
+            comp_name, new_gen, eff_title, allow_custom_title
+        )
+        ignore_title_notice = ""
+        if ignored_custom_title:
+            ignore_title_notice = (
+                f"已忽略未加 --allow-custom-title 的非标标题“{ignored_custom_title}”，"
+                f"强制使用标准标题“{new_title}”。"
+            )
+            print(f"[project-console] {ignore_title_notice}", file=sys.stderr)
+        dry_out: Dict[str, Any] = {
             "ok": True,
             "company_id": cid,
             "dry_run": True,
             "switched": False,
             "auto_eligible": True,
             "auto_action": auto_action,
+            "new_title": new_title,
             "archive_old_planned": bool(comp.get("ceo_conversation_id")),
             "recommended_model": advice.get("recommended_model") or "",
             "recommended_model_label": advice.get("recommended_model_label") or "",
             "reason": roi_reason,
             "summary_preview": eff_summary,
         }
+        dry_lines = [
+            f"[演练] 自动切模就绪（{auto_action} -> {advice.get('recommended_model_label')}）：{roi_reason}",
+            f"- 预计新标题：{new_title}",
+        ]
+        if ignored_custom_title:
+            dry_out["ignored_custom_title"] = ignored_custom_title
+            dry_lines.append(f"- 提示：{ignore_title_notice}")
         _print_output(
             dry_out,
             args.json,
-            [f"[演练] 自动切模就绪（{auto_action} -> {advice.get('recommended_model_label')}）：{roi_reason}"],
+            dry_lines,
         )
         return 0
     return cmd_handoff_ceo(handoff_args)
@@ -2993,7 +3048,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hceo = sub.add_parser("handoff-ceo", parents=[sub_common], help="项目控制台自动置顶交班")
     p_hceo.add_argument("--summary", default=None)
     p_hceo.add_argument("--summary-file", default=None)
-    p_hceo.add_argument("--title", default="", help="可选覆盖标题（默认自动生成统一格式“[项目控制台] 项目名 #N”，除非用户明确指定否则勿传）")
+    p_hceo.add_argument("--title", default="", help="可选覆盖标题（默认硬锁统一格式“[项目控制台] 项目名 #N”；未加 --allow-custom-title 时非标标题会被自动忽略，防止旧会话破坏对齐）")
+    p_hceo.add_argument("--allow-custom-title", action="store_true", help="显式允许使用自定义 --title 覆盖统一标准标题“[项目控制台] 项目名 #N”")
     p_hceo.add_argument("--model", default=None, help="可选切换新控制台单模型（如 helium-high / neon-high，或 recommended 按最新建议自动切换；不传则 100%% 保留原模型）")
     p_hceo.add_argument("--apply-advice", action="store_true", help="等价于 --model recommended，按当前升降级建议一键切换")
     p_hceo.add_argument("--archive-old", dest="archive_old", action="store_true", default=True, help="交班后自动归档旧控制台（默认开启）")
@@ -3014,7 +3070,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_as = sub.add_parser("auto-switch", parents=[sub_common], help="按 ROI 防横跳门控一键自检并自动置顶切模（未达标则 0 副作用静默返回）")
     p_as.add_argument("--summary", default=None, help="可选定制交班摘要（省略则自动合成精简摘要）")
     p_as.add_argument("--summary-file", default=None, help="可选定制交班摘要文件")
-    p_as.add_argument("--title", default="", help="可选覆盖标题（默认自动生成统一格式“[项目控制台] 项目名 #N”，除非用户明确指定否则勿传）")
+    p_as.add_argument("--title", default="", help="可选覆盖标题（默认硬锁统一格式“[项目控制台] 项目名 #N”；未加 --allow-custom-title 时非标标题会被自动忽略，防止旧会话破坏对齐）")
+    p_as.add_argument("--allow-custom-title", action="store_true", help="显式允许使用自定义 --title 覆盖统一标准标题“[项目控制台] 项目名 #N”")
     p_as.add_argument("--dry-run", action="store_true", help="仅演练判定与摘要，不实际创建新窗口")
     p_as.set_defaults(func=cmd_auto_switch)
 
