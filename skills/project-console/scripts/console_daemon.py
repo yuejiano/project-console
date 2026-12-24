@@ -48,6 +48,42 @@ def _append_log(log_path: str, message: str) -> None:
         pass
 
 
+def _is_report_stale(last_report: Dict[str, Any], w_raw: Dict[str, Any]) -> bool:
+    """判断未通知的回报是否属于历史旧轮派单残留。"""
+    rep_ts_raw = str(last_report.get("reported_at") or "").strip()
+    snap_dispatched_at = str(w_raw.get("dispatched_at") or "")
+    rep_recorded_step = last_report.get("reported_at_step")
+    last_notified_step_raw = w_raw.get("last_notified_step")
+    last_notified_step_int = last_notified_step_raw if isinstance(last_notified_step_raw, int) else None
+    rep_dt = core.parse_iso_datetime(rep_ts_raw) if rep_ts_raw else None
+    disp_dt = core.parse_iso_datetime(snap_dispatched_at) if snap_dispatched_at else None
+    step_advanced = (
+        isinstance(rep_recorded_step, int)
+        and last_notified_step_int is not None
+        and rep_recorded_step > last_notified_step_int
+    )
+    return bool(
+        rep_dt is not None
+        and disp_dt is not None
+        and rep_dt < disp_dt
+        and not step_advanced
+    )
+
+
+def _has_post_report_activity(events: List[Dict[str, Any]], after_step: int) -> bool:
+    """检测员工调用 report-done 之后是否真正开始了新工作（排除收尾回显与最终纯文本回复）。"""
+    for obj in events:
+        step_idx = obj.get("step_index")
+        if not isinstance(step_idx, int) or step_idx <= after_step:
+            continue
+        ev_type = obj.get("type")
+        if ev_type == "USER_INPUT":
+            return True
+        if ev_type == "PLANNER_RESPONSE" and obj.get("tool_calls"):
+            return True
+    return False
+
+
 def _event_dedup_key(ev: Dict[str, Any]) -> str:
     return f"{ev.get('type', '')}:{ev.get('worker_id', '')}:{ev.get('step', '')}:{ev.get('conversation_id', '')}"
 
@@ -144,7 +180,7 @@ def run_poll_cycle(
             ):
                 idle_unread_candidates.append((wid, w_raw))
             continue
-        if orig_status not in ("working", "blocked"):
+        if orig_status not in ("working", "blocked", "review"):
             continue
         conv_id = str(w_raw.get("conversation_id") or "").strip()
         if not conv_id:
@@ -158,53 +194,59 @@ def run_poll_cycle(
         report_ts_check = ""
 
         last_report = w_raw.get("last_report")
+        last_notified_step_raw = w_raw.get("last_notified_step")
+        last_notified_step_int = last_notified_step_raw if isinstance(last_notified_step_raw, int) else None
         if isinstance(last_report, dict) and last_report.get("notified") is False:
             rep_status = str(last_report.get("status") or "done")
             rep_summary = str(last_report.get("summary") or "员工已主动回报").strip()
-            rep_ts = str(last_report.get("reported_at") or core.now_iso())
-            t_path_rep = core.find_transcript_path(eff_brain, conv_id)
-            _, rep_transcript_step = core.load_transcript(t_path_rep)
+            rep_ts_raw = str(last_report.get("reported_at") or "").strip()
+            rep_ts = rep_ts_raw or core.now_iso()
             rep_recorded_step = last_report.get("reported_at_step")
-            if isinstance(rep_recorded_step, int) and rep_recorded_step > rep_transcript_step:
-                eff_rep_step = rep_recorded_step
-            elif rep_transcript_step >= 0:
-                eff_rep_step = rep_transcript_step
-            elif isinstance(w_raw.get("last_seen_step"), int):
-                eff_rep_step = int(w_raw["last_seen_step"])
-            else:
-                eff_rep_step = int(w_raw.get("baseline_step", -1))
 
-            if rep_status == "blocked":
-                w_patch["status"] = "blocked"
-                w_patch["blocked_at_step"] = eff_rep_step
-                w_patch["last_seen_step"] = eff_rep_step
-                ev_type = "WORKER_BLOCKED"
-            else:
-                w_patch["status"] = "review"
-                w_patch["blocked_at_step"] = None
-                w_patch["last_seen_step"] = eff_rep_step
-                ev_type = "WORKER_DONE"
-            report_mark_notified = True
-            report_ts_check = rep_ts
-            w_patch["last_notified_state"] = ev_type
-            w_patch["last_notified_step"] = eff_rep_step
-            new_events_to_add.append({
-                "type": ev_type,
-                "worker_id": wid,
-                "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
-                "conversation_id": conv_id,
-                "step": f"report:{rep_ts}",
-                "summary": rep_summary,
-                "created_at": rep_ts,
-            })
-            worker_updates[wid] = {
-                "conv_id": conv_id,
-                "dispatched_at": snap_dispatched_at,
-                "patch": w_patch,
-                "report_mark_notified": report_mark_notified,
-                "report_ts_check": report_ts_check,
-            }
-            continue
+            # 归属本轮派单校验：防止历史过期回报污染；满足 reported_at >= dispatched_at 或 reported_at_step > last_notified_step 即有效
+            if not _is_report_stale(last_report, w_raw):
+                t_path_rep = core.find_transcript_path(eff_brain, conv_id)
+                _, rep_transcript_step = core.load_transcript(t_path_rep)
+                if isinstance(rep_recorded_step, int) and rep_recorded_step > rep_transcript_step:
+                    eff_rep_step = rep_recorded_step
+                elif rep_transcript_step >= 0:
+                    eff_rep_step = rep_transcript_step
+                elif isinstance(w_raw.get("last_seen_step"), int):
+                    eff_rep_step = int(w_raw["last_seen_step"])
+                else:
+                    eff_rep_step = int(w_raw.get("baseline_step", -1))
+
+                if rep_status == "blocked":
+                    w_patch["status"] = "blocked"
+                    w_patch["blocked_at_step"] = eff_rep_step
+                    w_patch["last_seen_step"] = eff_rep_step
+                    ev_type = "WORKER_BLOCKED"
+                else:
+                    w_patch["status"] = "review"
+                    w_patch["blocked_at_step"] = None
+                    w_patch["last_seen_step"] = eff_rep_step
+                    ev_type = "WORKER_DONE"
+                report_mark_notified = True
+                report_ts_check = rep_ts_raw or rep_ts
+                w_patch["last_notified_state"] = ev_type
+                w_patch["last_notified_step"] = eff_rep_step
+                new_events_to_add.append({
+                    "type": ev_type,
+                    "worker_id": wid,
+                    "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
+                    "conversation_id": conv_id,
+                    "step": f"report:{rep_ts}",
+                    "summary": rep_summary,
+                    "created_at": rep_ts,
+                })
+                worker_updates[wid] = {
+                    "conv_id": conv_id,
+                    "dispatched_at": snap_dispatched_at,
+                    "patch": w_patch,
+                    "report_mark_notified": report_mark_notified,
+                    "report_ts_check": report_ts_check,
+                }
+                continue
 
         rpc_data = core.fetch_conversation_state(conv_id)
         rpc_calls_made += 1
@@ -265,7 +307,86 @@ def run_poll_cycle(
             max_step > blocked_at_step and not wd.get("blocking_signals")
         )
 
-        if diag == "IDLE_DONE":
+        # review 态员工：仅在真实重新开工或推进新步骤时自愈/补推，绝不对静默待验刷屏
+        has_notified_done_report = (
+            isinstance(last_report, dict)
+            and last_report.get("notified") is True
+            and str(last_report.get("status") or "") == "done"
+        )
+        rep_notified_step = (
+            int(last_report["reported_at_step"])
+            if has_notified_done_report and isinstance(last_report.get("reported_at_step"), int)
+            else None
+        )
+        review_ref_candidates = [
+            x for x in (
+                last_notified_step_int,
+                rep_notified_step,
+                int(w_raw["last_seen_step"]) if isinstance(w_raw.get("last_seen_step"), int) else None,
+            )
+            if x is not None
+        ]
+        review_ref_step = max(review_ref_candidates) if review_ref_candidates else baseline_step
+        review_has_new_step = max_step > review_ref_step
+        if has_notified_done_report and rep_notified_step is not None and review_has_new_step:
+            # 正式 report-done 后的工具回显与最终纯文本总结不视为新开工，避免重复推 WORKER_DONE
+            review_has_new_step = _has_post_report_activity(events, after_step=rep_notified_step)
+
+        if orig_status == "review":
+            can_reenter_working = (
+                review_has_new_step
+                if (has_notified_done_report and rep_notified_step is not None)
+                else (
+                    run_state == "RUN_STATE_RUNNING"
+                    or diag in ("ACTIVE_BACKGROUND_TASK", "WAITING_SUBAGENT")
+                )
+            )
+            if can_reenter_working and (
+                run_state == "RUN_STATE_RUNNING"
+                or diag in ("ACTIVE_RUNNING", "ACTIVE_BACKGROUND_TASK", "WAITING_SUBAGENT")
+            ):
+                eff_status = "working"
+                w_patch["status"] = "working"
+                w_patch["last_notified_state"] = ""
+                w_patch["last_notified_step"] = None
+            elif diag == "IDLE_DONE" and review_has_new_step:
+                if not (last_notified_state == "WORKER_DONE" and last_notified_step == max_step):
+                    eff_status = "review"
+                    w_patch["status"] = "review"
+                    w_patch["blocked_at_step"] = None
+                    w_patch["last_notified_state"] = "WORKER_DONE"
+                    w_patch["last_notified_step"] = max_step
+                    preview = core.truncate_text(wd["latest_reply_preview"].replace("\n", " "), 180, compact=True)
+                    summary = (preview or f"步数已推进至 {max_step}，请执行 audit/check 验收。") + stateful_note
+                    new_events_to_add.append({
+                        "type": "WORKER_DONE",
+                        "worker_id": wid,
+                        "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
+                        "conversation_id": conv_id,
+                        "step": max_step,
+                        "summary": summary,
+                        "created_at": core.now_iso(),
+                    })
+            elif diag == "STALLED_OR_BLOCKED" and (
+                review_has_new_step or (not has_notified_done_report and wd.get("blocking_signals"))
+            ):
+                if not (last_notified_state == "WORKER_BLOCKED" and last_notified_step == max_step):
+                    eff_status = "blocked"
+                    w_patch["status"] = "blocked"
+                    w_patch["blocked_at_step"] = max_step
+                    w_patch["last_notified_state"] = "WORKER_BLOCKED"
+                    w_patch["last_notified_step"] = max_step
+                    sigs = "、".join(wd.get("blocking_signals") or []) or f"停滞超过 {stall_minutes} 分钟无新日志"
+                    new_events_to_add.append({
+                        "type": "WORKER_BLOCKED",
+                        "worker_id": wid,
+                        "display_role": w_raw.get("display_role") or w_raw.get("role") or wid,
+                        "conversation_id": conv_id,
+                        "step": max_step,
+                        "summary": f"标题：{w_raw.get('title') or wid}；原因：{sigs}。{stateful_note}",
+                        "created_at": core.now_iso(),
+                    })
+        elif diag == "IDLE_DONE":
             if can_heal_from_blocked and not (last_notified_state == "WORKER_DONE" and last_notified_step == max_step):
                 eff_status = "review"
                 w_patch["status"] = "review"
@@ -480,12 +601,22 @@ def run_poll_cycle(
             added += 1
         comp["pending_events"] = cur_pending
         comp["daemon_last_heartbeat_at"] = core.now_iso()
+        unnotified_review_count = 0
+        for _w in comp_workers.values():
+            if not isinstance(_w, dict):
+                continue
+            if str(_w.get("status") or "") != "review":
+                continue
+            _rep = _w.get("last_report")
+            if isinstance(_rep, dict) and _rep.get("notified") is False and not _is_report_stale(_rep, _w):
+                unnotified_review_count += 1
         return {
             "missing": False,
             "new_events": added,
             "events_to_send": list(cur_pending),
             "ceo_conv_id": str(comp.get("ceo_conversation_id") or "").strip(),
             "company_name": str(comp.get("name") or cid),
+            "unnotified_review_count": unnotified_review_count,
         }
 
     _, merge_res = core.update_state(state_dir, _merge_poll)
@@ -596,6 +727,7 @@ def run_poll_cycle(
         "delivery_error": delivery_error,
         "rpc_fatal_error": rpc_fatal_error,
         "marked_read_count": marked_read_count,
+        "unnotified_review_count": int(merge_res.get("unnotified_review_count", 0)),
     }
 
 
@@ -701,7 +833,11 @@ def main() -> int:
                         f"marked_read={res.get('marked_read_count', 0)} "
                         f"err={res.get('delivery_error')}",
                     )
-                if res.get("working_count", 0) == 0 and res.get("pending_count", 0) == 0:
+                if (
+                    res.get("working_count", 0) == 0
+                    and res.get("pending_count", 0) == 0
+                    and res.get("unnotified_review_count", 0) == 0
+                ):
                     if idle_since is None:
                         idle_since = time.monotonic()
                     elif time.monotonic() - idle_since >= idle_exit_sec:

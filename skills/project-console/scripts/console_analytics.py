@@ -1470,6 +1470,36 @@ def inspect_trajectory_startup_error(conv_id: str, baseline_step: int = -1) -> s
     return ""
 
 
+_BG_TASK_START_RE = re.compile(
+    r"Tool is running as a background task with task id:\s*(?:[^\s\"'/]+/)?([^\s\"']+)",
+    flags=re.IGNORECASE,
+)
+_BG_TASK_DONE_RE_LIST: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r'Task id "(?:[^"]*/)?([^/"]+)"\s+(?:finished|was\s+killed|killed|cancelled|canceled|stopped|terminated)\b',
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(task-\d+)\b[^\n]*(?:finished with result|was\s+killed|cancelled|canceled|terminated)",
+        flags=re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:killed|cancelled|canceled)\s+task[:\s]+\"?(?:[^/\s\"']*/)?(task-\d+)\"?",
+        flags=re.IGNORECASE,
+    ),
+)
+DEFAULT_BG_WAIT_TIMEOUT_SECONDS = 600
+
+
+def _is_daemon_tool_call(tc: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(tc, dict):
+        return False
+    if str(tc.get("name") or "") != "run_command":
+        return False
+    args = parse_tool_args(tc.get("args"))
+    return args.get("IsDaemon") is True
+
+
 def analyze_watchdog(
     events: List[Dict[str, Any]],
     run_state: str,
@@ -1503,27 +1533,60 @@ def analyze_watchdog(
     active_task_idle: Optional[int] = None
     blocking_signals: List[str] = []
     finished_tasks = set()
+    started_tasks: Dict[str, Optional[float]] = {}
+    old_started_tasks = set()
+    daemon_tasks = set()
+    pending_tool_calls: List[Dict[str, Any]] = []
+
     for obj in events:
-        if obj.get("type") in ("SYSTEM_MESSAGE", "GENERIC"):
+        ev_type = obj.get("type")
+        step_idx = obj.get("step_index")
+        is_current_round = not (isinstance(step_idx, int) and baseline_step >= 0 and step_idx <= baseline_step)
+
+        if ev_type == "USER_INPUT":
+            pending_tool_calls = []
+        elif ev_type == "PLANNER_RESPONSE":
+            tcs = obj.get("tool_calls") or []
+            pending_tool_calls = [tc for tc in tcs if isinstance(tc, dict)]
+        elif ev_type in ("SYSTEM_MESSAGE", "GENERIC"):
+            matched_tc: Optional[Dict[str, Any]] = None
+            if ev_type == "GENERIC" and pending_tool_calls:
+                matched_tc = pending_tool_calls.pop(0)
             txt = str(obj.get("content") or "")
-            for m in re.finditer(r'Task id "[^"]*/([^/"]+)" finished', txt):
-                finished_tasks.add(m.group(1))
-            for m in re.finditer(r"(task-\d+)[^\n]*finished with result", txt):
-                finished_tasks.add(m.group(1))
+            if txt:
+                for pat in _BG_TASK_DONE_RE_LIST:
+                    for m in pat.finditer(txt):
+                        finished_tasks.add(m.group(1))
+                m_start = _BG_TASK_START_RE.search(txt)
+                if m_start:
+                    tid = m_start.group(1).strip()
+                    if tid:
+                        if _is_daemon_tool_call(matched_tc):
+                            daemon_tasks.add(tid)
+                        if is_current_round:
+                            ev_dt = parse_iso_datetime(str(obj.get("created_at") or "").strip())
+                            started_tasks[tid] = ev_dt.timestamp() if ev_dt is not None else None
+                        else:
+                            old_started_tasks.add(tid)
 
     tasks_dir = os.path.join(conv_dir, ".system_generated", "tasks") if conv_dir else ""
+    task_log_idle_map: Dict[str, int] = {}
     if tasks_dir and os.path.isdir(tasks_dir):
         try:
             for fn in os.listdir(tasks_dir):
                 fp = os.path.join(tasks_dir, fn)
                 if not os.path.isfile(fp):
                     continue
-                if os.path.splitext(fn)[0] in finished_tasks:
+                tid = os.path.splitext(fn)[0]
+                if tid in finished_tasks or tid in daemon_tasks:
+                    continue
+                if tid in old_started_tasks and tid not in started_tasks:
                     continue
                 st = os.stat(fp)
+                log_idle = max(0, int(now_epoch_val - st.st_mtime))
+                task_log_idle_map[tid] = log_idle
                 if st.st_size <= 0:
                     continue
-                log_idle = max(0, int(now_epoch_val - st.st_mtime))
                 if active_task_idle is None or log_idle < active_task_idle:
                     active_task_idle = log_idle
                 tail_txt = read_file_tail(fp)
@@ -1533,12 +1596,31 @@ def analyze_watchdog(
         except OSError:
             pass
 
+    active_background_tasks: List[str] = []
+    unresolved_task_idle: Optional[int] = None
+    has_unknown_age_bg_task = False
+    for tid, start_ts in started_tasks.items():
+        if tid in finished_tasks or tid in daemon_tasks:
+            continue
+        active_background_tasks.append(tid)
+        cand_idle: Optional[int] = task_log_idle_map.get(tid)
+        if start_ts is not None:
+            start_idle = max(0, int(now_epoch_val - start_ts))
+            cand_idle = min(cand_idle, start_idle) if cand_idle is not None else start_idle
+        if cand_idle is None:
+            has_unknown_age_bg_task = True
+        elif unresolved_task_idle is None or cand_idle < unresolved_task_idle:
+            unresolved_task_idle = cand_idle
+
     for sig in detect_pending_user_interaction(events):
         if sig not in blocking_signals:
             blocking_signals.append(sig)
 
     active_subagents = 0
     for obj in events:
+        step_idx = obj.get("step_index")
+        if isinstance(step_idx, int) and baseline_step >= 0 and step_idx <= baseline_step:
+            continue
         if obj.get("type") == "PLANNER_RESPONSE":
             for tc in (obj.get("tool_calls") or []):
                 if isinstance(tc, dict) and str(tc.get("name") or "") == "invoke_subagent":
@@ -1546,15 +1628,32 @@ def analyze_watchdog(
         elif obj.get("type") == "SYSTEM_MESSAGE" and active_subagents > 0:
             if "[Message]" in str(obj.get("content") or ""):
                 active_subagents = max(0, active_subagents - 1)
-    waiting_subagent = active_subagents > 0 and run_state == "RUN_STATE_RUNNING"
 
     stall_sec = max(1, stall_minutes) * 60
+    bg_wait_timeout_sec = max(stall_sec * 2, DEFAULT_BG_WAIT_TIMEOUT_SECONDS)
+    has_live_bg_task = bool(active_background_tasks) and (
+        has_unknown_age_bg_task
+        or unresolved_task_idle is None
+        or unresolved_task_idle < bg_wait_timeout_sec
+    )
+    has_stale_bg_task = bool(active_background_tasks) and not has_live_bg_task
+    has_live_subagent = active_subagents > 0 and (idle_seconds is None or idle_seconds < bg_wait_timeout_sec)
+    waiting_subagent = active_subagents > 0 and run_state == "RUN_STATE_RUNNING"
+
     dispatch_dt = parse_iso_datetime(dispatched_at)
     since_dispatch_sec = max(0, int(now_epoch_val - dispatch_dt.timestamp())) if dispatch_dt else None
     startup_error = ""
 
     if run_state == "RUN_STATE_IDLE":
-        if max_step > baseline_step:
+        if blocking_signals and (active_background_tasks or active_subagents > 0):
+            diagnosis = "STALLED_OR_BLOCKED"
+        elif has_live_bg_task:
+            diagnosis = "ACTIVE_BACKGROUND_TASK"
+        elif has_stale_bg_task:
+            diagnosis = "STALLED_OR_BLOCKED"
+        elif has_live_subagent:
+            diagnosis = "WAITING_SUBAGENT"
+        elif max_step > baseline_step:
             diagnosis = "IDLE_DONE"
         elif since_dispatch_sec is not None and since_dispatch_sec < UNAWAKENED_GRACE_SECONDS:
             diagnosis = "ACTIVE_RUNNING"
@@ -1568,6 +1667,8 @@ def analyze_watchdog(
     elif run_state == "RUN_STATE_RUNNING":
         if blocking_signals:
             diagnosis = "STALLED_OR_BLOCKED"
+        elif has_live_bg_task and idle_seconds is not None and idle_seconds >= stall_sec:
+            diagnosis = "ACTIVE_BACKGROUND_TASK"
         elif active_task_idle is not None and active_task_idle < stall_sec and idle_seconds is not None and idle_seconds >= stall_sec:
             diagnosis = "ACTIVE_BACKGROUND_TASK"
         elif waiting_subagent and idle_seconds is not None and idle_seconds >= stall_sec:
@@ -1587,7 +1688,9 @@ def analyze_watchdog(
         "max_step": max_step,
         "last_event_at": last_event_at,
         "idle_seconds": idle_seconds,
-        "active_task_log_idle_seconds": active_task_idle,
+        "active_task_log_idle_seconds": active_task_idle if active_task_idle is not None else unresolved_task_idle,
+        "active_background_tasks": active_background_tasks,
+        "daemon_tasks": sorted(daemon_tasks),
         "blocking_signals": blocking_signals,
         "latest_reply_preview": get_latest_assistant_reply(events, limit=500),
         "touched_files_recent": extract_touched_files(events, after_step=baseline_step),

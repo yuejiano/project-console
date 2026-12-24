@@ -3452,6 +3452,481 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertIn("自动升级完成", tmpl)
         self.assertNotIn("选项 1（推荐）**：我直接新开", tmpl)
 
+    def test_watchdog_idle_with_running_background_task_never_false_done(self) -> None:
+        conv_id = "w-bg-1"
+        state = core.empty_state()
+        state["active_company_id"] = "bg-co"
+        state["companies"]["bg-co"] = {
+            "company_id": "bg-co",
+            "name": "BgCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-bg",
+            "workers": {
+                "evidence-fixer": {
+                    "worker_id": "evidence-fixer",
+                    "display_role": "开发",
+                    "conversation_id": conv_id,
+                    "status": "working",
+                    "baseline_step": 118,
+                    "dispatched_at": "2026-12-24T12:08:00Z",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        conv_dir = os.path.join(self.brain_root, conv_id)
+        t_path = os.path.join(conv_dir, ".system_generated", "logs", "transcript_full.jsonl")
+        # 还原真实事故现场：step 196 调 run_command -> step 199 转后台 task-199 -> step 200 阶段回复后进入 IDLE
+        bg_events = [
+            {
+                "step_index": 196,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T12:14:32Z",
+                "tool_calls": [
+                    {"name": "update_focus", "args": {"focus": "运行全仓测试"}},
+                    {"name": "run_command", "args": {"CommandLine": "python -m pytest -q", "NotificationTimeoutSeconds": 150, "WaitMsBeforeAsync": 10000}},
+                ],
+            },
+            {"step_index": 197, "type": "GENERIC", "status": "DONE", "created_at": "2026-12-24T12:14:39Z", "content": "OK"},
+            {
+                "step_index": 199,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T12:14:40Z",
+                "content": (
+                    "Created At: 2026-12-24T20:14:40+08:00\n"
+                    f"Tool is running as a background task with task id: {conv_id}/task-199\n"
+                    "Task Description: python -m pytest -q\n"
+                    f"Task logs are available at: file:///{conv_dir.replace(os.sep, '/')}/.system_generated/tasks/task-199.log\n"
+                    "Log output:\n......................"
+                ),
+            },
+            {
+                "step_index": 200,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T12:14:50Z",
+                "content": "已启动全仓 pytest 回归（task-199），等待完成。",
+            },
+        ]
+        _write_jsonl(t_path, bg_events)
+
+        # 即使尚无 task-199.log 文件，也必须识别为 ACTIVE_BACKGROUND_TASK 而非 IDLE_DONE
+        now_active = datetime(2026, 12, 24, 12, 15, 20, tzinfo=timezone.utc).timestamp()
+        wd_active = core.analyze_watchdog(bg_events, "RUN_STATE_IDLE", baseline_step=118, stall_minutes=5, conv_dir=conv_dir, now_ts=now_active)
+        self.assertEqual(wd_active["diagnosis"], "ACTIVE_BACKGROUND_TASK")
+        self.assertEqual(wd_active["active_background_tasks"], ["task-199"])
+
+        # 守护巡检在 RUN_STATE_IDLE 下绝不误报 WORKER_DONE，员工保持 working
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}):
+            r = daemon.run_poll_cycle(self.state_dir, "bg-co", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_active)
+        self.assertEqual(r["new_events"], 0)
+        self.assertEqual(r["working_count"], 1)
+        st = core.load_state(self.state_dir)
+        self.assertEqual(st["companies"]["bg-co"]["workers"]["evidence-fixer"]["status"], "working")
+        self.assertEqual(st["companies"]["bg-co"]["workers"]["evidence-fixer"]["last_diagnosis"], "ACTIVE_BACKGROUND_TASK")
+        self.assertEqual(st["companies"]["bg-co"]["pending_events"], [])
+
+        # 若任务日志存在且长时间完全静默超兜底阈值（>600s）-> 兜底判定 STALLED_OR_BLOCKED 防永久假活
+        tasks_dir = os.path.join(conv_dir, ".system_generated", "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        log_fp = os.path.join(tasks_dir, "task-199.log")
+        with open(log_fp, "w", encoding="utf-8") as fh:
+            fh.write("......")
+        old_mtime = datetime(2026, 12, 24, 12, 14, 45, tzinfo=timezone.utc).timestamp()
+        os.utime(log_fp, (old_mtime, old_mtime))
+        now_stale = datetime(2026, 12, 24, 12, 26, 0, tzinfo=timezone.utc).timestamp()
+        wd_stale = core.analyze_watchdog(bg_events, "RUN_STATE_IDLE", baseline_step=118, stall_minutes=5, conv_dir=conv_dir, now_ts=now_stale)
+        self.assertEqual(wd_stale["diagnosis"], "STALLED_OR_BLOCKED")
+
+        # 0 字节刚创建的日志文件同样不漏判
+        with open(log_fp, "w", encoding="utf-8") as fh:
+            fh.write("")
+        os.utime(log_fp, (now_active - 5, now_active - 5))
+        wd_empty_log = core.analyze_watchdog(bg_events, "RUN_STATE_IDLE", baseline_step=118, stall_minutes=5, conv_dir=conv_dir, now_ts=now_active)
+        self.assertEqual(wd_empty_log["diagnosis"], "ACTIVE_BACKGROUND_TASK")
+
+        # RUN_STATE_IDLE 下等待子代理回调同样不得误判 IDLE_DONE
+        sub_events = [
+            {
+                "step_index": 120,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-24T12:14:30Z",
+                "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Verifier"}}],
+            }
+        ]
+        wd_sub = core.analyze_watchdog(sub_events, "RUN_STATE_IDLE", baseline_step=118, stall_minutes=5, now_ts=now_active)
+        self.assertEqual(wd_sub["diagnosis"], "WAITING_SUBAGENT")
+
+    def test_background_task_finished_or_report_done_triggers_worker_done(self) -> None:
+        conv_id = "w-bg-done"
+        state = core.empty_state()
+        state["active_company_id"] = "bg-done"
+        state["companies"]["bg-done"] = {
+            "company_id": "bg-done",
+            "name": "BgDone",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-bg-done",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "开发",
+                    "conversation_id": conv_id,
+                    "status": "working",
+                    "baseline_step": 118,
+                    "dispatched_at": "2026-12-24T12:08:00Z",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        conv_dir = os.path.join(self.brain_root, conv_id)
+        t_path = os.path.join(conv_dir, ".system_generated", "logs", "transcript_full.jsonl")
+        events = [
+            # 上一轮 baseline_step=118 之前的旧后台任务，不得污染本轮
+            {
+                "step_index": 50,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T11:00:00Z",
+                "content": f"Tool is running as a background task with task id: {conv_id}/task-50",
+            },
+            {
+                "step_index": 199,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T12:14:40Z",
+                "content": f"Tool is running as a background task with task id: {conv_id}/task-199",
+            },
+            {
+                "step_index": 200,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T12:14:50Z",
+                "content": "等待 task-199 完成",
+            },
+            {
+                "step_index": 201,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-24T12:16:59Z",
+                "content": (
+                    f'[Message] timestamp=2026-12-24T12:16:59Z sender={conv_id}/task-199 '
+                    f'priority=MESSAGE_PRIORITY_HIGH content=Task id "{conv_id}/task-199" finished with result:\n'
+                    "Duration: 2m19s\nCommand exited with code 0.\n135 passed"
+                ),
+            },
+            {
+                "step_index": 202,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T12:17:05Z",
+                "content": "测试全部通过，已收尾。",
+            },
+        ]
+        _write_jsonl(t_path, events)
+
+        now_ts = datetime(2026, 12, 24, 12, 17, 10, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: (
+            {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid == conv_id else "RUN_STATE_RUNNING"}}}
+        )):
+            r = daemon.run_poll_cycle(self.state_dir, "bg-done", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+        self.assertEqual(r["new_events"], 1)
+        self.assertEqual(r["working_count"], 0)
+        st = core.load_state(self.state_dir)
+        self.assertEqual(st["companies"]["bg-done"]["workers"]["w1"]["status"], "review")
+        self.assertEqual(st["companies"]["bg-done"]["pending_events"][0]["type"], "WORKER_DONE")
+
+        # 兼容 killed / cancelled 结束通知
+        cancelled_events = events[:3] + [
+            {
+                "step_index": 201,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-24T12:16:00Z",
+                "content": f'Task id "{conv_id}/task-199" was killed',
+            }
+        ]
+        wd_kill = core.analyze_watchdog(cancelled_events, "RUN_STATE_IDLE", baseline_step=118, conv_dir=conv_dir, now_ts=now_ts)
+        self.assertEqual(wd_kill["diagnosis"], "IDLE_DONE")
+        self.assertEqual(wd_kill["active_background_tasks"], [])
+
+    def test_daemon_task_with_explicit_report_done_completes_normally(self) -> None:
+        conv_id = "w-daemon-1"
+        state = core.empty_state()
+        state["active_company_id"] = "dm-task"
+        state["companies"]["dm-task"] = {
+            "company_id": "dm-task",
+            "name": "DaemonTask",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-dm-task",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "运维",
+                    "conversation_id": conv_id,
+                    "status": "working",
+                    "baseline_step": 10,
+                    "dispatched_at": "2026-12-24T12:00:00Z",
+                    "last_report": {
+                        "status": "done",
+                        "summary": "服务已常驻启动并通过健康检查",
+                        "reported_at": "2026-12-24T12:05:00Z",
+                        "reported_at_step": 22,
+                        "notified": False,
+                    },
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        conv_dir = os.path.join(self.brain_root, conv_id)
+        t_path = os.path.join(conv_dir, ".system_generated", "logs", "transcript_full.jsonl")
+        daemon_events = [
+            {
+                "step_index": 18,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-24T12:03:00Z",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "python server.py", "IsDaemon": True, "WaitMsBeforeAsync": 500}},
+                ],
+            },
+            {
+                "step_index": 19,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T12:03:01Z",
+                "content": f"Tool is running as a background task with task id: {conv_id}/task-19",
+            },
+            {
+                "step_index": 22,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-24T12:04:59Z",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python console_ctl.py report-done"}}],
+            },
+        ]
+        _write_jsonl(t_path, daemon_events)
+
+        now_ts = datetime(2026, 12, 24, 12, 5, 10, tzinfo=timezone.utc).timestamp()
+        # 1) IsDaemon=True 任务本身不阻塞 IDLE_DONE 判定
+        wd = core.analyze_watchdog(daemon_events, "RUN_STATE_IDLE", baseline_step=10, conv_dir=conv_dir, now_ts=now_ts)
+        self.assertEqual(wd["diagnosis"], "IDLE_DONE")
+        self.assertEqual(wd["daemon_tasks"], ["task-19"])
+        self.assertEqual(wd["active_background_tasks"], [])
+
+        # 2) 即使还同时存在未标记 IsDaemon 的后台任务，显式 report-done 仍优先正常上报完工
+        non_daemon_bg = daemon_events + [
+            {
+                "step_index": 20,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T12:04:00Z",
+                "content": f"Tool is running as a background task with task id: {conv_id}/task-20",
+            }
+        ]
+        _write_jsonl(t_path, non_daemon_bg)
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: (
+            {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid == conv_id else "RUN_STATE_RUNNING"}}}
+        )):
+            r1 = daemon.run_poll_cycle(self.state_dir, "dm-task", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+        self.assertEqual(r1["new_events"], 1)
+        st1 = core.load_state(self.state_dir)
+        w1 = st1["companies"]["dm-task"]["workers"]["w1"]
+        self.assertEqual(w1["status"], "review")
+        self.assertTrue(w1["last_report"]["notified"])
+        self.assertEqual(st1["companies"]["dm-task"]["pending_events"][0]["type"], "WORKER_DONE")
+
+        # 3) report-done 后仅吐工具回显和最终纯文本回复（step 23~24），绝不重复推送或误拉回 working
+        _write_jsonl(
+            t_path,
+            non_daemon_bg + [
+                {"step_index": 23, "type": "GENERIC", "status": "DONE", "created_at": "2026-12-24T12:05:01Z", "content": "OK"},
+                {"step_index": 24, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-24T12:05:05Z", "content": "全部完成总结。"},
+            ],
+        )
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}):
+            r2 = daemon.run_poll_cycle(self.state_dir, "dm-task", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 15)
+        self.assertEqual(r2["new_events"], 0)
+        self.assertEqual(r2["working_count"], 0)
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["dm-task"]["workers"]["w1"]["status"], "review")
+
+    def test_review_worker_consumes_new_report_done_idempotently(self) -> None:
+        conv_id = "w-rev-rep"
+        state = core.empty_state()
+        state["active_company_id"] = "rev-co"
+        state["companies"]["rev-co"] = {
+            "company_id": "rev-co",
+            "name": "RevCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rev",
+            "workers": {
+                "evidence-fixer": {
+                    "worker_id": "evidence-fixer",
+                    "display_role": "开发",
+                    "conversation_id": conv_id,
+                    "status": "review",
+                    "baseline_step": 118,
+                    "last_seen_step": 200,
+                    "last_notified_state": "WORKER_DONE",
+                    "last_notified_step": 200,
+                    "dispatched_at": "2026-12-24T12:08:00Z",
+                    "last_report": {
+                        "status": "done",
+                        "summary": "pytest 135 passed，已重启助手并正式回报",
+                        "reported_at": "2026-12-24T12:17:30Z",
+                        "reported_at_step": 210,
+                        "notified": False,
+                    },
+                },
+                "stale-worker": {
+                    "worker_id": "stale-worker",
+                    "display_role": "旧回报",
+                    "conversation_id": "w-stale-rev",
+                    "status": "review",
+                    "baseline_step": 10,
+                    "last_seen_step": 20,
+                    "last_notified_state": "WORKER_DONE",
+                    "last_notified_step": 20,
+                    "dispatched_at": "2026-12-24T12:10:00Z",
+                    "last_report": {
+                        "status": "done",
+                        "summary": "上一轮过期回报",
+                        "reported_at": "2026-12-24T12:00:00Z",
+                        "reported_at_step": 15,
+                        "notified": False,
+                    },
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        _write_jsonl(
+            os.path.join(self.brain_root, conv_id, ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 210, "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T12:17:30Z", "content": "正式完工"}],
+        )
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-stale-rev", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 20, "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T12:11:00Z", "content": "静默待验"}],
+        )
+
+        now_ts = datetime(2026, 12, 24, 12, 17, 45, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: (
+            {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid != "ceo-rev" else "RUN_STATE_RUNNING"}}}
+        )):
+            r1 = daemon.run_poll_cycle(self.state_dir, "rev-co", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+        self.assertEqual(r1["new_events"], 1)
+        self.assertEqual(r1["unnotified_review_count"], 0)
+        st1 = core.load_state(self.state_dir)
+        ev_fixer = st1["companies"]["rev-co"]["workers"]["evidence-fixer"]
+        self.assertEqual(ev_fixer["status"], "review")
+        self.assertEqual(ev_fixer["last_notified_step"], 210)
+        self.assertTrue(ev_fixer["last_report"]["notified"])
+        self.assertEqual(st1["companies"]["rev-co"]["pending_events"][0]["type"], "WORKER_DONE")
+        self.assertIn("135 passed", st1["companies"]["rev-co"]["pending_events"][0]["summary"])
+        # 过期旧轮回报未误推
+        self.assertEqual(len(st1["companies"]["rev-co"]["pending_events"]), 1)
+
+        # 再次巡检：严格幂等，不重复推送
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: (
+            {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid != "ceo-rev" else "RUN_STATE_RUNNING"}}}
+        )):
+            r2 = daemon.run_poll_cycle(self.state_dir, "rev-co", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 20)
+        self.assertEqual(r2["new_events"], 0)
+        self.assertEqual(r2["unnotified_review_count"], 0)
+        self.assertEqual(len(core.load_state(self.state_dir)["companies"]["rev-co"]["pending_events"]), 1)
+
+        # review 态收到 status="blocked" 新回报 -> 切 blocked 并补推 WORKER_BLOCKED
+        st_blk = core.load_state(self.state_dir)
+        st_blk["companies"]["rev-co"]["workers"]["evidence-fixer"]["last_report"] = {
+            "status": "blocked",
+            "summary": "遇到权限审批阻塞",
+            "reported_at": "2026-12-24T12:19:00Z",
+            "reported_at_step": 212,
+            "notified": False,
+        }
+        core.save_state(self.state_dir, st_blk)
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}):
+            r3 = daemon.run_poll_cycle(self.state_dir, "rev-co", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 80)
+        self.assertEqual(r3["new_events"], 1)
+        st3 = core.load_state(self.state_dir)
+        self.assertEqual(st3["companies"]["rev-co"]["workers"]["evidence-fixer"]["status"], "blocked")
+        self.assertEqual(st3["companies"]["rev-co"]["pending_events"][-1]["type"], "WORKER_BLOCKED")
+
+    def test_review_worker_reenters_running_self_heals_to_working_and_re_notifies(self) -> None:
+        conv_id = "w-rev-heal"
+        state = core.empty_state()
+        state["active_company_id"] = "rev-heal"
+        state["companies"]["rev-heal"] = {
+            "company_id": "rev-heal",
+            "name": "RevHeal",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rev-heal",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "开发",
+                    "conversation_id": conv_id,
+                    "status": "review",
+                    "baseline_step": 118,
+                    "last_seen_step": 200,
+                    "last_notified_state": "WORKER_DONE",
+                    "last_notified_step": 200,
+                    "dispatched_at": "2026-12-24T12:08:00Z",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        t_path = os.path.join(self.brain_root, conv_id, ".system_generated", "logs", "transcript_full.jsonl")
+        _write_jsonl(
+            t_path,
+            [{"step_index": 200, "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T12:14:50Z", "content": "阶段说明"}],
+        )
+
+        now_ts = datetime(2026, 12, 24, 12, 15, 30, tzinfo=timezone.utc).timestamp()
+        # 1) review 员工再次进入 RUN_STATE_RUNNING -> 自动切回 working
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}):
+            r1 = daemon.run_poll_cycle(self.state_dir, "rev-heal", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
+        self.assertEqual(r1["working_count"], 1)
+        w1 = core.load_state(self.state_dir)["companies"]["rev-heal"]["workers"]["w1"]
+        self.assertEqual(w1["status"], "working")
+
+        # 2) 推进到 step 210 并进入 IDLE -> 补推新 WORKER_DONE
+        _write_jsonl(
+            t_path,
+            [
+                {"step_index": 200, "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T12:14:50Z", "content": "阶段说明"},
+                {"step_index": 210, "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T12:17:30Z", "content": "真正完工交付"},
+            ],
+        )
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: (
+            {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid == conv_id else "RUN_STATE_RUNNING"}}}
+        )):
+            r2 = daemon.run_poll_cycle(self.state_dir, "rev-heal", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 125)
+        self.assertEqual(r2["new_events"], 1)
+        st2 = core.load_state(self.state_dir)
+        self.assertEqual(st2["companies"]["rev-heal"]["workers"]["w1"]["status"], "review")
+        self.assertEqual(st2["companies"]["rev-heal"]["workers"]["w1"]["last_notified_step"], 210)
+        self.assertEqual(st2["companies"]["rev-heal"]["pending_events"][0]["type"], "WORKER_DONE")
+        self.assertIn("真正完工交付", st2["companies"]["rev-heal"]["pending_events"][0]["summary"])
+
+        # 3) 若某无 report-done 的 review 员工在 IDLE 下仍存在活跃后台任务 -> 也能自愈回 working
+        _write_jsonl(
+            t_path,
+            [
+                {"step_index": 199, "type": "GENERIC", "status": "RUNNING", "created_at": "2026-12-24T12:18:00Z", "content": f"Tool is running as a background task with task id: {conv_id}/task-199"},
+                {"step_index": 210, "type": "PLANNER_RESPONSE", "created_at": "2026-12-24T12:18:05Z", "content": "又起了后台测试"},
+            ],
+        )
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}):
+            r3 = daemon.run_poll_cycle(self.state_dir, "rev-heal", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts + 160)
+        self.assertEqual(r3["working_count"], 1)
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["rev-heal"]["workers"]["w1"]["status"], "working")
+
 
 if __name__ == "__main__":
     unittest.main()
