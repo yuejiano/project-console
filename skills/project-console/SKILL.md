@@ -55,10 +55,11 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 - `check [--worker-id <id> | --all] [--full-reply] [--max-chars <N>] [--json]`（默认优先展示主动回报摘要 + 最新回复末尾 `1,200` 字并附日志路径；`--full-reply` 上限为 `4,000` 字，确需更多再显式传 `--max-chars`）
 - `audit --worker-id <id> [--accept] [--release-lock] [--full-diff] [--json]`（默认仅对本员工触碰文件算 `diff_stat` 并折叠工作区其他脏文件前 5 个；加 `--full-diff` 才展开全仓；`--accept` 对空闲非阻塞员工自动消未读小蓝点，守护也会静默补消尾句）
 - `clear-unread [--worker-id <id> | --all] [--json]`（批量清理已验收/已归档且空闲员工的历史遗留未读小蓝点，跳过运行中与阻塞员工）
+- `cleanup-handoffs [--all-companies] [--dry-run] [--json]`（跳过当前活跃控制台，批量补归档历史已交班且未归档的旧控制台并消蓝点）
 - `model-advice [--all-companies] [--dismiss] [--json]`（近 6 轮滑动窗口 + 非对称防横跳冷却与 ROI 稳赚门控，默认全自动开启 `auto_model_switch=True`；升级止损可打破冷却期）
 - `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--json]`（自检 `auto_eligible`：达标自动合成精简摘要并调用 `handoff-ceo --model recommended` 置顶切模，未达标 0 副作用静默返回）
 - `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（默认延续老员工模型或 `Gemini Helium (High)`，仅显式 `--model inherit` 才继承控制台）
-- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--dry-run]`（默认 100% 保留控制台大脑当前模型与双模型/单模型态；传 `--model recommended` 或 `--apply-advice` 一键切换，切模时写入冷却账本并自动消除旧 `[已交班]` 窗口未读小蓝点）
+- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认 100% 保留控制台大脑当前模型与双模型/单模型态，自动取消置顶、改名、归档旧窗并消蓝点；传 `--no-archive-old` 可跳过归档）
 - `cleanup-worktree --worker-id <id> [--force] [--delete-branch]`
 - `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（自动按会话 ID / 唯一员工 ID 防串台精准路由）
 - `calibrate [--max-conversations 100]`（重新校准时保留自定义 `default_worker_model` 与 `stateful_tools`） | `evolve [--all] [--max-conversations 30] [--mark-reviewed]`（顺带输出各控制台模型配比建议）
@@ -87,7 +88,7 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 
 ### 省额操作守则（零降体验，杜绝白烧额度）
 - **禁止无脑 `check --full-reply` 与反复全量 `read_file output.txt`**：先看 `check` 默认的主动回报摘要 + 末尾 `1,200` 字及精简 `audit`；仅当确有异常需要查证时，按附带的 `transcript` 路径切片精读或显式传 `--max-chars`。
-- **同领域连续小任务优先复用员工**：存在空闲且上下文水位 `< 40%` 的同角色员工时，优先用 `dispatch` 续派（跳过新会话冷启动与重复读盘），而非反复 `hire` 开新工。
+- **同领域连续小任务优先复用员工**：存在空闲且上下文水位 `< 25%` 的同角色员工时，优先用 `dispatch` 续派（跳过新会话冷启动与重复读盘）；`25%~40%` 仅在强依赖同一大文件上下文或活跃外部活状态时复用；`>= 40%` 非活状态直接新开更省更快。
 - **里程碑清爽交班**：大阶段全员收口且控制台占用 `>= 45%` 时，温和提醒老板可考虑置顶交班，把控制台窗口长期保持在轻量高速区间。
 - **全自动无脑切模铁律（免甩选择题给老板）**：严禁把“要不要换高阶/低阶模型、值不值换”的 2 选 1 选择题或判断口诀甩给老板。`board` / `model-advice` 已内置 ROI 稳赚门控（黄金清包袱点水位 `>=35%` 或长期平稳 10 轮/常规 `>=80%`，且全员空闲无写锁）与非对称防横跳冷却（升快降慢：刚升模保护期内严禁降级，低阶遇硬升级信号可打破冷却立升）。只要判定 `自动切模就绪`，本轮验收/汇报完成后**直接自动执行 `auto-switch` 或 `handoff-ceo --model recommended`**（自动置顶新窗并消掉旧窗蓝点），然后只用**一句话大白话**通知老板：“任务已收口（或变复杂），已自动帮您换到更省额/更高配的新窗口并置顶，点过去直接继续即可，不用操心。”仅当老板主动说“以后别自动切模型”时，才在本地 `project-console-profile.json` 将 `auto_model_switch` 设为 `false` 兜底（手动拒切仍可用 `model-advice --dismiss` 冷却 6 轮）。
 
@@ -109,7 +110,7 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
    ```bash
    python -B "<skill_dir>/scripts/console_ctl.py" handoff-ceo --summary-file "<交班摘要路径>" [--title "<当前真实项目主题>"]
    ```
-   - 新项目控制台自动创建并**置顶**；旧窗口取消置顶并改名为 `[已交班] ...`；守护进程下一轮自动改投新控制台。
+   - 新项目控制台自动创建并**置顶**；旧窗口默认取消置顶、改名为 `[已交班] ...`、自动归档并消蓝点；守护进程下一轮自动改投新控制台。
 4. 用一句话提醒老板：“新项目控制台已自动置顶到左侧列表最上方，请点过去继续指挥。”
 
 ### Step 5：收尾、避坑沉淀与自迭代体检

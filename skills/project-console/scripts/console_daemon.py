@@ -70,8 +70,20 @@ def _is_report_stale(last_report: Dict[str, Any], w_raw: Dict[str, Any]) -> bool
     )
 
 
+_NON_WORK_TOOLS = frozenset({"update_steps", "update_focus"})
+
+
+def _is_report_done_tool_call(tc: Dict[str, Any]) -> bool:
+    """判定工具调用是否为 console_ctl.py report-done 回报命令本身（防止同批调用落盘错位导致重复触发）。"""
+    if str(tc.get("name") or "").strip().lower() != "run_command":
+        return False
+    args = core.parse_tool_args(tc.get("args"))
+    cmd = str(args.get("CommandLine") or args.get("command") or "").strip().lower()
+    return ("console_ctl.py" in cmd) and ("report-done" in cmd)
+
+
 def _has_post_report_activity(events: List[Dict[str, Any]], after_step: int) -> bool:
-    """检测员工调用 report-done 之后是否真正开始了新工作（排除收尾回显与最终纯文本回复）。"""
+    """检测员工调用 report-done 之后是否真正开始了新工作（排除收尾回显、纯进度提示工具、回报命令自身与纯文本回复）。"""
     for obj in events:
         step_idx = obj.get("step_index")
         if not isinstance(step_idx, int) or step_idx <= after_step:
@@ -79,8 +91,19 @@ def _has_post_report_activity(events: List[Dict[str, Any]], after_step: int) -> 
         ev_type = obj.get("type")
         if ev_type == "USER_INPUT":
             return True
-        if ev_type == "PLANNER_RESPONSE" and obj.get("tool_calls"):
-            return True
+        if ev_type == "PLANNER_RESPONSE":
+            tool_calls = obj.get("tool_calls")
+            if not isinstance(tool_calls, list) or not tool_calls:
+                continue
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    return True
+                tname = str(tc.get("name") or "").strip().lower()
+                if tname in _NON_WORK_TOOLS:
+                    continue
+                if _is_report_done_tool_call(tc):
+                    continue
+                return True
     return False
 
 

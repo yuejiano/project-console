@@ -567,6 +567,24 @@ def _estimate_peak_concurrency(workers: Dict[str, Any]) -> int:
     return peak
 
 
+_CONSOLE_TICKET_PATH_PATTERN = re.compile(
+    r"(?:^|/)project-console/companies/[^/]+/(?:tasks|tickets)/[^/]+$",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_console_ticket_write_path(raw_path: Any) -> bool:
+    """仅豁免明确位于项目控制台 tasks/ 或 tickets/ 工单目录下的 write_file，严禁放宽任何业务路径。"""
+    p = str(raw_path or "").strip().replace("\\", "/")
+    if not p:
+        return False
+    p = re.sub(r"/+", "/", p)
+    parts = [seg for seg in p.split("/") if seg]
+    if ".." in parts:
+        return False
+    return bool(_CONSOLE_TICKET_PATH_PATTERN.search(p))
+
+
 def _is_routine_console_turn(user_text: str, tool_calls: List[Dict[str, Any]]) -> bool:
     """判定单轮控制台交互是否属于常规转发/例行验收。"""
     is_digest = any(m in user_text for m in ("【项目控制台战报】", "【总控台战报】", "【一人公司系统战报】"))
@@ -577,8 +595,20 @@ def _is_routine_console_turn(user_text: str, tool_calls: List[Dict[str, Any]]) -
         if not isinstance(tc, dict):
             continue
         tname = str(tc.get("name") or "").strip()
-        if tname in ("write_file", "edit_file", "invoke_subagent", "swarm", "ask_question"):
+        if tname in ("edit_file", "invoke_subagent", "swarm", "ask_question"):
             return False
+        if tname == "write_file":
+            args = parse_tool_args(tc.get("args"))
+            target_path = (
+                args.get("Path")
+                or args.get("path")
+                or args.get("TargetFile")
+                or args.get("file_path")
+                or ""
+            )
+            if not _is_console_ticket_write_path(target_path):
+                return False
+            continue
         if tname == "run_command":
             args = parse_tool_args(tc.get("args"))
             cmd = str(args.get("CommandLine") or args.get("command") or "").strip()

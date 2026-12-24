@@ -737,6 +737,7 @@ def cmd_hire(args: argparse.Namespace) -> int:
         "status": "working",
         "baseline_step": -1,
         "dispatched_at": now_str,
+        "dispatch_count": 1,
         "rework_round": 0,
         "last_notified_step": None,
         "last_notified_state": "",
@@ -967,6 +968,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         cur_w["status"] = "working"
         cur_w["baseline_step"] = max_step
         cur_w["dispatched_at"] = now_str
+        cur_w["dispatch_count"] = int(cur_w.get("dispatch_count") or 1) + 1
         cur_w["last_notified_step"] = None
         cur_w["last_notified_state"] = ""
         cur_w.pop("blocked_at_step", None)
@@ -979,9 +981,9 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         cur_w.pop("last_report", None)
         cur_w["updated_at"] = now_str
         c_obj["updated_at"] = now_str
-        return int(cur_w.get("rework_round", 0))
+        return int(cur_w.get("rework_round", 0)), int(cur_w["dispatch_count"])
 
-    _, new_rework_round = core.update_state(state_dir, _commit_dispatch)
+    _, (new_rework_round, new_dispatch_count) = core.update_state(state_dir, _commit_dispatch)
 
     out = {
         "ok": True,
@@ -989,6 +991,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "conversation_id": conv_id,
         "task_title": task_title,
         "baseline_step": max_step,
+        "dispatch_count": new_dispatch_count,
         "rework_round": new_rework_round,
     }
     _print_output(out, args.json, [f"已向员工 `{worker_id}` 续派任务：{task_title}（基准步数={max_step}）"])
@@ -1510,9 +1513,10 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
 
     old_ceo_id = str(comp.get("ceo_conversation_id") or "")
     old_gen = int(comp.get("ceo_generation", 1))
-    new_gen = old_gen + 1
     comp_name = str(comp.get("name") or cid)
+    new_gen = old_gen + 1
     new_title = (args.title or f"[项目控制台] {comp_name} #{new_gen}").strip()
+    archive_old = bool(getattr(args, "archive_old", True))
 
     warnings: List[str] = []
     if not args.title and ("[续]" in comp_name):
@@ -1578,10 +1582,17 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             return 1
 
     if args.dry_run:
+        planned_old_actions = (
+            ["unpin", "rename", "mark_read"] + (["archive"] if archive_old else [])
+            if old_ceo_id
+            else []
+        )
         dry_out: Dict[str, Any] = {
             "ok": True,
             "dry_run": True,
             "new_title": new_title,
+            "archive_old_planned": bool(archive_old and old_ceo_id),
+            "planned_old_actions": planned_old_actions,
             "prompt_preview": prompt,
             "warnings": warnings,
         }
@@ -1676,16 +1687,58 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
 
     new_ceo_id = create_res["new_conversation_id"]
     old_updated = False
+    old_archived = False
+    old_archive_warning = ""
     old_marked_read = False
     old_mark_read_result: Optional[Dict[str, Any]] = None
-    if old_ceo_id:
-        old_res = core.update_conversation_annotations(
-            old_ceo_id,
-            title=f"[已交班] {comp_name} #{old_gen}",
-            pinned=False,
-            tags=["project-console", "console-retired", f"project:{cid}"],
-        )
-        old_updated = "error" not in old_res
+    if old_ceo_id and old_ceo_id == new_ceo_id:
+        warnings.append("检测到新旧控制台会话 ID 相同，已跳过旧窗取消置顶、归档与消蓝点以防误操作。")
+    elif old_ceo_id:
+        old_title = f"[已交班] {comp_name} #{old_gen}"
+        old_tags = ["project-console", "console-retired", f"project:{cid}"]
+        upd_kwargs: Dict[str, Any] = {
+            "title": old_title,
+            "pinned": False,
+            "tags": old_tags,
+        }
+        if archive_old:
+            upd_kwargs["archived"] = True
+        try:
+            old_res = core.update_conversation_annotations(old_ceo_id, **upd_kwargs)
+            if isinstance(old_res, dict) and "error" not in old_res:
+                old_updated = True
+                old_archived = archive_old
+            else:
+                err_msg = str(old_res.get("error") or "rpc_failed") if isinstance(old_res, dict) else "unexpected_response"
+                if archive_old:
+                    old_archive_warning = f"旧控制台自动归档失败（已降级不阻断交班）: {err_msg}"
+                    warnings.append(old_archive_warning)
+                    # 降级回退：单独保底完成取消置顶与改名，避免归档异常拖累旧窗退位
+                    try:
+                        fb_res = core.update_conversation_annotations(
+                            old_ceo_id,
+                            title=old_title,
+                            pinned=False,
+                            tags=old_tags,
+                        )
+                        old_updated = isinstance(fb_res, dict) and "error" not in fb_res
+                    except Exception:
+                        old_updated = False
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            if archive_old:
+                old_archive_warning = f"旧控制台自动归档失败（已降级不阻断交班）: {err_msg}"
+                warnings.append(old_archive_warning)
+                try:
+                    fb_res = core.update_conversation_annotations(
+                        old_ceo_id,
+                        title=old_title,
+                        pinned=False,
+                        tags=old_tags,
+                    )
+                    old_updated = isinstance(fb_res, dict) and "error" not in fb_res
+                except Exception:
+                    old_updated = False
         # 自动消除旧 [已交班] 控制台窗口未读小蓝点（失败温和忽略不阻断交班）
         old_last_mod = ""
         try:
@@ -1715,7 +1768,13 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             "generation": old_gen,
             "conversation_id": old_ceo_id,
             "handed_off_at": now_str,
+            "archived": old_archived,
         }
+        if old_archived:
+            hist_entry["archived_at"] = now_str
+        if old_marked_read:
+            hist_entry["marked_read"] = True
+            hist_entry["marked_read_at"] = now_str
         if model_switched:
             hist_entry["model_switched"] = True
             hist_entry["switched_from"] = old_model_raw or old_model_enum
@@ -1753,21 +1812,33 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "new_model_label": new_model_label,
         "model_switched": model_switched,
         "plan_execute": plan_execute,
+        "archive_old": archive_old,
         "old_unpinned_and_renamed": old_updated,
+        "old_archived": old_archived,
         "old_marked_read": old_marked_read,
         "warnings": all_warnings,
     }
+    if old_archive_warning:
+        out["old_archive_warning"] = old_archive_warning
     if old_mark_read_result is not None:
         out["old_mark_read_result"] = old_mark_read_result
     if advice_used is not None:
         out["advice_verdict"] = advice_used.get("verdict")
         out["recommended_model_applied"] = bool(cli_model_spec is not None)
+    if old_archived:
+        old_arch_note = "，已自动归档"
+    elif archive_old and old_archive_warning:
+        old_arch_note = "（自动归档失败已降级跳过）"
+    elif not archive_old:
+        old_arch_note = "（已按 --no-archive-old 保留未归档）"
+    else:
+        old_arch_note = ""
     old_read_note = "，并已消除未读小蓝点" if old_marked_read else ""
     lines = [
         "项目控制台已完成自动置顶交班！",
         f"- 新项目控制台（已置顶）：{new_title} (`{new_ceo_id}`)",
         f"- 新控制台模型：{new_model_label}",
-        f"- 旧项目控制台已取消置顶并改名为 `[已交班] {comp_name} #{old_gen}`{old_read_note}",
+        f"- 旧项目控制台已取消置顶并改名为 `[已交班] {comp_name} #{old_gen}`{old_arch_note}{old_read_note}",
         "- 后台守护进程将在下一轮自动改向新项目控制台投递战报。",
         "- 请点击左侧列表顶部置顶的新项目控制台窗口继续指挥。",
     ]
@@ -1855,6 +1926,7 @@ def cmd_auto_switch(args: argparse.Namespace) -> int:
         title=eff_title,
         model="recommended",
         apply_advice=True,
+        archive_old=True,
         dry_run=bool(getattr(args, "dry_run", False)),
         json=bool(getattr(args, "json", False)),
     )
@@ -1866,6 +1938,7 @@ def cmd_auto_switch(args: argparse.Namespace) -> int:
             "switched": False,
             "auto_eligible": True,
             "auto_action": auto_action,
+            "archive_old_planned": bool(comp.get("ceo_conversation_id")),
             "recommended_model": advice.get("recommended_model") or "",
             "recommended_model_label": advice.get("recommended_model_label") or "",
             "reason": roi_reason,
@@ -2274,8 +2347,10 @@ def cmd_report_done(args: argparse.Namespace) -> int:
     now_str = core.now_iso()
     conv_id = str(w.get("conversation_id") or "").strip()
     _, rep_max_step = core.load_transcript(core.find_transcript_path(core.get_brain_root(), conv_id)) if conv_id else ([], -1)
-    if rep_max_step < 0 and isinstance(w.get("last_seen_step"), int):
-        rep_max_step = int(w["last_seen_step"])
+    # 防止同批工具调用尚未 flush 导致 reported_at_step 回退于已观测步数
+    last_seen = w.get("last_seen_step")
+    if isinstance(last_seen, int) and last_seen > rep_max_step:
+        rep_max_step = last_seen
     report_payload = {
         "status": args.status,
         "summary": core.truncate_text(summary or "员工已完成本轮任务", 600),
@@ -2530,6 +2605,228 @@ def cmd_clear_unread(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
+    state_dir = core.get_state_dir(args.state_dir or None)
+    all_companies = bool(getattr(args, "all_companies", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    state = core.load_state(state_dir)
+    all_comp_map = state.get("companies") or {}
+    # 全局保护集合：绝不归档任何已登记项目的当前活跃控制台对话
+    active_ceo_ids = {
+        str(c_obj.get("ceo_conversation_id") or "").strip()
+        for c_obj in all_comp_map.values()
+        if isinstance(c_obj, dict) and str(c_obj.get("ceo_conversation_id") or "").strip()
+    }
+
+    targets: List[Tuple[str, Dict[str, Any]]] = []
+    if all_companies:
+        for c_id, c_obj in all_comp_map.items():
+            if isinstance(c_obj, dict):
+                targets.append((c_id, c_obj))
+        scope_label = "all_companies"
+    else:
+        _, cid, comp = _ensure_company(state_dir, args.company_id)
+        if not comp:
+            _print_output({"ok": False, "error": "未找到活跃项目，请先运行 init"}, args.json)
+            return 1
+        targets.append((cid, comp))
+        scope_label = cid
+
+    traj_res = core.fetch_all_trajectory_summaries()
+    summaries = traj_res.get("summaries") or {} if isinstance(traj_res, dict) and traj_res.get("ok") else {}
+    unread_warning = ""
+    if not (isinstance(traj_res, dict) and traj_res.get("ok")):
+        err_t = str(traj_res.get("error") or "unknown") if isinstance(traj_res, dict) else "unexpected_response"
+        unread_warning = f"读取轨迹摘要失败（仅跳过消蓝点，不影响补归档）: {err_t}"
+
+    seen_conv_ids = set()
+    cleaned: List[Dict[str, Any]] = []
+    planned: List[Dict[str, Any]] = []
+    already_clean: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+    active_ceo_skipped_count = 0
+    ledger_updates: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    for c_id, c_obj in targets:
+        comp_name = str(c_obj.get("name") or c_id)
+        for h in (c_obj.get("ceo_history") or []):
+            if not isinstance(h, dict):
+                continue
+            h_cid = str(h.get("conversation_id") or "").strip()
+            h_gen = h.get("generation", "?")
+            if not h_cid:
+                skipped.append({"company_id": c_id, "conversation_id": "", "generation": h_gen, "reason": "empty_conversation_id"})
+                continue
+            if h_cid in active_ceo_ids:
+                active_ceo_skipped_count += 1
+                skipped.append({"company_id": c_id, "conversation_id": h_cid, "generation": h_gen, "reason": "active_ceo"})
+                continue
+            if h_cid in seen_conv_ids:
+                continue
+            seen_conv_ids.add(h_cid)
+
+            rpc_data = core.fetch_conversation_state(h_cid)
+            if not isinstance(rpc_data, dict) or "error" in rpc_data:
+                err_s = str(rpc_data.get("error") or "rpc_failed") if isinstance(rpc_data, dict) else "unexpected_response"
+                skipped.append({"company_id": c_id, "conversation_id": h_cid, "generation": h_gen, "reason": f"fetch_failed:{err_s}"})
+                continue
+            conv_obj = core.extract_conversation_obj(rpc_data)
+            if not conv_obj:
+                skipped.append({"company_id": c_id, "conversation_id": h_cid, "generation": h_gen, "reason": "conversation_not_found"})
+                continue
+
+            ann = conv_obj.get("annotations") if isinstance(conv_obj.get("annotations"), dict) else {}
+            cur_title = str(ann.get("title") or "").strip()
+            needs_archive = ann.get("archived") is not True
+            needs_unpin = ann.get("pinned") is True
+
+            h_sum = summaries.get(h_cid)
+            needs_mark_read = False
+            last_mod = ""
+            if isinstance(h_sum, dict):
+                u_info = core.extract_trajectory_unread_info(h_sum)
+                if u_info["is_idle"] and u_info["needs_mark_read"]:
+                    needs_mark_read = True
+                    last_mod = u_info["last_modified_time"]
+
+            if not needs_archive and not needs_unpin and not needs_mark_read:
+                already_clean.append({"company_id": c_id, "conversation_id": h_cid, "generation": h_gen})
+                continue
+
+            planned_actions: List[str] = []
+            if needs_unpin:
+                planned_actions.append("unpin")
+            if needs_archive:
+                planned_actions.append("archive")
+            if needs_mark_read:
+                planned_actions.append("mark_read")
+
+            if dry_run:
+                planned.append({
+                    "company_id": c_id,
+                    "conversation_id": h_cid,
+                    "generation": h_gen,
+                    "title": cur_title,
+                    "actions": planned_actions,
+                })
+                continue
+
+            item_archived = False
+            item_unpinned = False
+            item_marked_read = False
+            item_err: List[str] = []
+
+            if needs_archive or needs_unpin:
+                upd_kw: Dict[str, Any] = {}
+                if needs_archive:
+                    upd_kw["archived"] = True
+                if needs_unpin:
+                    upd_kw["pinned"] = False
+                if not cur_title or "[已交班]" not in cur_title:
+                    upd_kw["title"] = f"[已交班] {comp_name} #{h_gen}"
+                try:
+                    upd_res = core.update_conversation_annotations(h_cid, **upd_kw)
+                    if isinstance(upd_res, dict) and "error" not in upd_res:
+                        item_archived = needs_archive
+                        item_unpinned = needs_unpin
+                    else:
+                        err_u = str(upd_res.get("error") or "rpc_failed") if isinstance(upd_res, dict) else "unexpected_response"
+                        item_err.append(f"archive_or_unpin:{err_u}")
+                except Exception as exc:
+                    item_err.append(f"archive_or_unpin:{type(exc).__name__}: {exc}")
+
+            if needs_mark_read:
+                try:
+                    mr = core.mark_conversation_read(h_cid, last_modified_time=last_mod)
+                    if isinstance(mr, dict) and mr.get("ok"):
+                        item_marked_read = True
+                    else:
+                        err_m = str(mr.get("error") or "rpc_failed") if isinstance(mr, dict) else "unexpected_response"
+                        item_err.append(f"mark_read:{err_m}")
+                except Exception as exc:
+                    item_err.append(f"mark_read:{type(exc).__name__}: {exc}")
+
+            if item_archived or item_unpinned or item_marked_read:
+                cleaned.append({
+                    "company_id": c_id,
+                    "conversation_id": h_cid,
+                    "generation": h_gen,
+                    "archived": item_archived,
+                    "unpinned": item_unpinned,
+                    "marked_read": item_marked_read,
+                })
+                now_ts = core.now_iso()
+                rec = ledger_updates.setdefault(c_id, {}).setdefault(h_cid, {})
+                if item_archived:
+                    rec["archived"] = True
+                    rec["archived_at"] = now_ts
+                if item_marked_read:
+                    rec["marked_read"] = True
+                    rec["marked_read_at"] = now_ts
+            if item_err:
+                errors.append({
+                    "company_id": c_id,
+                    "conversation_id": h_cid,
+                    "generation": h_gen,
+                    "error": "; ".join(item_err),
+                })
+
+    if not dry_run and ledger_updates:
+        def _commit_cleanup_handoffs(st: Dict[str, Any]) -> None:
+            comp_map = st.get("companies") or {}
+            for c_id, cid_updates in ledger_updates.items():
+                c_obj = comp_map.get(c_id)
+                if not isinstance(c_obj, dict):
+                    continue
+                for h in (c_obj.get("ceo_history") or []):
+                    if not isinstance(h, dict):
+                        continue
+                    h_cid = str(h.get("conversation_id") or "").strip()
+                    upd = cid_updates.get(h_cid)
+                    if upd:
+                        h.update(upd)
+
+        core.update_state(state_dir, _commit_cleanup_handoffs)
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "scope": scope_label,
+        "active_ceo_skipped_count": active_ceo_skipped_count,
+        "cleaned_count": len(cleaned),
+        "planned_count": len(planned),
+        "already_clean_count": len(already_clean),
+        "skipped_count": len(skipped),
+        "error_count": len(errors),
+        "cleaned": cleaned,
+        "planned": planned,
+        "already_clean": already_clean,
+        "skipped": skipped,
+        "errors": errors,
+    }
+    if unread_warning:
+        out["unread_warning"] = unread_warning
+
+    if dry_run:
+        lines = [
+            f"[演练] 历史旧控制台补清理扫描完成（范围={scope_label}）：计划处理 {len(planned)} 个"
+            f"（已干净 {len(already_clean)} 个，跳过 {len(skipped)} 个，含保护活跃控制台 {active_ceo_skipped_count} 个）。"
+        ]
+    else:
+        lines = [
+            f"历史旧控制台补清理完成（范围={scope_label}）：已处理 {len(cleaned)} 个"
+            f"（原已干净 {len(already_clean)} 个，跳过 {len(skipped)} 个，含保护活跃控制台 {active_ceo_skipped_count} 个"
+            + (f"，失败 {len(errors)} 个" if errors else "")
+            + "）。"
+        ]
+    if unread_warning:
+        lines.append(f"告警：{unread_warning}")
+    _print_output(out, args.json, lines)
+    return 0
+
+
 def cmd_archive_worker(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
     state, cid, comp = _ensure_company(state_dir, args.company_id)
@@ -2674,8 +2971,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_hceo.add_argument("--title", default="")
     p_hceo.add_argument("--model", default=None, help="可选切换新控制台单模型（如 helium-high / neon-high，或 recommended 按最新建议自动切换；不传则 100%% 保留原模型）")
     p_hceo.add_argument("--apply-advice", action="store_true", help="等价于 --model recommended，按当前升降级建议一键切换")
+    p_hceo.add_argument("--archive-old", dest="archive_old", action="store_true", default=True, help="交班后自动归档旧控制台（默认开启）")
+    p_hceo.add_argument("--no-archive-old", dest="archive_old", action="store_false", help="跳过旧控制台自动归档")
     p_hceo.add_argument("--dry-run", action="store_true")
     p_hceo.set_defaults(func=cmd_handoff_ceo)
+
+    p_ch = sub.add_parser("cleanup-handoffs", parents=[sub_common], help="批量补归档历史已交班且未归档的旧控制台并消蓝点")
+    p_ch.add_argument("--all-companies", action="store_true", help="扫描并清理全部已登记项目（默认仅当前/指定项目）")
+    p_ch.add_argument("--dry-run", action="store_true", help="仅预览计划动作，不执行任何归档或修改")
+    p_ch.set_defaults(func=cmd_cleanup_handoffs)
 
     p_ma = sub.add_parser("model-advice", parents=[sub_common], help="评估控制台大脑模型升降级建议与 ROI 自动切模判定（纯本地 0 Token）")
     p_ma.add_argument("--all-companies", action="store_true", help="汇总评估全部已登记项目")
