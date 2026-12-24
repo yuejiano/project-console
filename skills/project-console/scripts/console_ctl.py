@@ -2,8 +2,8 @@
 """项目控制台 (Project Console) 主控 CLI。
 
 供项目控制台对话（以及员工 report-done 回报）调用，统一支持 --json 输出。
-整合 side-leader 实战经验：精准脏区隔离 audit、外部活状态衔接预警、calibrate 本地校准、
-evolve 只读增量自迭代体检与交班标题避重校验。
+支持统一控制台标题规范、精准脏区隔离 audit、外部活状态衔接预警、calibrate 本地校准、
+evolve 只读增量自迭代体检与零轮询守护协同。
 """
 
 import argparse
@@ -261,6 +261,16 @@ def _ensure_company(state_dir: str, company_id: Optional[str]):
 # ==============================================================================
 
 
+def _format_console_title(comp_name: str, gen: int) -> str:
+    """生成活跃项目控制台统一标准标题。"""
+    return f"[项目控制台] {comp_name} #{gen}"
+
+
+def _format_handed_off_title(comp_name: str, gen: int) -> str:
+    """生成已交班旧项目控制台统一标准标题。"""
+    return f"[已交班] {comp_name} #{gen}"
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
     ceo_conv_id = (args.ceo_id or core.get_current_conversation_id()).strip()
@@ -382,7 +392,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     pin_res: Optional[Dict[str, Any]] = None
     if args.pin and ceo_conv_id:
-        title = f"[项目控制台] {company_name} #{ceo_gen}"
+        title = _format_console_title(company_name, ceo_gen)
         pin_res = core.update_conversation_annotations(
             ceo_conv_id,
             title=title,
@@ -1515,12 +1525,12 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     old_gen = int(comp.get("ceo_generation", 1))
     comp_name = str(comp.get("name") or cid)
     new_gen = old_gen + 1
-    new_title = (args.title or f"[项目控制台] {comp_name} #{new_gen}").strip()
+    new_title = (args.title or _format_console_title(comp_name, new_gen)).strip()
     archive_old = bool(getattr(args, "archive_old", True))
 
     warnings: List[str] = []
     if not args.title and ("[续]" in comp_name):
-        warnings.append("项目名中包含旧 [续] 标记，建议后续显式传入 --title 保持标题简洁无重名。")
+        warnings.append("项目名中包含旧 [续] 标记，建议清理项目名并保留默认统一标题格式“[项目控制台] 项目名 #N”。")
 
     active_lines: List[str] = []
     for wid, w in (comp.get("workers") or {}).items():
@@ -1695,7 +1705,7 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     if old_ceo_id and old_ceo_id == new_ceo_id:
         warnings.append("检测到新旧控制台会话 ID 相同，已跳过旧窗取消置顶、归档与消蓝点以防误操作。")
     elif can_manage_old:
-        old_title = f"[已交班] {comp_name} #{old_gen}"
+        old_title = _format_handed_off_title(comp_name, old_gen)
         old_tags = ["project-console", "console-retired", f"project:{cid}"]
         # 1) 先对旧控制台执行非归档更新（取消置顶 + 改名），严禁在账本落盘前携带 archived=True
         try:
@@ -1846,7 +1856,7 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "项目控制台已完成自动置顶交班！",
         f"- 新项目控制台（已置顶）：{new_title} (`{new_ceo_id}`)",
         f"- 新控制台模型：{new_model_label}",
-        f"- 旧项目控制台已取消置顶并改名为 `[已交班] {comp_name} #{old_gen}`{old_arch_note}{old_read_note}",
+        f"- 旧项目控制台已取消置顶并改名为 `{_format_handed_off_title(comp_name, old_gen)}`{old_arch_note}{old_read_note}",
         "- 后台守护进程将在下一轮自动改向新项目控制台投递战报。",
         "- 请点击左侧列表顶部置顶的新项目控制台窗口继续指挥。",
     ]
@@ -2737,7 +2747,7 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                 if needs_unpin:
                     upd_kw["pinned"] = False
                 if not cur_title or "[已交班]" not in cur_title:
-                    upd_kw["title"] = f"[已交班] {comp_name} #{h_gen}"
+                    upd_kw["title"] = _format_handed_off_title(comp_name, h_gen)
                 try:
                     upd_res = core.update_conversation_annotations(h_cid, **upd_kw)
                     if isinstance(upd_res, dict) and "error" not in upd_res:
@@ -2983,7 +2993,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hceo = sub.add_parser("handoff-ceo", parents=[sub_common], help="项目控制台自动置顶交班")
     p_hceo.add_argument("--summary", default=None)
     p_hceo.add_argument("--summary-file", default=None)
-    p_hceo.add_argument("--title", default="")
+    p_hceo.add_argument("--title", default="", help="可选覆盖标题（默认自动生成统一格式“[项目控制台] 项目名 #N”，除非用户明确指定否则勿传）")
     p_hceo.add_argument("--model", default=None, help="可选切换新控制台单模型（如 helium-high / neon-high，或 recommended 按最新建议自动切换；不传则 100%% 保留原模型）")
     p_hceo.add_argument("--apply-advice", action="store_true", help="等价于 --model recommended，按当前升降级建议一键切换")
     p_hceo.add_argument("--archive-old", dest="archive_old", action="store_true", default=True, help="交班后自动归档旧控制台（默认开启）")
@@ -3004,7 +3014,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_as = sub.add_parser("auto-switch", parents=[sub_common], help="按 ROI 防横跳门控一键自检并自动置顶切模（未达标则 0 副作用静默返回）")
     p_as.add_argument("--summary", default=None, help="可选定制交班摘要（省略则自动合成精简摘要）")
     p_as.add_argument("--summary-file", default=None, help="可选定制交班摘要文件")
-    p_as.add_argument("--title", default="", help="可选新控制台标题")
+    p_as.add_argument("--title", default="", help="可选覆盖标题（默认自动生成统一格式“[项目控制台] 项目名 #N”，除非用户明确指定否则勿传）")
     p_as.add_argument("--dry-run", action="store_true", help="仅演练判定与摘要，不实际创建新窗口")
     p_as.set_defaults(func=cmd_auto_switch)
 

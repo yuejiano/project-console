@@ -201,7 +201,7 @@ def load_transcript(transcript_path: Optional[str]) -> Tuple[List[Dict[str, Any]
 
 
 def load_profile(app_data_dir: str) -> Optional[Dict[str, Any]]:
-    """优先读取 project-console-profile.json，缺失时静默兜底 side-leader-profile.json。"""
+    """优先读取 project-console-profile.json，缺失时静默兜底读取历史兼容配置（legacy alias）。"""
     base = os.path.normpath(app_data_dir)
     for fn in (PROFILE_FILENAME, FALLBACK_PROFILE_FILENAME):
         fp = os.path.join(base, fn)

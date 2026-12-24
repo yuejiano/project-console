@@ -1,101 +1,248 @@
 # 项目控制台 (Project Console)
 
-把一个主对话变成你的**项目控制台**。你只需要提目标和要什么结果，**不需要自己指定角色或人数**——拆几个角色、派几个人、谁只读谁写代码、要不要开分支并行，全由项目控制台自主决定。员工在各自独立的对话里消化调研、编码、测试与试错报错；干完或卡住时，零轮询后台守护会自动合并战报唤醒控制台。
+面向 **Google Antigravity** 的单项目多智能体协作插件。你只需要在一个主对话窗口里**提目标、看战报、拍板关键决策**，无需自己操心拆几个角色、派几个人或手动维护多个窗口——调研、编码、测试与试错报错会交给各自独立的员工对话并发推进，完工或卡住时由零轮询后台守护自动汇总唤醒控制台。
 
-## 极简启动口令
+- **开源协议**：MIT
+- **零第三方依赖**：纯 Python 3.9+ 标准库
+- **100% 纯本地运行**：不向任何第三方服务器发送数据
 
-直接发 **`开控制台`** 或 **`项目控制台`** 即可（兼容 `进控制台`、`开项目控制台`、`启动控制台`、`开总控台`、`开总控`、`/project-console`），支持一句话开局直接派活：
+---
 
-- 纯开局：`开控制台`
-- 直接干活：`开控制台，帮我把登录超时的问题查清楚修好，补上测试`
+## 让你的 Antigravity 一键自动安装（推荐）
 
-## 核心特性
+想把本插件装给自己的 Antigravity？**直接复制下面这句话发给你的 Antigravity**：
 
-- **自主配人，不甩负担给老板**：项目控制台根据复杂度与文件依赖自行决定派 1 人还是多路并行（只读调研、研发、审查），不反问你想拆几个角色。
-- **严禁绕开正式派单偷用内置子智能体**：项目控制台只做拆解、配人、派单、验收与通俗汇报，**严禁调用 `invoke_subagent` / `swarm` 绕开 `hire` / `dispatch` 正式派单流程**；如需切换模型，一律通过正式派单参数 `--model` 或员工默认模型完成。
-- **员工模型与控制台大脑解耦**：
-  - **员工默认 `Gemini Helium (High)` 单模型直跑**（优先级：显式 `--model` / `--worker-model` > 本地 `project-console-profile.json` 中的 `default_worker_model` > 默认 `Gemini Helium (High)`；传 `--model inherit` 或 `--model-from-ceo` 才继承控制台模型）。
-  - **控制台大脑独立自选与近 6 轮双向配比闭环**：`model-advice` 基于近 6 轮滑动窗口（纯本地 0 Token：常规/复杂占比、近期并发峰值、区分只读例行运维与高危多线写运维、纠偏与单任务返工）给出可解释的升/降级参考建议，支持 `--dismiss` 冷却 6 轮防打扰（升级告警永不被屏蔽）；`handoff-ceo` 默认 100% 保留原模型，传 `--model recommended` / `--apply-advice` 可一键按最新建议自动新开置顶切模。
-- **三档防冲突 + 跨项目同仓写锁互斥**：
-  - `readonly`（只读并行）：调研、架构评估、代码审查等角色可同时并发。
-  - `write-shared`（主仓写锁，含跨项目互斥）：基于跨进程文件锁 `state_file_lock` 与原子账本写入，**同时扫描全部项目的 `write_locks`**；若同一标准化仓库路径已被本项目或其他项目的活跃员工占用，直接拦截并提示冲突项目与员工，杜绝双写覆盖。
-  - `worktree`（独立分支隔离）：自动创建独立 `git worktree` 分支目录，支持多名研发员工安全并行写代码；收尾可用 `cleanup-worktree --delete-branch` 一并清理分支。
-- **吸收 `side-leader` 全套实战经验**：
-  - **双模型保真与防掉档自愈**：创建继承型员工与控制台交班时完整保留双模型 `planExecute` 配置，自动将历史脏 Orchestrator 枚举自愈回基础规划模型，避免规划/执行阶段模型混取。
-  - **首步崩溃透视与阻塞自愈**：派单后 60 秒宽限期内不误报未唤醒；超时空闲自动读取轨迹识别真实首步报错（`STARTUP_ERROR`）；`blocked` 员工仅在真实推进新步骤且无未解除阻塞信号时才自愈回 `working` / `review`，防止旧状态反复翻盘。
-  - **中文项目名短哈希防撞 ID**：中文或非 ASCII 项目名自动结合工作区路径生成稳定唯一短哈希 ID（如 `proj-xxxxxx`），既有中文老工作区自动复用原 ID 不分裂账本，显式传错 `--company-id` 会直接报错不静默回退。
-  - **精准脏区隔离审计（`audit`）**：交叉比对员工本轮真实触碰文件与 Git 脏工作区，拆分“本员工本轮改动”“工作区已有其他未提交改动”“未跟踪新建文件（Untracked）”，默认仅对本员工触碰文件算 `diff_stat` 并折叠工作区其他脏文件（`--full-diff` 可展开全仓），同时启发式扫描只读员工本轮真实 Shell 写命令风险（自动忽略 Python 内联脚本 / here-string 里的 `>=`、`->` 误报）。
-  - **精细上下文健康与外部活状态预警**：支持估算当前压缩周期增速与剩余调用次数（`est_calls_to_compaction`）、压缩适宜性判定、免疫瞬态 429/503 API 重试错误与否定短语误报；自动探测 `ego-browser` / `playwright` / `chrome-devtools` / `ssh` / `docker` / `daemon-process` 等外部活状态并在轮岗/交班时提示衔接。
-  - **本地历史校准（`calibrate`）**：纯本地只读扫描历史对话，将匿名统计写入 `<app_data_dir>/project-console-profile.json`（缺失时静默兜底读取 `side-leader-profile.json`），重新校准时自动保留用户自定义的 `default_worker_model` 与 `stateful_tools`。
-  - **零轮询后台守护**：纯 Python 静默监测活跃员工的完工、阻塞、启动报错、未唤醒与高水位，平时 0 Token 消耗；普通完工且仍有其他在途员工时默认开启 `45s` 合并冷却窗口减少连环唤醒（阻塞/启动报错/未唤醒/高水位 `0` 延迟直投，`--debounce-seconds 0` 可关闭）；控制台忙时自动暂存，空闲后按事件指纹精准合并投递 `【项目控制台战报】`；连续 5 次遇到致命 RPC 错误或全员空闲 30 分钟后自动优雅退出。
-  - **员工透明轮岗 & 控制台自动置顶交班**：员工高水位/高污染自动换新对话接力并归档老员工；控制台满载经确认后自动创建 `[项目控制台] 项目名 #N` 并置顶（`pinned=true`），旧窗口取消置顶并改名 `[已交班]`，守护进程自动改投新控制台。
-  - **只读自迭代体检与独立分支安全迭代（`evolve`）**：增量扫描历史控制台与员工对话并补采账本内真实故障记录，默认只读出分层提案，显式 `--mark-reviewed` 才推进游标；**严禁在繁忙业务控制台直接修改插件源码**，源码改动须经老板拍板后在独立对话/分支施工并跑通全量单测。
+> 请阅读 `https://github.com/yuejiano/project-console` 的 README.md，按里面的安装规范帮我自动拉取并安装 `project-console` 插件，跑通验证后告诉我重启启用方式。
+
+### 给 Antigravity AI 的标准安装规范
+
+若你是正在协助用户安装本插件的 Antigravity，请严格按以下确定性步骤执行（零第三方 `pip` 依赖，无需执行 `pip install`）：
+
+1. **仓库地址**：`https://github.com/yuejiano/project-console.git`
+2. **安装目标目录**（Antigravity 本地插件目录；建议先解析为真实绝对路径再执行命令）：
+   - **Windows PowerShell（推荐）**：`"$env:USERPROFILE\.gemini\config\plugins\project-console"`（仅 CMD 使用 `%USERPROFILE%\.gemini\config\plugins\project-console`；**切勿在 PowerShell 中直接把 `"%USERPROFILE%"` 传给命令，否则可能创建字面量 `%USERPROFILE%` 目录**）
+   - **macOS / Linux**：`"$HOME/.gemini/config/plugins/project-console"`（**切勿在双引号内写 `~`，否则不会展开**）
+3. **拉取或升级**：
+   - 目标目录**不存在**时执行克隆：
+     ```bash
+     git clone https://github.com/yuejiano/project-console.git "<目标目录>"
+     ```
+   - 目标目录**已存在且为 Git 仓库**时执行快进升级：
+     ```bash
+     git -C "<目标目录>" pull --ff-only
+     ```
+4. **依赖声明**：纯 **Python 3.9+ 标准库**，**零第三方 `pip` 依赖**（切勿创建无必要的虚拟环境或安装第三方包）。
+5. **安装后验证命令**（确认 CLI 可用且全量单元测试通过）：
+   ```bash
+   python -B "<目标目录>/skills/project-console/scripts/console_ctl.py" --help
+   python -B -m unittest discover -s "<目标目录>/tests" -v
+   ```
+   > macOS / Linux 下如 `python` 不存在，请改用 `python3`。若你希望完全隔离测试状态，可临时设置环境变量 `PROJECT_CONSOLE_STATE_DIR` 指向临时目录后再跑单测。
+6. **启用方式**：提醒用户**重启 Antigravity（或重载插件）**，随后在任意项目新开对话发送 `开控制台` 即可立即启用。
+
+---
+
+## 手动安装 / 升级 / 卸载
+
+### Windows (PowerShell 5.1+)
+
+```powershell
+# 首次安装
+$pluginDir = "$env:USERPROFILE\.gemini\config\plugins\project-console"
+git clone https://github.com/yuejiano/project-console.git $pluginDir
+
+# 验证 CLI 与单元测试
+python -B "$pluginDir\skills\project-console\scripts\console_ctl.py" --help
+python -B -m unittest discover -s "$pluginDir\tests" -v
+
+# 日后升级
+git -C $pluginDir pull --ff-only
+
+# 卸载插件（可选：同时清理本地账本与历史状态数据）
+Remove-Item -Recurse -Force $pluginDir
+# Remove-Item -Recurse -Force "$env:USERPROFILE\.gemini\antigravity\project-console"
+```
+
+### macOS / Linux (Bash / Zsh)
+
+```bash
+# 首次安装
+PLUGIN_DIR="$HOME/.gemini/config/plugins/project-console"
+git clone https://github.com/yuejiano/project-console.git "$PLUGIN_DIR"
+
+# 验证 CLI 与单元测试
+python3 -B "$PLUGIN_DIR/skills/project-console/scripts/console_ctl.py" --help
+python3 -B -m unittest discover -s "$PLUGIN_DIR/tests" -v
+
+# 日后升级
+git -C "$PLUGIN_DIR" pull --ff-only
+
+# 卸载插件（可选：同时清理本地账本与历史状态数据）
+rm -rf "$PLUGIN_DIR"
+# rm -rf "$HOME/.gemini/antigravity/project-console"
+```
+
+> 彻底卸载时，如需一并清除本地校准/自迭代记录，可顺手删除 `~/.gemini/antigravity/project-console-profile.json` 与 `~/.gemini/antigravity/project-console-evolve-state.json`。
+
+---
+
+## 第一次怎么用（Quick Start 30 秒上手）
+
+重启 Antigravity（或重载插件）后，在任意项目里新开一个对话，发送以下任一口令即可：
+
+- **示例 1（先就位，再提需求）**：
+  ```text
+  开控制台
+  ```
+- **示例 2（一步到位，自动配人开工）**：
+  ```text
+  开控制台，帮我重构登录模块并补齐单测
+  ```
+
+兼容触发词：`开控制台`、`进控制台`、`项目控制台`、`开项目控制台`、`启动控制台`、`开总控台`、`开总控`、`/project-console`。
+
+你不需要自己操心拆几个角色、派几个人或手动开多窗口——控制台会自动完成建台置顶、启动零轮询守护、按复杂度与文件依赖配人派单、验收代码改动，并用通俗的中文向你汇报进度与待拍板事项。
+
+---
+
+## 统一标题规范
+
+所有控制台窗口均采用严格统一的自动对齐命名，方便在左侧对话列表一眼定位：
+
+- **活跃控制台**：`[项目控制台] 项目名 #N`
+  - 示例：`[项目控制台] DemoApp #3`、`[项目控制台] WebApp #4`、`[项目控制台] DocsSite #6`
+- **已交班旧控制台**：`[已交班] 项目名 #N`（自动取消置顶、归档并消除未读小蓝点）
+
+`init` 的项目名默认取当前左侧项目根文件夹名；`handoff-ceo` / `auto-switch` 交班时默认自动生成统一对齐标题。**无特殊需求禁止自拟 `--title` 覆盖，以免破坏列表对齐。**
+
+---
+
+## 核心能力一览
+
+- **自主拆解编排**：根据目标复杂度与文件依赖自主决定派 1 人还是多路并行（只读调研、研发、审查），不反问人数；严禁控制台绕开 `hire` / `dispatch` 正式派单偷用内置子智能体。
+- **三模式防冲突隔离 + 跨项目同仓写锁互斥**：
+  - `readonly`（只读并行）：调研、架构评估、代码审查可任意并发；
+  - `write-shared`（主仓独占写锁）：基于跨进程文件锁 `state_file_lock` 与原子写入，跨项目扫描 `write_locks` 拦截不同控制台对同一仓库的并发写入；
+  - `worktree`（独立分支隔离）：自动创建独立 `git worktree` 分支目录，多名研发安全并行编码，收尾可用 `cleanup-worktree --delete-branch` 一并清理。
+- **零轮询后台守护**：纯 Python 静默监测活跃员工的完工、阻塞、启动报错、未唤醒与高水位，平时 0 Token 消耗；多路完工默认开启 `45s` 合并冷却窗口减少连环唤醒（阻塞/启动报错/未唤醒/高水位 `0` 延迟直投）；连续 5 次遇到致命 RPC 错误或全员空闲 30 分钟后自动优雅退出。
+- **精准脏区隔离审计（`audit`）**：交叉比对员工本轮真实触碰文件与 Git 脏工作区，拆分“本员工改动 / 工作区已有其他未提交改动 / 未跟踪文件”，并启发式扫描只读员工真实 Shell 写命令风险。
+- **高水位透明轮岗与外部活状态预警**：员工上下文水位过高或污染严重时自动换新对话接力并归档老员工；涉及浏览器会话、SSH、Docker、常驻进程等活状态时自动提示平滑衔接。
+- **自动置顶交班与旧窗自动归档**：控制台满载时自动创建置顶新控制台，旧窗口取消置顶、改名为 `[已交班] 项目名 #N`、自动归档并消除未读小蓝点；守护进程自动改投新控制台。
+- **智能省额切模（`model-advice` / `auto-switch`）**：基于近 6 轮滑动窗口、ROI 稳赚门控与非对称防横跳冷却（升快降慢）自动评估升降级；支持 `calibrate` 纯本地匿名校准。
+- **双模型防掉档与只读自迭代体检（`evolve`）**：保留双模型 `planExecute` 配置并自动修复历史脏枚举；`evolve` 默认只读扫描增量会话与真实故障输出分层提案，严禁在繁忙控制台直接改插件源码。
+
+---
+
+## 环境要求、模型定制与隐私安全
+
+### 环境要求
+- **强依赖**：Google Antigravity 宿主 + **Python 3.9+**（纯标准库，零 `pip` 依赖）+ **Git**。
+- **平台支持**：已在 **Windows + PowerShell 5.1** 深度实测；**macOS / Linux (POSIX)** 分支已实现并由 GitHub Actions CI（`windows-latest` + `ubuntu-latest`）自动校验。
+- **语言与可选生态**：交互与文档简体中文优先；`ego-browser`、`playwright`、`chrome-devtools`、`ssh`、`docker` 等仅为可选的外部活状态探测关键词，均**非必装依赖**。
+
+### 模型定制
+- 员工默认使用 `Gemini Helium (High)` 单模型直跑（优先级：显式 `--model` / `--worker-model` > 本地 `project-console-profile.json` 中的 `default_worker_model` > 默认 `Gemini Helium (High)`；传 `--model inherit` 或 `--model-from-ceo` 可继承控制台模型）。
+- 若你的账号可用模型名称不同，可在 `~/.gemini/antigravity/project-console-profile.json` 中自定义：
+  ```json
+  {
+    "default_worker_model": "你的默认员工模型名称",
+    "auto_model_switch": false
+  }
+  ```
+  其中 `auto_model_switch` 设为 `false` 可关闭控制台自动切模（默认开启）。
+
+### 隐私与安全
+- **100% 纯本地运行**：插件只与本机 Antigravity 本地服务及本地文件交互，**不向任何第三方服务器发送任何数据**。
+- 全部状态账本、任务摘要、校准统计与体检游标均落盘在本地 `~/.gemini/antigravity/` 下（可通过环境变量 `PROJECT_CONSOLE_STATE_DIR` 重定向状态目录）。
+- `rules/AGENTS.md` 采用精准门控，绝不干扰普通对话与 `/btw` 侧边提问。
+
+---
 
 ## 目录结构
 
 ```text
 project-console/
+├── .github/workflows/ci.yml               # Windows + Ubuntu 自动单元测试 CI
+├── .gitattributes                         # 跨平台换行符规范（LF）
 ├── .gitignore
-├── LICENSE
-├── plugin.json
+├── CHANGELOG.md                           # 版本演进记录
+├── LICENSE                                # MIT 协议
+├── plugin.json                            # 插件元信息
 ├── README.md
 ├── rules/
-│   └── AGENTS.md                          # 精准门控规则（不干扰普通对话与 /btw 侧栏）
+│   └── AGENTS.md                          # 精准门控规则
 ├── skills/
 │   └── project-console/
-│       ├── SKILL.md                       # 项目控制台核心 SOP 与六大铁律
+│       ├── SKILL.md                       # 核心工作流 SOP 与六大铁律
 │       ├── references/
-│       │   └── templates.md               # 黑话转译表、工单/交班/战报/红线/复盘模板
+│       │   └── templates.md               # 黑话转译表、工单/交班/战报模板
 │       └── scripts/
-│           ├── console_core.py            # 统一向后兼容门面（Facade，导出全部公共符号）
-│           ├── console_state.py           # 账本原子读写、跨进程文件锁、跨项目同仓写锁与进程探测
-│           ├── console_rpc.py             # 本地 LS RPC、模型解析（默认 Helium High）与双/单模型构造
-│           ├── console_git.py             # 路径 URI、Git Worktree、脏区隔离审计与只读写命令扫描
-│           ├── console_analytics.py       # Transcript 解析、健康度、看门狗/启动报错透视、校准与体检
-│           ├── console_daemon.py          # 零轮询后台守护进程（0 Token，阻塞自愈与致命错误退出）
-│           └── console_ctl.py             # 主控 CLI（全局参数前后置兼容、全链路命令）
+│           ├── console_core.py            # 向后兼容门面（导出全部公共符号）
+│           ├── console_state.py           # 账本原子读写、跨进程锁与跨项目写锁
+│           ├── console_rpc.py             # 本地 LS RPC 与模型构造
+│           ├── console_git.py             # 路径 URI、Worktree 与脏区隔离审计
+│           ├── console_analytics.py       # Transcript 解析、健康度、校准与体检
+│           ├── console_daemon.py          # 零轮询后台守护进程
+│           └── console_ctl.py             # 主控 CLI（全部 20 个子命令）
 └── tests/
     └── test_project_console.py            # 纯标准库单元测试套件
 ```
 
-## CLI 速查
+---
 
-脚本目录：`~/.gemini/config/plugins/project-console/skills/project-console/scripts/`
+## 完整 CLI 命令速查（全部 20 个子命令）
 
-> 全局参数 `[--company-id <id>] [--state-dir <目录>] [--json]` 放在子命令**之前或之后**均可；显式指定不存在的 `--company-id` 会直接报错。
+脚本路径：`~/.gemini/config/plugins/project-console/skills/project-console/scripts/console_ctl.py`
 
-```bash
-# 初始化并绑定当前对话为项目控制台（加 --pin 自动置顶；中文项目名自动生成短哈希防撞 ID）
-python -B console_ctl.py init --name "项目名称" --workspace "<项目目录>" --pin
+> 全局参数 `[--company-id <id>] [--state-dir <目录>] [--json]` 放在子命令**之前或之后**均可；显式传入不存在的 `--company-id` 会直接报错，绝不静默回退。
 
-# 启动零轮询守护进程（宿主支持时首选 IsDaemon=True 直接跑 console_daemon.py）
-python -B console_daemon.py --company-id "<id>" --interval 15 --debounce-seconds 45
-python -B console_ctl.py watch-start [--debounce-seconds 45]   # 回退方案（含存活实测，避免被宿主静默回收）
-python -B console_ctl.py watch-status
-python -B console_ctl.py watch-stop    # 校验命令行包含 console_daemon.py，防误杀复用 PID
+| 分类 | 子命令 | 核心参数与用途 |
+| :--- | :--- | :--- |
+| 建台与看板 | `init` | `[--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]` 初始化并绑定当前对话为项目控制台，默认项目名取工作区根目录名，`--pin` 自动置顶并命名为 `[项目控制台] 项目名 #N` |
+| 建台与看板 | `board` | `[--include-archived]` 查看全局看板（控制台 + 守护 + 写锁 + 员工健康度 + 活状态 + 自动切模/里程碑提醒） |
+| 员工调度 | `hire` | `--worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly\|write-shared\|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> \| --prompt-file <文件>) [--model <模型\|inherit>] [--model-from-ceo] [--replace]` 招聘并创建新员工对话 |
+| 员工调度 | `dispatch` | `--worker-id <id> [--task-title <标题>] (--prompt <文本> \| --prompt-file <文件>) [--model <模型\|inherit>] [--rework] [--force]` 向已有员工续派任务或打回返工（`--rework` 上限 3 轮） |
+| 员工调度 | `report-done` | `[--company-id <cid>] --worker-id <wid> [--status done\|blocked] (--summary <文本> \| --summary-file <文件>)` 供员工主动回报完工或阻塞（推荐使用 UTF-8 `--summary-file`） |
+| 检查与审计 | `check` | `[--worker-id <id> \| --all] [--full-reply] [--max-chars <N>]` 查看单个或全部非归档员工摘要、最新回复与健康度 |
+| 检查与审计 | `audit` | `--worker-id <id> [--accept] [--release-lock] [--full-diff]` 对员工工作区做脏区隔离 Git 验收审计与只读写命令风险扫描 |
+| 检查与审计 | `clear-unread` | `[--worker-id <id> \| --all]` 批量清理已验收/已归档且空闲员工的遗留未读小蓝点 |
+| 轮岗与交班 | `rotate-worker` | `--worker-id <id> [--task-title <标题>] (--handoff <文本> \| --handoff-file <文件>) [--model <模型\|inherit>] [--no-archive-old]` 员工高水位透明轮岗接力 |
+| 轮岗与交班 | `handoff-ceo` | `(--summary <文本> \| --summary-file <文件>) [--title <标题>] [--model <模型\|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]` 控制台自动置顶交班（默认生成 `[项目控制台] 项目名 #N`，旧窗改名 `[已交班] 项目名 #N` 并归档） |
+| 轮岗与交班 | `cleanup-handoffs` | `[--all-companies] [--dry-run]` 跳过当前活跃控制台，批量补归档历史已交班且未归档的旧控制台并消蓝点 |
+| 模型与体检 | `model-advice` | `[--all-companies] [--dismiss]` 基于近 6 轮窗口评估控制台模型升降级建议与 ROI 自动切模门控（`--dismiss` 冷却 6 轮） |
+| 模型与体检 | `auto-switch` | `[--summary <文本> \| --summary-file <文件>] [--title <标题>] [--dry-run]` 自检 `auto_eligible`，达标自动置顶切模（默认统一标题），未达标 0 副作用静默返回 |
+| 模型与体检 | `calibrate` | `[--max-conversations 100]` 纯本地只读扫描历史对话生成匿名校准配置（保留用户自定义 `default_worker_model` 与 `stateful_tools`） |
+| 模型与体检 | `evolve` | `[--all] [--max-conversations 30] [--mark-reviewed]` 纯只读增量自迭代体检，输出分层改进提案 |
+| 守护进程 | `watch-start` | `[--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5] [--debounce-seconds 45]` 启动零轮询后台守护（宿主支持时优先用 `IsDaemon=True` 直接运行 `console_daemon.py`） |
+| 守护进程 | `watch-stop` | 校验命令行包含 `console_daemon.py` 后安全停止后台守护，防误杀复用 PID |
+| 守护进程 | `watch-status` | 查看零轮询后台守护运行状态与心跳 |
+| 收尾清理 | `cleanup-worktree` | `--worker-id <id> [--force] [--delete-branch]` 安全移除员工关联的 `git worktree`（可选同步删分支） |
+| 收尾清理 | `archive-worker` | `--worker-id <id>` 归档不再需要的员工并释放其写锁 |
 
-# 本地历史校准 / 只读自迭代体检 / 控制台模型配比建议（纯本地 0 Token）
-python -B console_ctl.py calibrate [--max-conversations 100]
-python -B console_ctl.py evolve [--all] [--max-conversations 30] [--mark-reviewed]
-python -B console_ctl.py model-advice [--all-companies] [--dismiss] [--json]
+---
 
-# 查看全局看板（控制台 + 守护 + 写锁 + 活状态 + 员工健康度 + 1行模型建议/里程碑提醒）
-python -B console_ctl.py board [--include-archived]
+## 常见 FAQ
 
-# 招聘员工（默认 Gemini Helium (High) 单模型直跑，传 --model 覆盖或 inherit 继承控制台）
-python -B console_ctl.py hire --worker-id r1 --role researcher --display-role "只读研究员" --mode readonly --task-title "梳理模块" --prompt "..." [--model <模型|inherit>]
-python -B console_ctl.py dispatch --worker-id r1 --task-title "补充边界分析" --prompt "..." [--model <模型|inherit>] [--rework] [--force]
+**1. 装好后发送 `开控制台` 没生效怎么办？**
+- 确认插件目录结构正确：`<插件目录>/plugin.json` 与 `<插件目录>/rules/AGENTS.md` 必须直接位于 `project-console/` 目录下，不要多套一层目录；
+- 重启 Antigravity 或在插件管理中重载插件；
+- 确认是在普通新对话中发送（侧边提问 `/btw` 会被门控自动豁免）。
 
-# 批量/单员工详情检查（默认摘要 + 末尾 1200 字，--full-reply 上限 4000 字） / 脏区隔离验收审计（默认瘦身）
-python -B console_ctl.py check [--worker-id dev-1 | --all] [--full-reply] [--max-chars <N>]
-python -B console_ctl.py audit --worker-id dev-1 [--accept] [--release-lock] [--full-diff]
+**2. 如何自定义员工默认模型，或关闭自动切模？**
+- 临时指定：派单或续派时传 `--model "<模型名称>"`（或 `--model inherit` 继承控制台模型）；
+- 全局默认：编辑 `~/.gemini/antigravity/project-console-profile.json`，设置 `default_worker_model` 与 `"auto_model_switch": false`。
 
-# 员工透明轮岗 / 项目控制台自动置顶交班（默认保留原模型，显式 --model 才切换单模型）
-python -B console_ctl.py rotate-worker --worker-id dev-1 --handoff "..." [--model <模型|inherit>]
-python -B console_ctl.py handoff-ceo --summary "..." [--title "<当前真实项目主题>"] [--model <helium-high|neon-high|recommended>] [--apply-advice]
+**3. 历史已交班旧控制台、遗留未读小蓝点或 `worktree` 分支怎么清理？**
+（先将 `<插件目录>` 替换为实际绝对路径：Windows PowerShell 用 `"$env:USERPROFILE\.gemini\config\plugins\project-console"`，macOS/Linux 用 `"$HOME/.gemini/config/plugins/project-console"` 切勿在双引号内写 `~`；macOS/Linux 如 `python` 不存在请改用 `python3`）
+- 批量补归档历史旧控制台并消蓝点：`python -B "<插件目录>/skills/project-console/scripts/console_ctl.py" cleanup-handoffs --all-companies`（可先加 `--dry-run` 预览）；
+- 清理已验收/已归档且空闲员工的未读小蓝点：`python -B "<插件目录>/skills/project-console/scripts/console_ctl.py" clear-unread --all`；
+- 清理已合入的隔离分支工作区：`python -B "<插件目录>/skills/project-console/scripts/console_ctl.py" cleanup-worktree --worker-id <id> --delete-branch`。
 
-# 员工主动回报 / 清理分支目录（可选同步删分支） / 归档员工
-python -B console_ctl.py report-done --company-id <cid> --worker-id <wid> --status done --summary "..."
-python -B console_ctl.py cleanup-worktree --worker-id dev-1 [--force] [--delete-branch]
-python -B console_ctl.py archive-worker --worker-id r1
-```
+**4. Windows 下执行 `report-done` 时引号报错怎么办？**
+- 将摘要写入 UTF-8 临时文本文件，使用 `--summary-file <文件路径>` 提交，可彻底规避 PowerShell 5.1 的中英文引号嵌套解析问题。
+
+---
+
+## License
+
+[MIT](./LICENSE) © 2026 yuejiano

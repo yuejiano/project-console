@@ -3482,7 +3482,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
 
         conv_dir = os.path.join(self.brain_root, conv_id)
         t_path = os.path.join(conv_dir, ".system_generated", "logs", "transcript_full.jsonl")
-        # 还原真实事故现场：step 196 调 run_command -> step 199 转后台 task-199 -> step 200 阶段回复后进入 IDLE
+        # 模拟：后台任务启动后阶段回复进入 IDLE 的场景（step 196 调 run_command -> step 199 转后台 task-199 -> step 200 阶段回复后进入 IDLE）
         bg_events = [
             {
                 "step_index": 196,
@@ -4960,6 +4960,61 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(res_run2["error_count"], 0)
         mock_upd2.assert_not_called()
         mock_mr2.assert_not_called()
+
+    def test_unified_console_title_format_across_all_entrypoints(self) -> None:
+        # 1) 辅助函数返回细半角方括号统一标准格式
+        self.assertEqual(ctl._format_console_title("WebApp", 4), "[项目控制台] WebApp #4")
+        self.assertEqual(ctl._format_console_title("DemoApp", 3), "[项目控制台] DemoApp #3")
+        self.assertEqual(ctl._format_handed_off_title("中文示例项目", 6), "[已交班] 中文示例项目 #6")
+
+        # 2) init --pin 使用统一格式（初始第 1 代）
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "proj-1", "environment_id": ""}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as mock_init_upd:
+            rc_init = ctl.cmd_init(Namespace(
+                state_dir="", company_id="title-co", name="中文示例项目", workspace=self.repo_dir,
+                ceo_id="ceo-title-1", project_id="", pin=True, json=True,
+            ))
+        self.assertEqual(rc_init, 0)
+        self.assertEqual(mock_init_upd.call_args.kwargs.get("title"), "[项目控制台] 中文示例项目 #1")
+        self.assertTrue(mock_init_upd.call_args.kwargs.get("pinned"))
+
+        # 3) handoff-ceo 未传 --title 自动生成 #2，旧窗自动改名 [已交班] ... #1
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-title-2", "via": "StartCascade"}) as mock_hceo_create, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as mock_hceo_upd, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}):
+            rc_hceo = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="title-co", summary="交班验证", summary_file=None,
+                title="", model=None, apply_advice=False, archive_old=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_hceo, 0)
+        self.assertEqual(mock_hceo_create.call_args.kwargs.get("title"), "[项目控制台] 中文示例项目 #2")
+        self.assertEqual(mock_hceo_upd.call_args_list[0].kwargs.get("title"), "[已交班] 中文示例项目 #1")
+
+        # 4) auto-switch 达标自动切模时未传 --title 生成 #3，旧窗改名 [已交班] ... #2
+        fake_advice = {
+            "auto_eligible": True,
+            "auto_action": "downgrade",
+            "auto_switch_enabled": True,
+            "recommended_model": "helium-high",
+            "recommended_model_label": "Gemini Helium (High)",
+            "current_model_label": "Gemini Neon (High)",
+            "roi_gate_reason": "测试达标",
+        }
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-title-3", "via": "StartCascade"}) as mock_as_create, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as mock_as_upd, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}):
+            rc_as = ctl.cmd_auto_switch(Namespace(
+                state_dir="", company_id="title-co", summary=None, summary_file=None,
+                title="", dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_as, 0)
+        self.assertEqual(mock_as_create.call_args.kwargs.get("title"), "[项目控制台] 中文示例项目 #3")
+        self.assertEqual(mock_as_upd.call_args_list[0].kwargs.get("title"), "[已交班] 中文示例项目 #2")
 
 
 if __name__ == "__main__":

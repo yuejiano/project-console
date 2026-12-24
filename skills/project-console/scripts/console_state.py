@@ -32,7 +32,7 @@ CONSTRAINTS_FILENAME = "constraints.md"
 DAEMON_PID_FILENAME = "daemon.pid"
 DAEMON_LOG_FILENAME = "daemon.log"
 PROFILE_FILENAME = "project-console-profile.json"
-FALLBACK_PROFILE_FILENAME = "side-leader-profile.json"
+FALLBACK_PROFILE_FILENAME = "side-leader-profile.json"  # legacy alias
 EVOLVE_STATE_FILENAME = "project-console-evolve-state.json"
 
 
@@ -112,7 +112,7 @@ def get_brain_root() -> str:
 def get_state_dir(override: Optional[str] = None) -> str:
     if override and override.strip():
         return os.path.normpath(override.strip())
-    for env_key in ("PROJECT_CONSOLE_STATE_DIR", "SOLO_COMPANY_STATE_DIR"):
+    for env_key in ("PROJECT_CONSOLE_STATE_DIR", "SOLO_COMPANY_STATE_DIR"):  # legacy alias: SOLO_COMPANY_STATE_DIR
         env_dir = os.environ.get(env_key, "").strip()
         if env_dir:
             return os.path.normpath(env_dir)

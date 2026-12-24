@@ -1,7 +1,7 @@
 ---
 name: project-console
 description: >-
-  项目控制台工作流（触发词：开控制台、进控制台、项目控制台、开项目控制台、启动控制台、开总控台、开总控、/project-console）：老板只需提目标，无需指定角色与人数，由项目控制台全权自主决定拆几个角色、派几名独立员工对话并发推进（只读并行、主仓写锁互斥、git worktree 分支隔离）。整合 side-leader 全部实战经验：双模型防掉档自愈、精准脏区隔离审计、外部活状态衔接预警、本地历史校准、零轮询后台守护、员工高水位透明轮岗、控制台自动置顶交班与只读自迭代体检。
+  项目控制台工作流（触发词：开控制台、进控制台、项目控制台、开项目控制台、启动控制台、开总控台、开总控、/project-console）：老板只需提目标，无需指定角色与人数，由项目控制台全权自主决定拆几个角色、派几名独立员工对话并发推进（只读并行、主仓写锁互斥、git worktree 分支隔离）。内置双模型防掉档自愈、精准脏区隔离审计、外部活状态衔接预警、本地历史校准、零轮询后台守护、员工高水位透明轮岗、控制台自动置顶交班与只读自迭代体检。
 ---
 
 # 项目控制台（Project Console）工作流
@@ -48,7 +48,7 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 ### 精确命令参数速查（直接套用，勿反复 `--help` 消耗步数）
 > 全局参数 `[--company-id <id>] [--state-dir <目录>] [--json]` 放在子命令**之前或之后**均可；显式传入不存在的 `--company-id` 会直接报错，不再静默回退到其他项目。
 
-- `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（中文项目名会自动结合工作区路径生成稳定唯一短哈希 ID，如 `proj-xxxxxx`）
+- `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（`--name` 省略时默认取左侧工作区根目录名；加 `--pin` 自动置顶并命名为统一标准格式 `[项目控制台] 项目名 #N`；中文项目名会自动结合工作区路径生成稳定唯一短哈希 ID，如 `proj-xxxxxx`）
 - `board [--include-archived] [--json]`（仅在达到自动切模门控时提示 `自动切模就绪=<upgrade/downgrade>`，未达标/冷却期静默；全员空闲且占用 `>=45%` 时提示里程碑清爽交班）
 - `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（员工模型优先级：显式 `--model`/`--worker-model` > 本地 `project-console-profile.json` 的 `default_worker_model` > 默认 `Gemini Helium (High)` 单模型直跑；控制台大脑模型始终由用户自选并保留；传 `--model inherit` 或 `--model-from-ceo` 才继承控制台模型）
 - `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派默认延续员工自身模型或默认 `Gemini Helium (High)`，绝不拉回控制台大脑模型；`--rework` 达到 3 轮上限会硬拦截，除非显式加 `--force`）
@@ -57,9 +57,9 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 - `clear-unread [--worker-id <id> | --all] [--json]`（批量清理已验收/已归档且空闲员工的历史遗留未读小蓝点，跳过运行中与阻塞员工）
 - `cleanup-handoffs [--all-companies] [--dry-run] [--json]`（跳过当前活跃控制台，批量补归档历史已交班且未归档的旧控制台并消蓝点）
 - `model-advice [--all-companies] [--dismiss] [--json]`（近 6 轮滑动窗口 + 非对称防横跳冷却与 ROI 稳赚门控，默认全自动开启 `auto_model_switch=True`；升级止损可打破冷却期）
-- `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--json]`（自检 `auto_eligible`：达标自动合成精简摘要并调用 `handoff-ceo --model recommended` 置顶切模，未达标 0 副作用静默返回）
+- `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--json]`（自检 `auto_eligible`：达标自动合成精简摘要并调用 `handoff-ceo --model recommended` 置顶切模，未传 `--title` 自动生成 `[项目控制台] 项目名 #N`；未达标 0 副作用静默返回）
 - `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（默认延续老员工模型或 `Gemini Helium (High)`，仅显式 `--model inherit` 才继承控制台）
-- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认 100% 保留控制台大脑当前模型与双模型/单模型态，自动取消置顶、改名、归档旧窗并消蓝点；传 `--no-archive-old` 可跳过归档）
+- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认自动生成统一对齐标题 `[项目控制台] 项目名 #N`，除非用户明确指定否则不要传 `--title`；默认 100% 保留控制台大脑当前模型与双模型/单模型态，自动取消置顶、改名为 `[已交班] 项目名 #N`、归档旧窗并消蓝点；传 `--no-archive-old` 可跳过归档）
 - `cleanup-worktree --worker-id <id> [--force] [--delete-branch]`
 - `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（自动按会话 ID / 唯一员工 ID 防串台精准路由）
 - `calibrate [--max-conversations 100]`（重新校准时保留自定义 `default_worker_model` 与 `stateful_tools`） | `evolve [--all] [--max-conversations 30] [--mark-reviewed]`（顺带输出各控制台模型配比建议）
@@ -84,7 +84,7 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
     --task-title "<任务名>" \
     --prompt-file "<工单文件路径>" [--rework]
   ```
-> 派单完毕后，**严禁调用 `<120s` 的 `schedule` 定时自唤醒轮询傻等员工**！直接用 1~2 句人话告知老板已安排几路人马、后台正在静默盯着，然后结束本轮等待守护进程推送 `【项目控制台战报】` 自动唤醒你。
+> 派单完毕后，**严禁调用 `<120s` 的 `schedule` 定时自唤醒空转轮询等待员工**！直接用 1~2 句人话告知老板已安排几路人马、后台正在静默盯着，然后结束本轮等待守护进程推送 `【项目控制台战报】` 自动唤醒你。
 
 ### 省额操作守则（零降体验，杜绝白烧额度）
 - **禁止无脑 `check --full-reply` 与反复全量 `read_file output.txt`**：先看 `check` 默认的主动回报摘要 + 末尾 `1,200` 字及精简 `audit`；仅当确有异常需要查证时，按附带的 `transcript` 路径切片精读或显式传 `--max-chars`。
@@ -106,11 +106,11 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 当控制台上下文占用 `>= 75%` 或健康度严重偏低时：
 1. 先向老板汇报双端水位（控制台 + 在途员工）并征得同意（若已提前授权可直接执行）；
 2. 按 `references/templates.md` 编写精简《项目控制台交班单》（显式写清已证伪路径与活状态）；
-3. 执行自动置顶交班（**建议显式传 `--title` 避重**）：
+3. 执行自动置顶交班（**默认自动生成统一对齐标题 `[项目控制台] 项目名 #N`，无特殊需求禁止自拟 `--title` 破坏对齐**；`init` 项目名默认与左侧项目根文件夹名一致）：
    ```bash
-   python -B "<skill_dir>/scripts/console_ctl.py" handoff-ceo --summary-file "<交班摘要路径>" [--title "<当前真实项目主题>"]
+   python -B "<skill_dir>/scripts/console_ctl.py" handoff-ceo --summary-file "<交班摘要路径>"
    ```
-   - 新项目控制台自动创建并**置顶**；旧窗口默认取消置顶、改名为 `[已交班] ...`、自动归档并消蓝点；守护进程下一轮自动改投新控制台。
+   - 新项目控制台自动创建并**置顶**（标题示例：`[项目控制台] DemoApp #3`）；旧窗口默认取消置顶、改名为 `[已交班] 项目名 #N`、自动归档并消蓝点；守护进程下一轮自动改投新控制台。
 4. 用一句话提醒老板：“新项目控制台已自动置顶到左侧列表最上方，请点过去继续指挥。”
 
 ### Step 5：收尾、避坑沉淀与自迭代体检
