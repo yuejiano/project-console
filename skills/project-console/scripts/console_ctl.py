@@ -1691,55 +1691,28 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     old_archive_warning = ""
     old_marked_read = False
     old_mark_read_result: Optional[Dict[str, Any]] = None
+    can_manage_old = bool(old_ceo_id and old_ceo_id != new_ceo_id)
     if old_ceo_id and old_ceo_id == new_ceo_id:
         warnings.append("检测到新旧控制台会话 ID 相同，已跳过旧窗取消置顶、归档与消蓝点以防误操作。")
-    elif old_ceo_id:
+    elif can_manage_old:
         old_title = f"[已交班] {comp_name} #{old_gen}"
         old_tags = ["project-console", "console-retired", f"project:{cid}"]
-        upd_kwargs: Dict[str, Any] = {
-            "title": old_title,
-            "pinned": False,
-            "tags": old_tags,
-        }
-        if archive_old:
-            upd_kwargs["archived"] = True
+        # 1) 先对旧控制台执行非归档更新（取消置顶 + 改名），严禁在账本落盘前携带 archived=True
         try:
-            old_res = core.update_conversation_annotations(old_ceo_id, **upd_kwargs)
+            old_res = core.update_conversation_annotations(
+                old_ceo_id,
+                title=old_title,
+                pinned=False,
+                tags=old_tags,
+            )
             if isinstance(old_res, dict) and "error" not in old_res:
                 old_updated = True
-                old_archived = archive_old
             else:
                 err_msg = str(old_res.get("error") or "rpc_failed") if isinstance(old_res, dict) else "unexpected_response"
-                if archive_old:
-                    old_archive_warning = f"旧控制台自动归档失败（已降级不阻断交班）: {err_msg}"
-                    warnings.append(old_archive_warning)
-                    # 降级回退：单独保底完成取消置顶与改名，避免归档异常拖累旧窗退位
-                    try:
-                        fb_res = core.update_conversation_annotations(
-                            old_ceo_id,
-                            title=old_title,
-                            pinned=False,
-                            tags=old_tags,
-                        )
-                        old_updated = isinstance(fb_res, dict) and "error" not in fb_res
-                    except Exception:
-                        old_updated = False
+                warnings.append(f"旧控制台取消置顶与改名失败（不阻断交班）: {err_msg}")
         except Exception as exc:
-            err_msg = f"{type(exc).__name__}: {exc}"
-            if archive_old:
-                old_archive_warning = f"旧控制台自动归档失败（已降级不阻断交班）: {err_msg}"
-                warnings.append(old_archive_warning)
-                try:
-                    fb_res = core.update_conversation_annotations(
-                        old_ceo_id,
-                        title=old_title,
-                        pinned=False,
-                        tags=old_tags,
-                    )
-                    old_updated = isinstance(fb_res, dict) and "error" not in fb_res
-                except Exception:
-                    old_updated = False
-        # 自动消除旧 [已交班] 控制台窗口未读小蓝点（失败温和忽略不阻断交班）
+            warnings.append(f"旧控制台取消置顶与改名失败（不阻断交班）: {type(exc).__name__}: {exc}")
+        # 2) 在账本落盘与归档前先消除旧 [已交班] 控制台窗口未读小蓝点（失败温和忽略不阻断交班）
         old_last_mod = ""
         try:
             traj_res = core.fetch_all_trajectory_summaries()
@@ -1758,6 +1731,7 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         except Exception as exc:
             old_mark_read_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
+    # 3) 核心账本原子落盘必须严格先于 archived=True（防自归档触发宿主强杀导致切班记录丢失）
     now_str = core.now_iso()
 
     def _commit_handoff(st: Dict[str, Any]) -> None:
@@ -1768,10 +1742,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             "generation": old_gen,
             "conversation_id": old_ceo_id,
             "handed_off_at": now_str,
-            "archived": old_archived,
+            "archived": False,
         }
-        if old_archived:
-            hist_entry["archived_at"] = now_str
         if old_marked_read:
             hist_entry["marked_read"] = True
             hist_entry["marked_read_at"] = now_str
@@ -1797,6 +1769,42 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_handoff)
+
+    # 4) 最后一步才执行旧窗归档；若此瞬间被宿主强杀，核心账本与消蓝点已完整落盘
+    if can_manage_old and archive_old:
+        try:
+            arch_res = core.update_conversation_annotations(old_ceo_id, archived=True)
+            if isinstance(arch_res, dict) and "error" not in arch_res:
+                old_archived = True
+            else:
+                err_msg = str(arch_res.get("error") or "rpc_failed") if isinstance(arch_res, dict) else "unexpected_response"
+                old_archive_warning = f"旧控制台自动归档失败（已降级不阻断交班）: {err_msg}"
+                warnings.append(old_archive_warning)
+        except Exception as exc:
+            old_archive_warning = f"旧控制台自动归档失败（已降级不阻断交班）: {type(exc).__name__}: {exc}"
+            warnings.append(old_archive_warning)
+        if old_archived:
+            archived_at_str = core.now_iso()
+
+            def _mark_old_archived(st: Dict[str, Any]) -> None:
+                c_obj = (st.get("companies") or {}).get(cid)
+                if not isinstance(c_obj, dict):
+                    return
+                for h in reversed(c_obj.get("ceo_history") or []):
+                    if (
+                        isinstance(h, dict)
+                        and str(h.get("conversation_id") or "") == old_ceo_id
+                        and int(h.get("generation", -1)) == old_gen
+                    ):
+                        h["archived"] = True
+                        h["archived_at"] = archived_at_str
+                        c_obj["updated_at"] = archived_at_str
+                        break
+
+            try:
+                core.update_state(state_dir, _mark_old_archived)
+            except Exception as exc:
+                warnings.append(f"旧控制台归档状态回写账本失败（可稍后运行 cleanup-handoffs 补标）: {type(exc).__name__}: {exc}")
 
     all_warnings = [*warnings, *(create_res.get("warnings") or [])]
     out: Dict[str, Any] = {
@@ -2681,6 +2689,8 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
             cur_title = str(ann.get("title") or "").strip()
             needs_archive = ann.get("archived") is not True
             needs_unpin = ann.get("pinned") is True
+            # 若宿主侧已归档，但账本中明确记录 archived=False（如自归档瞬间被强杀未及回写），需幂等补标
+            needs_ledger_backfill = (not needs_archive) and (h.get("archived") is False)
 
             h_sum = summaries.get(h_cid)
             needs_mark_read = False
@@ -2691,7 +2701,7 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                     needs_mark_read = True
                     last_mod = u_info["last_modified_time"]
 
-            if not needs_archive and not needs_unpin and not needs_mark_read:
+            if not needs_archive and not needs_unpin and not needs_mark_read and not needs_ledger_backfill:
                 already_clean.append({"company_id": c_id, "conversation_id": h_cid, "generation": h_gen})
                 continue
 
@@ -2702,6 +2712,8 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                 planned_actions.append("archive")
             if needs_mark_read:
                 planned_actions.append("mark_read")
+            if needs_ledger_backfill:
+                planned_actions.append("backfill_archived")
 
             if dry_run:
                 planned.append({
@@ -2748,18 +2760,21 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                 except Exception as exc:
                     item_err.append(f"mark_read:{type(exc).__name__}: {exc}")
 
-            if item_archived or item_unpinned or item_marked_read:
-                cleaned.append({
+            if item_archived or item_unpinned or item_marked_read or needs_ledger_backfill:
+                cleaned_entry: Dict[str, Any] = {
                     "company_id": c_id,
                     "conversation_id": h_cid,
                     "generation": h_gen,
-                    "archived": item_archived,
+                    "archived": item_archived or needs_ledger_backfill,
                     "unpinned": item_unpinned,
                     "marked_read": item_marked_read,
-                })
+                }
+                if needs_ledger_backfill:
+                    cleaned_entry["ledger_backfilled"] = True
+                cleaned.append(cleaned_entry)
                 now_ts = core.now_iso()
                 rec = ledger_updates.setdefault(c_id, {}).setdefault(h_cid, {})
-                if item_archived:
+                if item_archived or needs_ledger_backfill:
                     rec["archived"] = True
                     rec["archived_at"] = now_ts
                 if item_marked_read:

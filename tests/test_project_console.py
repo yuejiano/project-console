@@ -309,8 +309,13 @@ class TestProjectConsolePlugin(unittest.TestCase):
             self.assertEqual(rc_ceo, 0)
             self.assertEqual(mock_create_ceo.call_args.kwargs.get("title"), "[项目控制台] TestCo #2")
             self.assertTrue(mock_create_ceo.call_args.kwargs.get("pinned"))
-            self.assertFalse(mock_upd_old.call_args.kwargs.get("pinned"))
-            self.assertIn("[已交班]", mock_upd_old.call_args.kwargs.get("title", ""))
+            self.assertEqual(mock_upd_old.call_count, 2)
+            first_upd_kw = mock_upd_old.call_args_list[0].kwargs
+            second_upd_kw = mock_upd_old.call_args_list[1].kwargs
+            self.assertFalse(first_upd_kw.get("pinned"))
+            self.assertIn("[已交班]", first_upd_kw.get("title", ""))
+            self.assertNotIn("archived", first_upd_kw)
+            self.assertTrue(second_upd_kw.get("archived"))
 
     def test_daemon_defer_merge_deliver_and_dedup(self) -> None:
         state = core.empty_state()
@@ -4218,11 +4223,13 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertTrue(res["old_archived"])
         self.assertTrue(res["old_marked_read"])
         self.assertTrue(mock_create.call_args.kwargs.get("pinned"))
-        mock_upd.assert_called_once()
-        self.assertEqual(mock_upd.call_args.args[0], "ceo-old-1")
-        self.assertFalse(mock_upd.call_args.kwargs.get("pinned"))
-        self.assertTrue(mock_upd.call_args.kwargs.get("archived"))
-        self.assertIn("[已交班]", mock_upd.call_args.kwargs.get("title", ""))
+        self.assertEqual(mock_upd.call_count, 2)
+        self.assertEqual(mock_upd.call_args_list[0].args[0], "ceo-old-1")
+        self.assertFalse(mock_upd.call_args_list[0].kwargs.get("pinned"))
+        self.assertNotIn("archived", mock_upd.call_args_list[0].kwargs)
+        self.assertIn("[已交班]", mock_upd.call_args_list[0].kwargs.get("title", ""))
+        self.assertEqual(mock_upd.call_args_list[1].args[0], "ceo-old-1")
+        self.assertEqual(mock_upd.call_args_list[1].kwargs, {"archived": True})
         mock_mr.assert_called_once_with("ceo-old-1", last_modified_time="2026-12-24T12:00:00.000Z")
         # 绝不归档新控制台
         for call in mock_upd.call_args_list:
@@ -4713,6 +4720,246 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 [*win_ticket_calls, {"name": "edit_file", "args": {"Path": "src/a.py"}}],
             )
         )
+
+    def test_handoff_ceo_commits_state_before_archiving_old(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "proj-1", "environment_id": ""}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="ord1", name="OrderCo", workspace=self.repo_dir, ceo_id="ceo-ord-1", project_id="", pin=False, json=True))
+
+        timeline: List[str] = []
+        state_snapshots: List[Dict[str, Any]] = []
+        real_update_state = core.update_state
+
+        def track_create(**kwargs):
+            timeline.append("create_new")
+            return {"ok": True, "new_conversation_id": "ceo-ord-2", "via": "StartCascade"}
+
+        def track_upd(cid: str, **kwargs):
+            if kwargs.get("archived") is True:
+                timeline.append(f"archive:{cid}")
+            else:
+                timeline.append(f"unpin_rename:{cid}")
+                self.assertNotIn("archived", kwargs)
+                self.assertFalse(kwargs.get("pinned"))
+                self.assertIn("[已交班]", kwargs.get("title", ""))
+            return {"ok": True}
+
+        def track_mr(cid: str, **kwargs):
+            timeline.append(f"mark_read:{cid}")
+            return {"ok": True}
+
+        def track_update_state(s_dir: str, mutator):
+            res = real_update_state(s_dir, mutator)
+            c_snap = core.load_state(s_dir)["companies"]["ord1"]
+            h_last = (c_snap.get("ceo_history") or [{}])[-1]
+            state_snapshots.append({
+                "ceo_conversation_id": c_snap["ceo_conversation_id"],
+                "ceo_generation": c_snap["ceo_generation"],
+                "archived": h_last.get("archived"),
+                "has_archived_at": bool(h_last.get("archived_at")),
+            })
+            timeline.append(f"update_state:gen={c_snap['ceo_generation']}:arch={h_last.get('archived')}")
+            return res
+
+        buf = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", side_effect=track_create), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=track_upd), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", side_effect=track_mr), \
+             mock.patch.object(core, "update_state", side_effect=track_update_state), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="ord1", summary="严格时序校验", summary_file=None,
+                title="", archive_old=True, dry_run=False, json=True,
+            ))
+
+        self.assertEqual(rc, 0)
+        res = json.loads("".join(buf))
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["old_archived"])
+        self.assertEqual(timeline, [
+            "create_new",
+            "unpin_rename:ceo-ord-1",
+            "mark_read:ceo-ord-1",
+            "update_state:gen=2:arch=False",
+            "archive:ceo-ord-1",
+            "update_state:gen=2:arch=True",
+        ])
+        self.assertEqual(state_snapshots[0]["ceo_conversation_id"], "ceo-ord-2")
+        self.assertEqual(state_snapshots[0]["ceo_generation"], 2)
+        self.assertFalse(state_snapshots[0]["archived"])
+        self.assertFalse(state_snapshots[0]["has_archived_at"])
+        self.assertTrue(state_snapshots[1]["archived"])
+        self.assertTrue(state_snapshots[1]["has_archived_at"])
+
+        # 验证 auto-switch 复用路径同样严格先落盘再归档
+        neon_cfg = {
+            "plan_execute": False,
+            "plan_model": "MODEL_PLACEHOLDER_M532",
+            "user_agent_spec": {"surface": "AGENT_SURFACE_HUB"},
+            "user_config": {"plannerConfig": {"planModel": "MODEL_PLACEHOLDER_M532"}},
+            "workspace_uris": [],
+            "project_id": "proj-1",
+            "environment_id": "",
+        }
+        with mock.patch.object(core, "extract_source_execution_config", return_value=neon_cfg):
+            ctl.cmd_init(Namespace(state_dir="", company_id="ord_as", name="OrderAutoCo", workspace=self.repo_dir, ceo_id="ceo-oas-1", project_id="", pin=False, json=True))
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-oas-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            self._make_routine_events("MODEL_PLACEHOLDER_M532", 7, input_tokens=210000),
+        )
+        as_timeline: List[str] = []
+
+        def track_as_upd(cid: str, **kwargs):
+            as_timeline.append("archive" if kwargs.get("archived") is True else "unpin_rename")
+            return {"ok": True}
+
+        def track_as_mr(cid: str, **kwargs):
+            as_timeline.append("mark_read")
+            return {"ok": True}
+
+        def track_as_state(s_dir: str, mutator):
+            r = real_update_state(s_dir, mutator)
+            h_last = (core.load_state(s_dir)["companies"]["ord_as"].get("ceo_history") or [{}])[-1]
+            as_timeline.append(f"state:arch={h_last.get('archived')}")
+            return r
+
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=neon_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-oas-2", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=track_as_upd), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", side_effect=track_as_mr), \
+             mock.patch.object(core, "update_state", side_effect=track_as_state), \
+             mock.patch("sys.stdout"):
+            rc_as = ctl.cmd_auto_switch(Namespace(state_dir="", company_id="ord_as", summary=None, summary_file=None, title="", dry_run=False, json=True))
+        self.assertEqual(rc_as, 0)
+        self.assertEqual(as_timeline, ["unpin_rename", "mark_read", "state:arch=False", "archive", "state:arch=True"])
+
+    def test_handoff_ceo_survives_host_kill_on_archive(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "proj-1", "environment_id": ""}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="kill1", name="KillCo", workspace=self.repo_dir, ceo_id="ceo-k-1", project_id="", pin=False, json=True))
+
+        def kill_on_archive(cid: str, **kwargs):
+            if kwargs.get("archived") is True:
+                raise SystemExit(137)
+            return {"ok": True}
+
+        summaries = {"ceo-k-1": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T13:00:00.000Z", "annotations": {}}}
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-k-2", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=kill_on_archive) as mock_upd, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}) as mock_mr:
+            with self.assertRaises(SystemExit) as ctx:
+                ctl.cmd_handoff_ceo(Namespace(
+                    state_dir="", company_id="kill1", summary="模拟自归档13ms被强杀", summary_file=None,
+                    title="", archive_old=True, dry_run=False, json=True,
+                ))
+        self.assertEqual(ctx.exception.code, 137)
+        # 被强杀时核心账本已提前原子落盘，绝不滞留旧班
+        comp_after = core.load_state(self.state_dir)["companies"]["kill1"]
+        self.assertEqual(comp_after["ceo_conversation_id"], "ceo-k-2")
+        self.assertEqual(comp_after["ceo_generation"], 2)
+        hist = comp_after["ceo_history"][-1]
+        self.assertEqual(hist["conversation_id"], "ceo-k-1")
+        self.assertEqual(hist["generation"], 1)
+        self.assertFalse(hist["archived"])
+        self.assertNotIn("archived_at", hist)
+        self.assertTrue(hist["marked_read"])
+        # 旧窗已先完成非归档取消置顶/改名和消蓝点
+        self.assertEqual(mock_upd.call_count, 2)
+        self.assertFalse(mock_upd.call_args_list[0].kwargs.get("pinned"))
+        self.assertNotIn("archived", mock_upd.call_args_list[0].kwargs)
+        self.assertTrue(mock_upd.call_args_list[1].kwargs.get("archived"))
+        mock_mr.assert_called_once_with("ceo-k-1", last_modified_time="2026-12-24T13:00:00.000Z")
+
+    def test_cleanup_handoffs_idempotent_backfill_when_host_already_archived(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "bf1"
+        state["companies"]["bf1"] = {
+            "company_id": "bf1",
+            "name": "BackfillCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-bf-active",
+            "ceo_generation": 3,
+            "ceo_history": [
+                {"generation": 1, "conversation_id": "ceo-bf-old-read", "handed_off_at": "2026-12-24T10:00:00Z", "archived": False},
+                {"generation": 2, "conversation_id": "ceo-bf-old-unread", "handed_off_at": "2026-12-24T11:00:00Z", "archived": False},
+            ],
+            "workers": {},
+        }
+        core.save_state(self.state_dir, state)
+
+        conv_states = {
+            "ceo-bf-old-read": {"conversation": {"id": "ceo-bf-old-read", "annotations": {"title": "[已交班] BackfillCo #1", "pinned": False, "archived": True}}},
+            "ceo-bf-old-unread": {"conversation": {"id": "ceo-bf-old-unread", "annotations": {"title": "[已交班] BackfillCo #2", "pinned": False, "archived": True}}},
+        }
+        summaries_before = {
+            "ceo-bf-old-read": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T10:05:00.000Z", "annotations": {"lastUserViewTime": "2026-12-24T10:06:00.000Z"}},
+            "ceo-bf-old-unread": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:05:00.000Z", "annotations": {}},
+        }
+        summaries_after = {
+            "ceo-bf-old-read": summaries_before["ceo-bf-old-read"],
+            "ceo-bf-old-unread": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:05:00.000Z", "annotations": {"lastUserViewTime": "2026-12-24T11:06:00.000Z"}},
+        }
+
+        # 1) --dry-run 检出补标计划且零副作用
+        buf_dry = []
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: conv_states[cid]), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries_before}), \
+             mock.patch.object(core, "update_conversation_annotations") as mock_upd_dry, \
+             mock.patch.object(core, "mark_conversation_read") as mock_mr_dry, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_dry.append
+            rc_dry = ctl.cmd_cleanup_handoffs(Namespace(state_dir="", company_id="bf1", all_companies=False, dry_run=True, json=True))
+        self.assertEqual(rc_dry, 0)
+        res_dry = json.loads("".join(buf_dry))
+        self.assertEqual(res_dry["planned_count"], 2)
+        actions_by_id = {p["conversation_id"]: p["actions"] for p in res_dry["planned"]}
+        self.assertEqual(actions_by_id["ceo-bf-old-read"], ["backfill_archived"])
+        self.assertEqual(actions_by_id["ceo-bf-old-unread"], ["mark_read", "backfill_archived"])
+        mock_upd_dry.assert_not_called()
+        mock_mr_dry.assert_not_called()
+
+        # 2) 实跑首次：零多余归档 RPC，幂等补标并消未读蓝点
+        buf_run1 = []
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: conv_states[cid]), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries_before}), \
+             mock.patch.object(core, "update_conversation_annotations") as mock_upd1, \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}) as mock_mr1, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_run1.append
+            rc_run1 = ctl.cmd_cleanup_handoffs(Namespace(state_dir="", company_id="bf1", all_companies=False, dry_run=False, json=True))
+        self.assertEqual(rc_run1, 0)
+        res_run1 = json.loads("".join(buf_run1))
+        self.assertEqual(res_run1["cleaned_count"], 2)
+        self.assertEqual(res_run1["error_count"], 0)
+        mock_upd1.assert_not_called()
+        mock_mr1.assert_called_once_with("ceo-bf-old-unread", last_modified_time="2026-12-24T11:05:00.000Z")
+        hist_after = core.load_state(self.state_dir)["companies"]["bf1"]["ceo_history"]
+        for entry in hist_after:
+            self.assertTrue(entry["archived"])
+            self.assertTrue(entry.get("archived_at"))
+        self.assertTrue(hist_after[1]["marked_read"])
+
+        # 3) 实跑第二次：完全幂等，全部落入 already_clean 且零写 RPC
+        buf_run2 = []
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: conv_states[cid]), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries_after}), \
+             mock.patch.object(core, "update_conversation_annotations") as mock_upd2, \
+             mock.patch.object(core, "mark_conversation_read") as mock_mr2, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_run2.append
+            rc_run2 = ctl.cmd_cleanup_handoffs(Namespace(state_dir="", company_id="bf1", all_companies=False, dry_run=False, json=True))
+        self.assertEqual(rc_run2, 0)
+        res_run2 = json.loads("".join(buf_run2))
+        self.assertEqual(res_run2["cleaned_count"], 0)
+        self.assertEqual(res_run2["already_clean_count"], 2)
+        self.assertEqual(res_run2["error_count"], 0)
+        mock_upd2.assert_not_called()
+        mock_mr2.assert_not_called()
 
 
 if __name__ == "__main__":
