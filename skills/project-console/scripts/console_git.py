@@ -13,7 +13,7 @@ from console_state import parse_tool_args, truncate_text
 READONLY_SHELL_WRITE_PATTERNS: Tuple[Tuple[str, str], ...] = (
     (
         "shell_redirect_write",
-        r"(?:^|[^0-9&])>>?\s*(?!/dev/null\b|\$null\b|NUL\b|&\d)[^\s;|&]+",
+        r"(?:^|[^0-9&<>=!-])>>?(?![=>])\s*(?!/dev/null\b|\$null\b|NUL\b|&\d)[^\s;|&'\"<>]+",
     ),
     (
         "powershell_file_write",
@@ -28,6 +28,29 @@ READONLY_SHELL_WRITE_PATTERNS: Tuple[Tuple[str, str], ...] = (
         r"\bgit\b(?:\s+-C\s+(?:\"[^\"]+\"|\S+))*\s+(?:add|commit|push|merge|rebase|reset|checkout|switch|restore|clean|rm|mv|cherry-pick|revert|stash(?:\s+(?:push|pop|apply|drop|clear))?|tag\s+-[adfs]|branch\s+-[dDmM]|worktree\s+(?:add|remove)|config\s+(?!--get|--list|-l\b))\b",
     ),
 )
+
+
+def _strip_inline_code_payloads(cmd: str) -> str:
+    """剥离 here-string、heredoc 及 python -c 内联代码正文，防止 >= / -> 等符号误判为 shell 重定向写。"""
+    if not cmd:
+        return ""
+    # 1) PowerShell here-string: @' ... '@ 或 @" ... "@（保留管道后面的真实 shell 命令）
+    cleaned = re.sub(r"@'[\s\S]*?'@", " <HERE_STRING> ", cmd)
+    cleaned = re.sub(r'@"[\s\S]*?"@', " <HERE_STRING> ", cleaned)
+    # 2) POSIX heredoc 正文（保留命令头部如 cat > out.txt）
+    cleaned = re.sub(
+        r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\r\n]*\r?\n[\s\S]*?\r?\n\s*\2(?:\r?\n|$)",
+        " <HEREDOC>\n",
+        cleaned,
+    )
+    # 3) python/python3 -c "..." 或 '...' 内联代码正文（保留命令前后的真实 shell 重定向）
+    cleaned = re.sub(
+        r'(\b(?:python3?|py)(?:\.exe)?(?:\s+-[A-Za-z]+)*\s+-c\s+)(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')',
+        r'\1"<PY_INLINE>"',
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned
 
 
 def path_to_file_uri(path: str) -> str:
@@ -110,6 +133,7 @@ def _to_repo_rel_norm(file_path: str, repo_root: str) -> str:
 def run_git_audit(
     target_dir: str,
     touched_files: Optional[List[str]] = None,
+    full_diff: bool = False,
 ) -> Dict[str, Any]:
     """只读审计目标目录，精准拆分员工触碰改动 / 工作区其他已有改动 / Untracked 新建文件。"""
     if not target_dir or not os.path.isdir(target_dir):
@@ -140,8 +164,6 @@ def run_git_audit(
     repo_root = top_out.strip()
     _, branch_out, _ = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
     _, status_out, _ = _run_git(repo_root, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"])
-    _, stat_out, _ = _run_git(repo_root, ["diff", "--stat"])
-    _, staged_stat_out, _ = _run_git(repo_root, ["diff", "--cached", "--stat"])
 
     touched_norms = {_to_repo_rel_norm(p, repo_root) for p in (touched_files or []) if p}
     changed_files: List[Dict[str, str]] = []
@@ -171,6 +193,18 @@ def run_git_audit(
                 other_workspace_changes.append(entry)
         else:
             worker_touched_changes.append(entry)
+
+    # 默认瘦身：指定 touched_files 且未开 full_diff 时，仅对本员工触碰且已追踪变更路径算 diff_stat
+    stat_out = ""
+    staged_stat_out = ""
+    if touched_files is not None and not full_diff:
+        diff_paths = [e["path"] for e in worker_touched_changes if e["status"] != "??"]
+        if diff_paths:
+            _, stat_out, _ = _run_git(repo_root, ["diff", "--stat", "--", *diff_paths])
+            _, staged_stat_out, _ = _run_git(repo_root, ["diff", "--cached", "--stat", "--", *diff_paths])
+    else:
+        _, stat_out, _ = _run_git(repo_root, ["diff", "--stat"])
+        _, staged_stat_out, _ = _run_git(repo_root, ["diff", "--cached", "--stat"])
 
     combined_stat = "\n".join(s.strip() for s in (stat_out, staged_stat_out) if s.strip())
     return {
@@ -206,9 +240,10 @@ def detect_readonly_shell_write_warnings(
             cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
             if not cmd:
                 continue
+            sanitized_cmd = _strip_inline_code_payloads(cmd)
             matched_reasons: List[str] = []
             for label, pat in READONLY_SHELL_WRITE_PATTERNS:
-                if re.search(pat, cmd, flags=re.IGNORECASE):
+                if re.search(pat, sanitized_cmd, flags=re.IGNORECASE):
                     matched_reasons.append(label)
             if matched_reasons:
                 warnings.append({

@@ -1845,6 +1845,709 @@ class TestProjectConsolePlugin(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"子模块 {sub_name} 意外导入了 console_core: {proc.stderr}")
 
+    def test_detect_real_stateful_tools_denoises_source_text(self) -> None:
+        noisy_calls = [
+            {"name": "write_file", "args": {"Path": "foo.py", "Content": "cmd = 'ssh root@1.2.3.4 docker ps ego-browser'"}},
+            {"name": "edit_file", "args": {"Path": "bar.md", "Target": "ssh ", "Replacement": "docker compose up"}},
+            {"name": "read_file", "args": {"Path": "ego-browser.md"}},
+            {"name": "run_command", "args": {"CommandLine": "rg \"ssh |docker |ego-browser\" skills/"}},
+            {"name": "run_command", "args": {"CommandLine": "python -c \"print('ssh host docker ps ego-browser')\""}},
+        ]
+        self.assertEqual(core.detect_real_stateful_tools_in_calls(noisy_calls), [])
+
+        real_calls = [
+            {"name": "run_command", "args": {"CommandLine": "ssh root@10.0.0.1 \"docker ps\""}},
+            {"name": "run_command", "args": {"CommandLine": "ego-browser open https://example.com"}},
+            {"name": "run_command", "args": {"CommandLine": "python server.py", "IsDaemon": True}},
+        ]
+        real_tags = core.detect_real_stateful_tools_in_calls(real_calls)
+        self.assertIn("ssh", real_tags)
+        self.assertIn("docker", real_tags)
+        self.assertIn("ego-browser", real_tags)
+        self.assertIn("daemon-process", real_tags)
+
+    def test_recommend_console_model_four_states(self) -> None:
+        def _make_turns(model: str, routine_count: int, complex_count: int, corrections: int = 0):
+            evs = []
+            step = 0
+            for i in range(routine_count):
+                evs.append({"step_index": step, "type": "USER_INPUT", "content": f"帮我看看第 {i} 项进度"})
+                step += 1
+                evs.append({
+                    "step_index": step,
+                    "type": "PLANNER_RESPONSE",
+                    "model": model,
+                    "input_tokens": 50000 + i * 500,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python console_ctl.py check --all"}}],
+                })
+                step += 1
+            for i in range(complex_count):
+                prefix = "不对，搞错了，" if i < corrections else ""
+                evs.append({"step_index": step, "type": "USER_INPUT", "content": f"{prefix}请重新设计架构并发隔离方案 {i}"})
+                step += 1
+                evs.append({
+                    "step_index": step,
+                    "type": "PLANNER_RESPONSE",
+                    "model": model,
+                    "input_tokens": 80000 + i * 1000,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python console_ctl.py hire --worker-id w1"}}],
+                })
+                step += 1
+            return evs
+
+        # 1) 样本不足（< 6 轮） -> INSUFFICIENT_DATA
+        comp_small = {"company_id": "s1", "name": "SmallCo", "ceo_conversation_id": "ceo-s1", "workers": {}}
+        adv_small = core.recommend_console_model(
+            comp_small, events=_make_turns("MODEL_PLACEHOLDER_M532", 4, 0),
+            brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_small["verdict"], core.MODEL_ADVICE_INSUFFICIENT)
+
+        # 2) Neon 轻负载（无真实活状态，仅源码编辑写过 ssh 字样也不误报） -> RECOMMEND_DOWNGRADE_HELIUM
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-noisy-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Replacement": "ssh root@host docker ps"}}]}],
+        )
+        comp_light = {
+            "company_id": "l1",
+            "name": "LightCo",
+            "ceo_conversation_id": "ceo-l1",
+            "workers": {
+                "w1": {
+                    "conversation_id": "w-noisy-1",
+                    "status": "idle",
+                    "mode": "readonly",
+                    "rework_round": 0,
+                    "dispatched_at": "2026-12-23T10:00:00Z",
+                    "accepted_at": "2026-12-23T10:05:00Z",
+                }
+            },
+        }
+        adv_light = core.recommend_console_model(
+            comp_light, events=_make_turns("MODEL_PLACEHOLDER_M532", 6, 1),
+            brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_light["verdict"], core.MODEL_ADVICE_DOWNGRADE_HELIUM)
+        self.assertEqual(adv_light["recommended_model"], "helium-high")
+        self.assertFalse(adv_light["metrics"]["has_real_prod_stateful"])
+        self.assertEqual(adv_light["metrics"]["peak_concurrency"], 1)
+        self.assertTrue(adv_light["natural_breakpoint"])
+
+        # 3) 近 6 轮高并发（4 路）拦截（模拟 project） -> KEEP_CURRENT
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-ssh-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ssh admin@prod-1 systemctl status app"}}]}],
+        )
+        comp_prod = {
+            "company_id": "prod1",
+            "name": "ProdCo",
+            "ceo_conversation_id": "ceo-p1",
+            "workers": {
+                "w1": {"conversation_id": "w-ssh-1", "mode": "write-shared", "status": "working", "dispatched_at": "2026-12-23T10:00:00Z", "updated_at": "2026-12-23T10:30:00Z"},
+                "w2": {"conversation_id": "w-other-2", "status": "working", "dispatched_at": "2026-12-23T10:05:00Z", "updated_at": "2026-12-23T10:30:00Z"},
+                "w3": {"conversation_id": "w-other-3", "status": "working", "dispatched_at": "2026-12-23T10:10:00Z", "updated_at": "2026-12-23T10:30:00Z"},
+                "w4": {"conversation_id": "w-other-4", "status": "working", "dispatched_at": "2026-12-23T10:12:00Z", "updated_at": "2026-12-23T10:30:00Z"},
+            },
+        }
+        adv_prod = core.recommend_console_model(
+            comp_prod, events=_make_turns("MODEL_PLACEHOLDER_M532", 6, 0),
+            brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_prod["verdict"], core.MODEL_ADVICE_KEEP)
+        self.assertTrue(adv_prod["metrics"]["high_risk_prod_ops"])
+        self.assertGreaterEqual(adv_prod["metrics"]["peak_concurrency"], 4)
+
+        # 4) Helium 重负载 / 高纠偏 -> RECOMMEND_UPGRADE_NEON
+        adv_up = core.recommend_console_model(
+            comp_light, events=_make_turns("MODEL_PLACEHOLDER_M556", 2, 5, corrections=2),
+            brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_up["verdict"], core.MODEL_ADVICE_UPGRADE_NEON)
+        self.assertEqual(adv_up["recommended_model"], "neon-high")
+
+    def test_handoff_ceo_model_flag_and_invalid_rejected(self) -> None:
+        ceo_orch_cfg = {
+            "plan_execute": True,
+            "plan_model": "MODEL_PLACEHOLDER_M532",
+            "user_agent_spec": {"builtinAgent": {"defaultAgent": {"planExecute": True}}},
+            "user_config": {
+                "plannerConfig": {
+                    "planModel": "MODEL_PLACEHOLDER_M532",
+                    "planExecuteConfig": {"executionModel": "MODEL_PLACEHOLDER_M537"},
+                    "toolConfig": {"safe": True},
+                }
+            },
+            "workspace_uris": [],
+            "project_id": "proj-1",
+            "environment_id": "",
+        }
+        with mock.patch.object(core, "extract_source_execution_config", return_value=ceo_orch_cfg):
+            ctl.cmd_init(Namespace(state_dir="", company_id="hc", name="HandoffCo", workspace=self.repo_dir, ceo_id="ceo-hc-1", project_id="", pin=False, json=True))
+
+        # 1) 不传 --model -> 100% 沿用原模型与 planExecute
+        with mock.patch.object(core, "extract_source_execution_config", return_value=ceo_orch_cfg), \
+             mock.patch.object(core, "normalize_plan_execute_model_enum", side_effect=lambda m, fallback_plan_model="": m), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-hc-2", "via": "StartCascade"}) as mock_keep, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
+            rc1 = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="hc", summary="交班保留", summary_file=None,
+                title="", model=None, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc1, 0)
+        self.assertTrue(mock_keep.call_args.kwargs["plan_execute"])
+        self.assertIn("planExecuteConfig", mock_keep.call_args.kwargs["cascade_config"]["plannerConfig"])
+
+        # 2) 显式 --model helium-high -> 剥离 planExecute 构造纯单模型 M556
+        buf_sw = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=ceo_orch_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-hc-3", "via": "StartCascade"}) as mock_sw, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_sw.append
+            rc2 = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="hc", summary="切换 Helium", summary_file=None,
+                title="", model="helium-high", dry_run=False, json=True,
+            ))
+        self.assertEqual(rc2, 0)
+        self.assertFalse(mock_sw.call_args.kwargs["plan_execute"])
+        cc = mock_sw.call_args.kwargs["cascade_config"]
+        self.assertEqual(cc["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M556")
+        self.assertNotIn("planExecuteConfig", cc["plannerConfig"])
+        self.assertEqual(cc["plannerConfig"]["toolConfig"], {"safe": True})
+        res_sw = json.loads("".join(buf_sw))
+        self.assertEqual(res_sw["new_model"], "gemini-helium-high")
+        self.assertIn("Helium", res_sw["new_model_label"])
+
+        # 3) 非法模型名 -> 直接报错退出且不创建新会话
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "create_conversation_and_send") as mock_bad:
+            rc3 = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="hc", summary="非法测试", summary_file=None,
+                title="", model="no-such-model-999", dry_run=False, json=True,
+            ))
+        self.assertEqual(rc3, 1)
+        mock_bad.assert_not_called()
+
+    def test_model_advice_cli_and_board_milestone_hint(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="ma", name="AdviceCo", workspace=self.repo_dir, ceo_id="ceo-ma", project_id="", pin=False, json=True))
+        # 制造 12 轮常规交互且占用 >= 45%（250k / 500k = 50%）
+        evs = []
+        for i in range(12):
+            evs.append({"step_index": i * 2, "type": "USER_INPUT", "content": f"查看进展 {i}"})
+            evs.append({
+                "step_index": i * 2 + 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "MODEL_PLACEHOLDER_M532",
+                "input_tokens": 250000,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python console_ctl.py board"}}],
+            })
+        _write_jsonl(os.path.join(self.brain_root, "ceo-ma", ".system_generated", "logs", "transcript_full.jsonl"), evs)
+
+        # 1) model-advice 文本输出不泄漏内部枚举
+        buf_ma = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_ma.append
+            rc_ma = ctl.cmd_model_advice(Namespace(state_dir="", company_id="ma", all_companies=False, json=False))
+        self.assertEqual(rc_ma, 0)
+        txt_ma = "".join(buf_ma)
+        self.assertIn("Helium", txt_ma)
+        self.assertNotIn("RECOMMEND_DOWNGRADE_HELIUM", txt_ma)
+
+        # 2) board 显示 1 行模型建议 + 全员空闲高占用里程碑提醒
+        buf_bd = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_bd.append
+            rc_bd = ctl.cmd_board(Namespace(state_dir="", company_id="ma", include_archived=False, json=False))
+        self.assertEqual(rc_bd, 0)
+        txt_bd = "".join(buf_bd)
+        self.assertIn("模型建议=试降Helium", txt_bd)
+        self.assertIn("里程碑提醒", txt_bd)
+
+        # 3) evolve 附带 model_advices
+        evo = core.analyze_console_evolve(self.brain_root, self.app_data, self.state_dir, mark_reviewed=False)
+        self.assertTrue(len(evo["model_advices"]) >= 1)
+        self.assertEqual(evo["model_advices"][0]["verdict"], core.MODEL_ADVICE_DOWNGRADE_HELIUM)
+
+    def test_audit_slim_diff_stat_and_full_diff_flag(self) -> None:
+        self._init_git_repo()
+        # 制造 7 个历史无关已修改文件
+        for i in range(7):
+            p = os.path.join(self.repo_dir, f"dirty_{i}.txt")
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("v1\n")
+        subprocess.run(["git", "add", "."], cwd=self.repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "add dirty baseline"], cwd=self.repo_dir, check=True, capture_output=True)
+        for i in range(7):
+            with open(os.path.join(self.repo_dir, f"dirty_{i}.txt"), "w", encoding="utf-8") as fh:
+                fh.write("v2-modified\n")
+
+        # 本员工未触碰任何文件 -> 默认 diff_stat 必须为空
+        aud_empty = core.run_git_audit(self.repo_dir, touched_files=[])
+        self.assertEqual(aud_empty["diff_stat"], "")
+        self.assertEqual(len(aud_empty["other_workspace_changes"]), 7)
+
+        # 本员工仅触碰 hello.txt -> 默认 diff_stat 仅含 hello.txt
+        hello_p = os.path.join(self.repo_dir, "hello.txt")
+        with open(hello_p, "w", encoding="utf-8") as fh:
+            fh.write("worker-edit\n")
+        aud_slim = core.run_git_audit(self.repo_dir, touched_files=[hello_p], full_diff=False)
+        self.assertIn("hello.txt", aud_slim["diff_stat"])
+        self.assertNotIn("dirty_0.txt", aud_slim["diff_stat"])
+
+        # full_diff=True -> 展开全仓
+        aud_full = core.run_git_audit(self.repo_dir, touched_files=[hello_p], full_diff=True)
+        self.assertIn("dirty_0.txt", aud_full["diff_stat"])
+        self.assertIn("hello.txt", aud_full["diff_stat"])
+
+        # CLI 折叠前 5 个并提示 --full-diff
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="slm", name="SlimCo", workspace=self.repo_dir, ceo_id="ceo-s", project_id="", pin=False, json=True))
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-slm", "via": "StartCascade"}):
+            ctl.cmd_hire(Namespace(
+                state_dir="", company_id="slm", worker_id="ws1", role="dev", display_role="研发",
+                mode="write-shared", workspace="", branch="", task_title="瘦身", prompt="改 hello", prompt_file=None,
+                model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        _write_jsonl(os.path.join(self.brain_root, "w-slm", ".system_generated", "logs", "transcript_full.jsonl"), [])
+        buf_slim = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_slim.append
+            ctl.cmd_audit(Namespace(state_dir="", company_id="slm", worker_id="ws1", accept=False, release_lock=False, full_diff=False, json=False))
+        txt_slim = "".join(buf_slim)
+        self.assertIn("加 --full-diff 查看全部", txt_slim)
+        self.assertNotIn("dirty_6.txt", txt_slim)
+
+    def test_readonly_shell_write_warnings_ignores_python_inline_operators(self) -> None:
+        events = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "@'\nimport json\ndef fn(x: int) -> bool:\n    return x >= 10\nprint(fn(12))\n'@ | python -"
+                        },
+                    },
+                    {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": "python -c \"d = {'a': 1}; ok = (d['a'] >= 1); f = lambda x: x; # a -> b\""
+                        },
+                    },
+                ],
+            }
+        ]
+        self.assertEqual(core.detect_readonly_shell_write_warnings(events, after_step=-1), [])
+
+        real_events = [
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "python -c \"print('ok')\" > leaked.txt"}},
+                    {"name": "run_command", "args": {"CommandLine": "@'\nhi\n'@ | Set-Content out.txt"}},
+                    {"name": "run_command", "args": {"CommandLine": "cat > target.txt <<'EOF'\nhello\nEOF"}},
+                ],
+            }
+        ]
+        warns = core.detect_readonly_shell_write_warnings(real_events, after_step=-1)
+        self.assertEqual(len(warns), 3)
+        self.assertIn("shell_redirect_write", warns[0]["reasons"])
+        self.assertIn("powershell_file_write", warns[1]["reasons"])
+        self.assertIn("shell_redirect_write", warns[2]["reasons"])
+
+    def test_check_summary_first_tail_truncation_and_max_chars(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="ck2", name="Check2Co", workspace=self.repo_dir, ceo_id="ceo-c2", project_id="", pin=False, json=True))
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-ck2", "via": "StartCascade"}):
+            ctl.cmd_hire(Namespace(
+                state_dir="", company_id="ck2", worker_id="w1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="长输出", prompt="干活", prompt_file=None,
+                model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+
+        st = core.load_state(self.state_dir)
+        st["companies"]["ck2"]["workers"]["w1"]["last_report"] = {"status": "done", "summary": "精简回报结论OK"}
+        core.save_state(self.state_dir, st)
+
+        long_reply = ("A" * 5000) + "_FINAL_TAIL_MARKER"
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-ck2", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 2, "type": "PLANNER_RESPONSE", "content": long_reply}],
+        )
+
+        # 1) 默认：摘要优先 + 末尾 <= 1200 字 + 含日志路径
+        buf_def = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_def.append
+            ctl.cmd_check(Namespace(state_dir="", company_id="ck2", worker_id="w1", all=False, full_reply=False, max_chars=0, json=False))
+        txt_def = "".join(buf_def)
+        self.assertIn("主动回报摘要：精简回报结论OK", txt_def)
+        self.assertIn("_FINAL_TAIL_MARKER", txt_def)
+        self.assertIn("transcript_full.jsonl", txt_def)
+
+        # 2) --full-reply 上限收敛为 4000 字
+        buf_full = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_full.append
+            ctl.cmd_check(Namespace(state_dir="", company_id="ck2", worker_id="w1", all=False, full_reply=True, max_chars=0, json=True))
+        rep_full = json.loads("".join(buf_full))["latest_reply"]
+        self.assertLessEqual(len(rep_full), 4000)
+        self.assertTrue(rep_full.endswith("_FINAL_TAIL_MARKER"))
+
+        # 3) --max-chars 6000 显式放开
+        buf_max = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_max.append
+            ctl.cmd_check(Namespace(state_dir="", company_id="ck2", worker_id="w1", all=False, full_reply=False, max_chars=6000, json=True))
+        rep_max = json.loads("".join(buf_max))["latest_reply"]
+        self.assertEqual(len(rep_max), len(long_reply))
+
+    def test_daemon_debounce_window_and_urgent_bypass(self) -> None:
+        base_dt = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        base_ts = base_dt.timestamp()
+        base_iso = base_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        st = core.empty_state()
+        st["active_company_id"] = "db"
+        st["companies"]["db"] = {
+            "company_id": "db",
+            "name": "DebounceCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-db",
+            "workers": {
+                "w1": {"worker_id": "w1", "display_role": "员工1", "conversation_id": "c-w1", "status": "working", "baseline_step": 0, "dispatched_at": base_iso},
+                "w2": {"worker_id": "w2", "display_role": "员工2", "conversation_id": "c-w2", "status": "working", "baseline_step": 0, "dispatched_at": base_iso},
+            },
+            "pending_events": [
+                {"type": "WORKER_DONE", "worker_id": "w1", "display_role": "员工1", "conversation_id": "c-w1", "step": 2, "summary": "done1", "created_at": base_iso, "enqueued_at": base_iso}
+            ],
+        }
+        core.save_state(self.state_dir, st)
+        _write_jsonl(
+            os.path.join(self.brain_root, "c-w2", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": base_iso, "content": "干活中"}],
+        )
+
+        # 1) 仍有 working 员工且未超 45s -> 合并冷却暂缓投递
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "send_message_to_conversation") as mock_send:
+            r1 = daemon.run_poll_cycle(self.state_dir, "db", debounce_seconds=45, brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 20)
+        self.assertTrue(r1["debounce_deferred"])
+        self.assertFalse(r1["delivered"])
+        mock_send.assert_not_called()
+
+        # 2) 超过 45s -> 立即合并投递
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid == "ceo-db" else "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as mock_send2:
+            r2 = daemon.run_poll_cycle(self.state_dir, "db", debounce_seconds=45, brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 50)
+        self.assertFalse(r2["debounce_deferred"])
+        self.assertTrue(r2["delivered"])
+        mock_send2.assert_called_once()
+
+        # 3) 紧急事件 WORKER_BLOCKED -> 即使未超 45s 且有在途员工，仍 0 延迟直投
+        st2 = core.load_state(self.state_dir)
+        st2["companies"]["db"]["pending_events"] = [
+            {"type": "WORKER_DONE", "worker_id": "w1", "display_role": "员工1", "conversation_id": "c-w1", "step": 3, "summary": "done", "created_at": base_iso, "enqueued_at": base_iso},
+            {"type": "WORKER_BLOCKED", "worker_id": "w3", "display_role": "员工3", "conversation_id": "c-w3", "step": 1, "summary": "blocked", "created_at": base_iso, "enqueued_at": base_iso},
+        ]
+        core.save_state(self.state_dir, st2)
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=lambda cid: {"conversation": {"state": {"runState": "RUN_STATE_IDLE" if cid == "ceo-db" else "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as mock_send3:
+            r3 = daemon.run_poll_cycle(self.state_dir, "db", debounce_seconds=45, brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 5)
+        self.assertTrue(r3["delivered"])
+        mock_send3.assert_called_once()
+
+    def test_constraints_empty_template_skipped_in_ticket(self) -> None:
+        empty_c = os.path.join(self.tmp.name, "constraints_empty.md")
+        with open(empty_c, "w", encoding="utf-8") as fh:
+            fh.write(
+                "# Demo 全局红线账本\n\n"
+                "## 1. 硬性红线（绝不可违背）\n"
+                "- 记录所有角色必须遵守的硬性业务约束、接口契约与禁止事项。\n\n"
+                "## 2. 保留约束与已定结论（严禁矫枉过正）\n"
+                "- 调整策略时不得擅自丢弃已确定的目标与范围。\n\n"
+                "## 3. 已踩坑与证伪路径（严禁重蹈覆辙）\n"
+                "- 员工轮岗或控制台交班时自动继承本账本。\n"
+            )
+        t_empty = ctl._build_worker_ticket("c1", "Demo", "w1", "研发", "readonly", self.repo_dir, "测试", "内容", empty_c)
+        self.assertNotIn("全局红线账本", t_empty)
+
+        real_c = os.path.join(self.tmp.name, "constraints_real.md")
+        with open(real_c, "w", encoding="utf-8") as fh:
+            fh.write("# Demo 全局红线账本\n\n- 严禁修改线上数据库 schema。\n")
+        t_real = ctl._build_worker_ticket("c1", "Demo", "w1", "研发", "readonly", self.repo_dir, "测试", "内容", real_c)
+        self.assertIn("全局红线账本", t_real)
+
+    def test_rules_and_docs_no_short_schedule_and_model_advice(self) -> None:
+        agents_path = os.path.join(PLUGIN_ROOT, "rules", "AGENTS.md")
+        skill_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "SKILL.md")
+        templates_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "references", "templates.md")
+
+        for path in (agents_path, skill_path):
+            with open(path, "r", encoding="utf-8") as fh:
+                txt = fh.read()
+            self.assertIn("schedule", txt, path)
+            self.assertIn("120s", txt, path)
+            self.assertIn("model-advice", txt, path)
+            self.assertIn("--model", txt, path)
+
+        with open(templates_path, "r", encoding="utf-8") as fh:
+            tmpl = fh.read()
+        self.assertIn("Helium", tmpl)
+        self.assertIn("Neon", tmpl)
+        self.assertIn("双向升降级", tmpl)
+
+    def test_recommend_sliding_window_6_turns_front_heavy_and_front_light(self) -> None:
+        base_dt = datetime(2026, 12, 24, 9, 0, 0, tzinfo=timezone.utc)
+
+        def _turn(idx: int, model: str, is_complex: bool, text: str = ""):
+            ts = (base_dt + timedelta(minutes=idx * 5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            content = text or (f"重构架构并发隔离方案 {idx}" if is_complex else f"查看第 {idx} 项进度")
+            cmd = "python console_ctl.py hire --worker-id w1" if is_complex else "python console_ctl.py check --all"
+            return [
+                {"step_index": idx * 2, "type": "USER_INPUT", "created_at": ts, "content": content},
+                {
+                    "step_index": idx * 2 + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": ts,
+                    "model": model,
+                    "input_tokens": 120000,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd}}],
+                },
+            ]
+
+        # 1) 前 10 轮复杂 + 最近 6 轮平稳（历史高并发员工已结束于窗口外） -> 立刻推荐降级 Helium
+        evs_front_heavy = []
+        for i in range(10):
+            evs_front_heavy.extend(_turn(i, "MODEL_PLACEHOLDER_M532", True, text=f"不对，重构架构设计 {i}"))
+        for i in range(10, 16):
+            evs_front_heavy.extend(_turn(i, "MODEL_PLACEHOLDER_M532", False))
+
+        comp_fh = {
+            "company_id": "fh",
+            "name": "FrontHeavyCo",
+            "ceo_conversation_id": "ceo-fh",
+            "workers": {
+                "old-1": {"status": "idle", "dispatched_at": "2026-12-24T09:05:00Z", "accepted_at": "2026-12-24T09:20:00Z"},
+                "old-2": {"status": "idle", "dispatched_at": "2026-12-24T09:05:00Z", "accepted_at": "2026-12-24T09:20:00Z"},
+                "old-3": {"status": "idle", "dispatched_at": "2026-12-24T09:05:00Z", "accepted_at": "2026-12-24T09:20:00Z"},
+            },
+        }
+        adv_fh = core.recommend_console_model(
+            comp_fh, events=evs_front_heavy, brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_fh["verdict"], core.MODEL_ADVICE_DOWNGRADE_HELIUM)
+        self.assertEqual(adv_fh["metrics"]["window_size"], 6)
+        self.assertEqual(adv_fh["metrics"]["user_corrections"], 0)
+        self.assertEqual(adv_fh["metrics"]["peak_concurrency"], 0)
+
+        # 2) 前 10 轮平稳 + 最近 6 轮转重（3 路并发 / 复杂） -> 立刻推荐升级 Neon
+        evs_front_light = []
+        for i in range(10):
+            evs_front_light.extend(_turn(i, "MODEL_PLACEHOLDER_M556", False))
+        for i in range(10, 16):
+            evs_front_light.extend(_turn(i, "MODEL_PLACEHOLDER_M556", i >= 12))
+
+        comp_fl = {
+            "company_id": "fl",
+            "name": "FrontLightCo",
+            "ceo_conversation_id": "ceo-fl",
+            "workers": {
+                "cur-1": {"status": "working", "dispatched_at": "2026-12-24T09:55:00Z", "updated_at": "2026-12-24T10:15:00Z"},
+                "cur-2": {"status": "working", "dispatched_at": "2026-12-24T09:56:00Z", "updated_at": "2026-12-24T10:15:00Z"},
+                "cur-3": {"status": "working", "dispatched_at": "2026-12-24T09:57:00Z", "updated_at": "2026-12-24T10:15:00Z"},
+            },
+        }
+        adv_fl = core.recommend_console_model(
+            comp_fl, events=evs_front_light, brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_fl["verdict"], core.MODEL_ADVICE_UPGRADE_NEON)
+        self.assertEqual(adv_fl["metrics"]["peak_concurrency"], 3)
+
+    def test_recommend_readonly_ssh_allowed_vs_high_risk_write_blocked(self) -> None:
+        evs_neon = []
+        for i in range(6):
+            evs_neon.append({"step_index": i * 2, "type": "USER_INPUT", "content": f"例行检查 {i}"})
+            evs_neon.append({
+                "step_index": i * 2 + 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "MODEL_PLACEHOLDER_M532",
+                "input_tokens": 100000,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python console_ctl.py check --all"}}],
+            })
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-ro-ssh", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ssh admin@ro-host uptime"}}]}],
+        )
+
+        # 1) 并发 2 路 + 只读例行 ssh -> 不误拦截降级 Helium
+        comp_ro = {
+            "company_id": "ro-ops",
+            "name": "ReadonlyOps",
+            "ceo_conversation_id": "ceo-ro",
+            "workers": {
+                "r1": {"conversation_id": "w-ro-ssh", "mode": "readonly", "status": "idle", "dispatched_at": "2026-12-24T10:00:00Z", "accepted_at": "2026-12-24T10:10:00Z"},
+                "r2": {"conversation_id": "w-ro-2", "mode": "readonly", "status": "idle", "dispatched_at": "2026-12-24T10:02:00Z", "accepted_at": "2026-12-24T10:10:00Z"},
+            },
+        }
+        adv_ro = core.recommend_console_model(
+            comp_ro, events=evs_neon, brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_ro["verdict"], core.MODEL_ADVICE_DOWNGRADE_HELIUM)
+        self.assertFalse(adv_ro["metrics"]["high_risk_prod_ops"])
+        self.assertEqual(adv_ro["metrics"]["readonly_stateful_worker_count"], 1)
+
+        # 2) write-shared 写员工 + 真实 ssh + 返工 2 轮 -> 高危多线写运维拦截降级
+        comp_wr = {
+            "company_id": "wr-ops",
+            "name": "WriteOps",
+            "ceo_conversation_id": "ceo-wr",
+            "workers": {
+                "d1": {"conversation_id": "w-ro-ssh", "mode": "write-shared", "status": "working", "rework_round": 2, "dispatched_at": "2026-12-24T10:00:00Z", "updated_at": "2026-12-24T10:20:00Z"},
+                "d2": {"conversation_id": "w-wr-2", "mode": "readonly", "status": "working", "dispatched_at": "2026-12-24T10:02:00Z", "updated_at": "2026-12-24T10:20:00Z"},
+            },
+        }
+        adv_wr = core.recommend_console_model(
+            comp_wr, events=evs_neon, brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_wr["verdict"], core.MODEL_ADVICE_KEEP)
+        self.assertTrue(adv_wr["metrics"]["high_risk_prod_ops"])
+
+    def test_model_advice_dismiss_cooldown_6_turns_preserves_upgrade(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="cd", name="CooldownCo", workspace=self.repo_dir, ceo_id="ceo-cd", project_id="", pin=False, json=True))
+
+        def _write_turns(model: str, n: int, complex_tail: bool = False):
+            evs = []
+            for i in range(n):
+                is_c = complex_tail and i >= n - 4
+                evs.append({"step_index": i * 2, "type": "USER_INPUT", "content": ("重构架构并发方案" if is_c else f"查进度 {i}")})
+                evs.append({
+                    "step_index": i * 2 + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": model,
+                    "input_tokens": 200000,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": ("python console_ctl.py hire --worker-id w" if is_c else "python console_ctl.py board")}}],
+                })
+            _write_jsonl(os.path.join(self.brain_root, "ceo-cd", ".system_generated", "logs", "transcript_full.jsonl"), evs)
+
+        _write_turns("MODEL_PLACEHOLDER_M532", 6)
+
+        # 1) 执行 model-advice --dismiss 记录拒绝在第 6 轮
+        buf_dis = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_dis.append
+            rc = ctl.cmd_model_advice(Namespace(state_dir="", company_id="cd", all_companies=False, dismiss=True, json=True))
+        self.assertEqual(rc, 0)
+        res_dis = json.loads("".join(buf_dis))
+        self.assertTrue(res_dis["suppressed_by_cooldown"])
+        self.assertEqual(res_dis["cooldown_remaining_turns"], 6)
+
+        # 2) 第 8 轮（仅过 2 轮 < 6）：board 静默不刷降级建议
+        _write_turns("MODEL_PLACEHOLDER_M532", 8)
+        buf_bd1 = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_bd1.append
+            ctl.cmd_board(Namespace(state_dir="", company_id="cd", include_archived=False, json=False))
+        self.assertNotIn("模型建议=试降Helium", "".join(buf_bd1))
+
+        # 3) 即使仍在冷却窗口内，若转为 Helium 重负载需要升级 Neon -> 升级告警永不被屏蔽！
+        _write_turns("MODEL_PLACEHOLDER_M556", 8, complex_tail=True)
+        buf_bd_up = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_bd_up.append
+            ctl.cmd_board(Namespace(state_dir="", company_id="cd", include_archived=False, json=False))
+        self.assertIn("模型建议=建议升Neon", "".join(buf_bd_up))
+
+        # 4) 推进到第 12 轮（距 dismiss 恰好 6 轮）：Neon 降级提示恢复
+        _write_turns("MODEL_PLACEHOLDER_M532", 12)
+        buf_bd2 = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_bd2.append
+            ctl.cmd_board(Namespace(state_dir="", company_id="cd", include_archived=False, json=False))
+        self.assertIn("模型建议=试降Helium", "".join(buf_bd2))
+
+    def test_handoff_ceo_model_recommended_and_apply_advice(self) -> None:
+        ceo_neon_cfg = {
+            "plan_execute": False,
+            "plan_model": "MODEL_PLACEHOLDER_M532",
+            "user_agent_spec": {"surface": "AGENT_SURFACE_HUB"},
+            "user_config": {"plannerConfig": {"planModel": "MODEL_PLACEHOLDER_M532"}},
+            "workspace_uris": [],
+            "project_id": "proj-1",
+            "environment_id": "",
+        }
+        with mock.patch.object(core, "extract_source_execution_config", return_value=ceo_neon_cfg):
+            ctl.cmd_init(Namespace(state_dir="", company_id="rec", name="RecCo", workspace=self.repo_dir, ceo_id="ceo-rec-1", project_id="", pin=False, json=True))
+
+        # 1) 样本不足（无建议） -> --model recommended 安全维持原控制台模型，不报错中断交班
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-rec-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 0, "type": "USER_INPUT", "content": "hi"}],
+        )
+        buf_keep = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=ceo_neon_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-rec-2", "via": "StartCascade"}) as mock_keep, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_keep.append
+            rc_keep = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="rec", summary="无建议交班", summary_file=None,
+                title="", model="recommended", apply_advice=False, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_keep, 0)
+        res_keep = json.loads("".join(buf_keep))
+        self.assertFalse(res_keep["recommended_model_applied"])
+        self.assertEqual(mock_keep.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+
+        # 2) 近 6 轮平稳 Neon -> --apply-advice 自动切换至 Gemini Helium (High)
+        evs_down = []
+        for i in range(6):
+            evs_down.append({"step_index": i * 2, "type": "USER_INPUT", "content": f"查看进展 {i}"})
+            evs_down.append({
+                "step_index": i * 2 + 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "MODEL_PLACEHOLDER_M532",
+                "input_tokens": 180000,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python console_ctl.py check --all"}}],
+            })
+        _write_jsonl(os.path.join(self.brain_root, "ceo-rec-2", ".system_generated", "logs", "transcript_full.jsonl"), evs_down)
+
+        buf_down = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=ceo_neon_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-rec-3", "via": "StartCascade"}) as mock_down, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_down.append
+            rc_down = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="rec", summary="按建议降级", summary_file=None,
+                title="", model=None, apply_advice=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_down, 0)
+        res_down = json.loads("".join(buf_down))
+        self.assertTrue(res_down["recommended_model_applied"])
+        self.assertEqual(res_down["new_model"], "gemini-helium-high")
+        self.assertEqual(mock_down.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M556")
+
 
 if __name__ == "__main__":
     unittest.main()

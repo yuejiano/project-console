@@ -33,6 +33,49 @@ def _read_text_arg(text: Optional[str], file_path: Optional[str], label: str) ->
     return ""
 
 
+_DEFAULT_CONSTRAINTS_PLACEHOLDERS = (
+    "记录所有角色必须遵守的硬性业务约束、接口契约与禁止事项。",
+    "调整策略时不得擅自丢弃已确定的目标与范围。",
+    "员工轮岗或控制台交班时自动继承本账本。",
+)
+
+
+def _has_substantive_constraints(constraints_path: str) -> bool:
+    """判定全局红线账本是否存在超越初始空模板的实质内容条目。"""
+    if not constraints_path or not os.path.isfile(constraints_path):
+        return False
+    try:
+        with open(constraints_path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            continue
+        if stripped.startswith("<!--") and stripped.endswith("-->"):
+            continue
+        item = stripped.lstrip("-*> \t").strip()
+        if not item:
+            continue
+        if item in _DEFAULT_CONSTRAINTS_PLACEHOLDERS:
+            continue
+        return True
+    return False
+
+
+def _tail_reply_text(text: str, limit: int) -> str:
+    """优先保留最新回复末尾核心结论，避免长回复刷屏。"""
+    body = str(text or "").strip()
+    if not body or limit <= 0 or len(body) <= limit:
+        return body
+    marker = "...（前文已省略，可查 transcript 或加 --max-chars 展开）\n"
+    keep = max(1, limit - len(marker))
+    return marker + body[-keep:]
+
+
 def _build_worker_ticket(
     company_id: str,
     company_name: str,
@@ -59,7 +102,7 @@ def _build_worker_ticket(
         f"本次任务：{task_title}",
         mode_rules.get(mode, f"【权限模式：{mode}】工作目录：`{work_dir}`"),
     ]
-    if constraints_path and os.path.isfile(constraints_path):
+    if _has_substantive_constraints(constraints_path):
         lines.append(f"全局红线账本：`{constraints_path}`（开工前请先读取确认）")
     lines.extend([
         "",
@@ -324,6 +367,22 @@ def cmd_board(args: argparse.Namespace) -> int:
             "latest_reply_preview": core.truncate_text(wd["latest_reply_preview"].replace("\n", " "), 160, compact=True),
         })
 
+    comp_for_advice = dict(comp)
+    comp_for_advice.setdefault("company_id", cid)
+    model_advice = core.recommend_console_model(
+        comp_for_advice,
+        events=ceo_events,
+        brain_root=brain_root,
+        app_data_dir=app_data,
+        profile=profile,
+    )
+    all_workers_idle = all(str(ws.get("status") or "") == "idle" for ws in worker_summaries)
+    milestone_handoff_hint = ""
+    if all_workers_idle and ceo_health["context_usage_pct"] >= 45.0:
+        milestone_handoff_hint = (
+            f"当前阶段已收口（控制台占用 {ceo_health['context_usage_pct']}%），可考虑清爽置顶交班。"
+        )
+
     out = {
         "ok": True,
         "company_id": cid,
@@ -340,16 +399,32 @@ def cmd_board(args: argparse.Namespace) -> int:
             "run_state": ceo_run_state,
             "max_step": ceo_max_step,
             **ceo_health,
+            "model_advice": model_advice,
+            "milestone_handoff_hint": milestone_handoff_hint,
         },
         "workers": worker_summaries,
     }
 
+    show_advice_banner = (
+        not model_advice.get("suppressed_by_cooldown")
+        and bool(model_advice.get("short_label"))
+        and (
+            model_advice.get("verdict") == core.MODEL_ADVICE_UPGRADE_NEON
+            or (
+                model_advice.get("verdict") == core.MODEL_ADVICE_DOWNGRADE_HELIUM
+                and model_advice.get("natural_breakpoint")
+            )
+        )
+    )
+    advice_suffix = f" | 模型建议={model_advice['short_label']}" if show_advice_banner else ""
     lines = [
-        f"=== 项目控制台看板：{comp.get('name')} (`{cid}`) ===",
-        f"守护进程：{'运行中 pid=' + str(daemon['pid']) if daemon['running'] else '未运行'} | 待投递战报：{len(comp.get('pending_events') or [])} 条 | 本地校准：{'已加载' if profile else '未校准(默认500k)'}",
-        f"控制台窗口：第 {comp.get('ceo_generation', 1)} 班 | 水位 {ceo_health['context_usage_pct']}% | 健康 {ceo_health['health_level']} | 污染 {ceo_health['pollution_level']} | 压缩适宜性 {ceo_health['compaction_suitability']} | 建议交班={ceo_health['should_rotate']}",
-        f"写锁占用：{len(locks)} 个",
+        f"=== 看板：{comp.get('name')} (`{cid}`) ===",
+        f"守护：{'运行中 pid=' + str(daemon['pid']) if daemon['running'] else '未运行'} | 待发战报：{len(comp.get('pending_events') or [])} | 校准：{'已加载' if profile else '未校准(500k)'}",
+        f"控制台：第 {comp.get('ceo_generation', 1)} 班 | 水位 {ceo_health['context_usage_pct']}% | {ceo_health['health_level']}/污染{ceo_health['pollution_level']} | 建议交班={ceo_health['should_rotate']}{advice_suffix}",
+        f"写锁：{len(locks)} 个",
     ]
+    if milestone_handoff_hint:
+        lines.append(f"里程碑提醒：{milestone_handoff_hint}")
     for _, lk in locks.items():
         lines.append(f"  - {lk.get('repo_path')} <= 员工 `{lk.get('worker_id')}`")
     lines.append("")
@@ -812,6 +887,7 @@ def _inspect_single_worker(
     worker_id: str,
     w: Dict[str, Any],
     full_reply: bool,
+    max_chars: int = 0,
 ) -> Tuple[Dict[str, Any], List[str]]:
     conv_id = str(w.get("conversation_id") or "")
     rpc_data = core.fetch_conversation_state(conv_id)
@@ -829,8 +905,23 @@ def _inspect_single_worker(
         conv_id=conv_id,
     )
     health = core.analyze_context_health(events, conv_dir, core.get_app_data_dir())
-    reply_limit = 20000 if full_reply else 1200
-    latest_reply = core.get_latest_assistant_reply(events, limit=reply_limit)
+    if isinstance(max_chars, int) and max_chars > 0:
+        reply_limit = max_chars
+    elif full_reply:
+        reply_limit = 4000
+    else:
+        reply_limit = 1200
+
+    raw_latest = ""
+    for obj in reversed(events):
+        if obj.get("type") == "PLANNER_RESPONSE":
+            txt = core.extract_reply_text(obj)
+            if txt:
+                raw_latest = txt
+                break
+    latest_reply = _tail_reply_text(raw_latest, reply_limit)
+    last_report = w.get("last_report")
+    report_summary = str(last_report.get("summary") or "").strip() if isinstance(last_report, dict) else ""
 
     item = {
         "worker_id": worker_id,
@@ -839,27 +930,32 @@ def _inspect_single_worker(
         "status": w.get("status"),
         "run_state": run_state,
         "max_step": max_step,
+        "transcript_path": t_path or "",
         "watchdog": wd,
         "health": health,
         "latest_reply": latest_reply,
-        "last_report": w.get("last_report"),
+        "last_report": last_report,
     }
     lines = [
-        f"=== 员工检查：`{worker_id}`（{w.get('display_role')}，模式={w.get('mode')}） ===",
-        f"状态={w.get('status')} | 运行态={run_state} | 诊断={wd['diagnosis']} | 步数={max_step}（基准 {w.get('baseline_step', -1)}）",
-        f"上下文={health['context_usage_pct']}% | 健康={health['health_level']} | 污染={health['pollution_level']} | 压缩适宜性={health['compaction_suitability']} | 建议轮岗={health['should_rotate']}",
+        f"=== 检查：`{worker_id}`（{w.get('display_role')}, {w.get('mode')}） ===",
+        f"状态={w.get('status')} | 运行态={run_state} | 诊断={wd['diagnosis']} | 步数={max_step}(基准 {w.get('baseline_step', -1)})",
+        f"水位={health['context_usage_pct']}% | {health['health_level']}/污染{health['pollution_level']} | 建议轮岗={health['should_rotate']}",
     ]
     if wd.get("startup_error"):
         lines.append(f"启动报错：{wd['startup_error']}")
     if health["est_calls_to_compaction"] is not None:
-        lines.append(f"预计剩余调用：约 {health['est_calls_to_compaction']} 次（近期增速 +{health['avg_tokens_per_call_recent']:,} tokens/call）")
+        lines.append(f"预计剩余：{health['est_calls_to_compaction']} 次（+{health['avg_tokens_per_call_recent']:,} tok/call）")
     if health["recent_stateful_tools"]:
-        lines.append(f"外部活状态：{', '.join(health['recent_stateful_tools'])}")
+        lines.append(f"活状态：{', '.join(health['recent_stateful_tools'])}")
     if wd["blocking_signals"]:
         lines.append(f"阻塞信号：{', '.join(wd['blocking_signals'])}")
     if wd["touched_files_recent"]:
-        lines.append("本轮改动文件：" + ", ".join(wd["touched_files_recent"][:10]))
-    lines.append("\n--- 最新回复 ---\n" + (latest_reply or "(暂无)"))
+        lines.append("本轮改动：" + ", ".join(wd["touched_files_recent"][:10]))
+    if t_path:
+        lines.append(f"日志：{t_path}")
+    if report_summary:
+        lines.append(f"主动回报摘要：{report_summary}")
+    lines.append("--- 最新回复 ---\n" + (latest_reply or "(暂无)"))
     return item, lines
 
 
@@ -873,6 +969,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     workers = comp.get("workers") or {}
     worker_id = str(args.worker_id or "").strip()
     check_all = bool(getattr(args, "all", False) or not worker_id)
+    max_chars = int(getattr(args, "max_chars", 0) or 0)
 
     if check_all:
         items: List[Dict[str, Any]] = []
@@ -880,7 +977,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         for wid, w in workers.items():
             if not isinstance(w, dict) or w.get("status") == "archived":
                 continue
-            item, w_lines = _inspect_single_worker(comp, wid, w, bool(args.full_reply))
+            item, w_lines = _inspect_single_worker(comp, wid, w, bool(args.full_reply), max_chars=max_chars)
             items.append(item)
             if all_lines:
                 all_lines.append("")
@@ -901,7 +998,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 不存在"}, args.json)
         return 1
 
-    item, lines = _inspect_single_worker(comp, worker_id, w, bool(args.full_reply))
+    item, lines = _inspect_single_worker(comp, worker_id, w, bool(args.full_reply), max_chars=max_chars)
     out = {"ok": True, "company_id": cid, **item}
     _print_output(out, args.json, lines)
     return 0
@@ -927,7 +1024,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
     work_dir = str(w.get("work_dir") or comp.get("workspace_dir"))
     mode = str(w.get("mode") or "readonly")
-    git_audit = core.run_git_audit(work_dir, touched_files=touched_recent)
+    full_diff = bool(getattr(args, "full_diff", False))
+    git_audit = core.run_git_audit(work_dir, touched_files=touched_recent, full_diff=full_diff)
 
     # 精准判定只读越权：仅当只读员工本人触碰了改动文件，或无日志证据但在独立目录下变脏时才报警
     worker_touched_changes = git_audit.get("worker_touched_changes") or []
@@ -987,8 +1085,18 @@ def cmd_audit(args: argparse.Namespace) -> int:
             lines.append(f"  - step={warn['step_index']} ({','.join(warn['reasons'])}): {warn['command_preview']}")
     if worker_touched_changes:
         lines.append("本员工触碰且变更的文件：" + ", ".join(x["path"] for x in worker_touched_changes[:12]))
-    if git_audit.get("other_workspace_changes"):
-        lines.append("工作区其他已有改动（未归因给本员工）：" + ", ".join(x["path"] for x in git_audit["other_workspace_changes"][:8]))
+    other_changes = git_audit.get("other_workspace_changes") or []
+    if other_changes:
+        if full_diff or len(other_changes) <= 5:
+            lines.append(
+                f"工作区其他已有改动（未归因给本员工，共 {len(other_changes)} 个）："
+                + ", ".join(x["path"] for x in other_changes)
+            )
+        else:
+            head_paths = ", ".join(x["path"] for x in other_changes[:5])
+            lines.append(
+                f"工作区其他已有改动（未归因给本员工）：{head_paths} ... 共 {len(other_changes)} 个，加 --full-diff 查看全部"
+            )
     if git_audit.get("diff_stat"):
         lines.append("\n" + git_audit["diff_stat"])
     if args.accept:
@@ -1283,20 +1391,82 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "然后用通俗简短的语言向老板报到，说明已无损接管所有员工与红线约束，等待老板下一条指令。",
     ])
 
+    old_events: List[Dict[str, Any]] = []
+    if old_ceo_id:
+        old_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), old_ceo_id))
+
+    cli_model = getattr(args, "model", None)
+    apply_advice = bool(getattr(args, "apply_advice", False))
+    raw_model_req = str(cli_model or "").strip()
+    use_recommended = apply_advice or raw_model_req.lower() == "recommended"
+    advice_used: Optional[Dict[str, Any]] = None
+    cli_model_spec: Optional[Dict[str, Any]] = None
+
+    if use_recommended:
+        comp_copy = dict(comp)
+        comp_copy.setdefault("company_id", cid)
+        advice_used = core.recommend_console_model(
+            comp_copy,
+            events=old_events if old_ceo_id else None,
+            brain_root=core.get_brain_root(),
+            app_data_dir=core.get_app_data_dir(),
+        )
+        rec_model = str(advice_used.get("recommended_model") or "").strip()
+        if rec_model:
+            cli_model_spec = core.resolve_worker_model_spec(raw_model=rec_model, profile=None)
+    elif raw_model_req:
+        try:
+            cli_model_spec = core.resolve_worker_model_spec(raw_model=raw_model_req, profile=None)
+        except ValueError as exc:
+            _print_output({"ok": False, "error": str(exc)}, args.json)
+            return 1
+
     if args.dry_run:
-        _print_output({"ok": True, "dry_run": True, "new_title": new_title, "prompt_preview": prompt, "warnings": warnings}, args.json)
+        dry_out: Dict[str, Any] = {
+            "ok": True,
+            "dry_run": True,
+            "new_title": new_title,
+            "prompt_preview": prompt,
+            "warnings": warnings,
+        }
+        if advice_used is not None:
+            dry_out["advice_verdict"] = advice_used.get("verdict")
+            dry_out["recommended_model"] = advice_used.get("recommended_model") or ""
+        if cli_model_spec is not None:
+            dry_out["selected_model"] = cli_model_spec
+        _print_output(dry_out, args.json)
         return 0
 
     custom_agent_spec = None
     cascade_config = None
     plan_execute = False
     fallback_model = "pro"
+    src_cfg: Dict[str, Any] = {}
     if old_ceo_id:
-        old_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), old_ceo_id))
         src_cfg = core.extract_source_execution_config(old_ceo_id, old_events)
+
+    new_model_id = "inherit"
+    new_model_enum = str(src_cfg.get("plan_model") or "").strip()
+    new_model_label = "沿用原控制台模型"
+
+    if cli_model_spec is not None and cli_model_spec.get("mode") == "single":
+        new_model_id = str(cli_model_spec["model_id"])
+        new_model_enum = str(cli_model_spec["enum"])
+        new_model_label = str(cli_model_spec.get("label") or new_model_id)
+        plan_execute = False
+        fallback_model = new_model_id
+        custom_agent_spec, cascade_config = core.build_single_model_cascade_config(
+            new_model_enum,
+            base_source_cfg=src_cfg,
+        )
+    else:
         plan_execute = bool(src_cfg.get("plan_execute"))
         fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
         custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+        if new_model_enum:
+            _, fam_lbl = core.classify_model_family(new_model_enum)
+            if fam_lbl and fam_lbl != "当前模型":
+                new_model_label = f"沿用原控制台模型（{fam_lbl}）"
 
     create_res = core.create_conversation_and_send(
         workspace_uris=comp.get("workspace_uris") or [core.path_to_file_uri(str(comp.get("workspace_dir")))],
@@ -1340,12 +1510,16 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         c_obj["ceo_conversation_id"] = new_ceo_id
         c_obj["ceo_generation"] = new_gen
         c_obj["ceo_watermark_warned_conv_id"] = ""
+        c_obj.pop("model_advice_dismissed_turn", None)
+        if cli_model_spec is not None and cli_model_spec.get("mode") == "single":
+            c_obj["ceo_model"] = new_model_id
+            c_obj["ceo_model_enum"] = new_model_enum
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_handoff)
 
     all_warnings = [*warnings, *(create_res.get("warnings") or [])]
-    out = {
+    out: Dict[str, Any] = {
         "ok": True,
         "company_id": cid,
         "old_ceo_conversation_id": old_ceo_id,
@@ -1353,16 +1527,105 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "new_ceo_generation": new_gen,
         "new_title": new_title,
         "new_pinned": True,
+        "new_model": new_model_id,
+        "new_model_enum": new_model_enum,
+        "new_model_label": new_model_label,
+        "plan_execute": plan_execute,
         "old_unpinned_and_renamed": old_updated,
         "warnings": all_warnings,
     }
+    if advice_used is not None:
+        out["advice_verdict"] = advice_used.get("verdict")
+        out["recommended_model_applied"] = bool(cli_model_spec is not None)
     lines = [
         "项目控制台已完成自动置顶交班！",
         f"- 新项目控制台（已置顶）：{new_title} (`{new_ceo_id}`)",
+        f"- 新控制台模型：{new_model_label}",
         f"- 旧项目控制台已取消置顶并改名为 `[已交班] {comp_name} #{old_gen}`",
         "- 后台守护进程将在下一轮自动改向新项目控制台投递战报。",
         "- 请点击左侧列表顶部置顶的新项目控制台窗口继续指挥。",
     ]
+    _print_output(out, args.json, lines)
+    return 0
+
+
+def cmd_model_advice(args: argparse.Namespace) -> int:
+    state_dir = core.get_state_dir(args.state_dir or None)
+    brain_root = core.get_brain_root()
+    app_data = core.get_app_data_dir()
+    profile = core.load_profile(app_data)
+
+    all_companies = bool(getattr(args, "all_companies", False))
+    dismiss = bool(getattr(args, "dismiss", False))
+    targets: List[Tuple[str, Dict[str, Any]]] = []
+    if all_companies:
+        state = core.load_state(state_dir)
+        for c_id, c_obj in (state.get("companies") or {}).items():
+            if isinstance(c_obj, dict):
+                targets.append((c_id, c_obj))
+    else:
+        _, cid, comp = _ensure_company(state_dir, args.company_id)
+        if not comp:
+            _print_output({"ok": False, "error": "未找到活跃项目，请先运行 init"}, args.json)
+            return 1
+        targets.append((cid, comp))
+
+    advices: List[Dict[str, Any]] = []
+    for c_id, c_obj in targets:
+        comp_copy = dict(c_obj)
+        comp_copy.setdefault("company_id", c_id)
+        adv = core.recommend_console_model(
+            comp_copy,
+            brain_root=brain_root,
+            app_data_dir=app_data,
+            profile=profile,
+        )
+        if dismiss:
+            dismiss_turn = int(adv["metrics"].get("user_turns_total") or adv["metrics"].get("total_turns") or 0)
+            now_str = core.now_iso()
+
+            def _record_dismiss(st: Dict[str, Any], target_cid: str = c_id, dt: int = dismiss_turn, ts: str = now_str) -> None:
+                c_target = (st.get("companies") or {}).get(target_cid)
+                if isinstance(c_target, dict):
+                    c_target["model_advice_dismissed_turn"] = dt
+                    c_target["updated_at"] = ts
+
+            core.update_state(state_dir, _record_dismiss)
+            comp_copy["model_advice_dismissed_turn"] = dismiss_turn
+            adv = core.recommend_console_model(
+                comp_copy,
+                brain_root=brain_root,
+                app_data_dir=app_data,
+                profile=profile,
+            )
+            adv["dismissed_at_turn"] = dismiss_turn
+        advices.append(adv)
+
+    lines = ["=== 控制台模型配比建议（近 6 轮滑动窗口，纯本地 0 Token） ==="]
+    if not advices:
+        lines.append("（暂无已登记项目）")
+    for adv in advices:
+        m = adv["metrics"]
+        cd_note = (
+            f" | 降级提示冷却中（剩 {adv['cooldown_remaining_turns']} 轮）"
+            if adv.get("suppressed_by_cooldown")
+            else ""
+        )
+        lines.append(
+            f"- {adv['name']}（`{adv['company_id']}`）| 当前：{adv['current_model_label']} | "
+            f"近 {m['window_size']}/{m['total_turns']} 轮（常规 {round(m['routine_ratio'] * 100)}%）| "
+            f"近期并发峰值 {m['peak_concurrency']} 路{cd_note}"
+        )
+        lines.append(f"  建议：{adv['advice_text']}")
+        if adv["reasons"]:
+            lines.append(f"  依据：{'；'.join(adv['reasons'])}")
+        if dismiss:
+            lines.append(f"  已记录拒绝：未来 {core.MODEL_ADVICE_COOLDOWN_TURNS} 轮内看板不再重复提示降级（升级告警仍即时提醒）。")
+
+    if all_companies:
+        out: Dict[str, Any] = {"ok": True, "count": len(advices), "dismissed": dismiss, "advices": advices}
+    else:
+        out = {"ok": True, "dismissed": dismiss, **advices[0]}
     _print_output(out, args.json, lines)
     return 0
 
@@ -1401,6 +1664,12 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         f"扫描新增会话：{res['scanned_count']} 个（控制台 {res['console_count']} / 员工 {res['worker_count']}，跳过已复盘 {res['skipped_reviewed_count']}）",
         f"信号汇总：用户纠偏={sc['user_corrections']} | 黑话/边界={sc['jargon_or_boundary']} | 阻塞/未唤醒={sc['blocking_or_unawakened']} | 高水位膨胀={sc['high_watermark_bloat']} | 工具摩擦={sc['tool_friction']}",
     ]
+    advices = res.get("model_advices") or []
+    if advices:
+        lines.append("控制台模型配比建议：")
+        for adv in advices:
+            tag = f"（建议：{adv['short_label']}）" if adv.get("short_label") else ""
+            lines.append(f"  - {adv['name']} (`{adv['company_id']}`) | {adv['current_model_label']}{tag}：{adv['advice_text']}")
     _print_output(res, args.json, lines)
     return 0
 
@@ -1421,6 +1690,7 @@ def cmd_watch_start(args: argparse.Namespace) -> int:
         )
         return 0
 
+    debounce_seconds = int(getattr(args, "debounce_seconds", 45))
     daemon_script = os.path.join(SCRIPT_DIR, "console_daemon.py")
     cmd = [
         sys.executable,
@@ -1436,12 +1706,15 @@ def cmd_watch_start(args: argparse.Namespace) -> int:
         str(args.idle_exit_minutes),
         "--stall-minutes",
         str(args.stall_minutes),
+        "--debounce-seconds",
+        str(debounce_seconds),
     ]
 
     daemon_cmd_str = (
         f'python -B "{daemon_script}" --company-id "{cid}" '
         f'--state-dir "{state_dir}" --interval {args.interval} '
-        f'--idle-exit-minutes {args.idle_exit_minutes} --stall-minutes {args.stall_minutes}'
+        f'--idle-exit-minutes {args.idle_exit_minutes} --stall-minutes {args.stall_minutes} '
+        f'--debounce-seconds {debounce_seconds}'
     )
 
     def _popen_daemon(flags: int):
@@ -1879,13 +2152,15 @@ def build_parser() -> argparse.ArgumentParser:
     chk_group = p_chk.add_mutually_exclusive_group()
     chk_group.add_argument("--worker-id", default="", help="指定单个员工 ID")
     chk_group.add_argument("--all", action="store_true", help="批量查看全部非归档员工（默认）")
-    p_chk.add_argument("--full-reply", action="store_true")
+    p_chk.add_argument("--full-reply", action="store_true", help="将回复上限从 1200 字放宽至 4000 字")
+    p_chk.add_argument("--max-chars", type=int, default=0, help="显式指定回复末尾最大字符数（0 为按默认/full-reply）")
     p_chk.set_defaults(func=cmd_check)
 
     p_aud = sub.add_parser("audit", parents=[sub_common], help="对员工工作区做脏区隔离 Git 验收审计")
     p_aud.add_argument("--worker-id", required=True)
     p_aud.add_argument("--accept", action="store_true")
     p_aud.add_argument("--release-lock", action="store_true")
+    p_aud.add_argument("--full-diff", action="store_true", help="显式输出全仓 diff_stat 与全部历史脏文件")
     p_aud.set_defaults(func=cmd_audit)
 
     p_rot = sub.add_parser("rotate-worker", parents=[sub_common], help="员工高水位透明轮岗")
@@ -1902,8 +2177,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_hceo.add_argument("--summary", default=None)
     p_hceo.add_argument("--summary-file", default=None)
     p_hceo.add_argument("--title", default="")
+    p_hceo.add_argument("--model", default=None, help="可选切换新控制台单模型（如 helium-high / neon-high，或 recommended 按最新建议自动切换；不传则 100%% 保留原模型）")
+    p_hceo.add_argument("--apply-advice", action="store_true", help="等价于 --model recommended，按当前升降级建议一键切换")
     p_hceo.add_argument("--dry-run", action="store_true")
     p_hceo.set_defaults(func=cmd_handoff_ceo)
+
+    p_ma = sub.add_parser("model-advice", parents=[sub_common], help="评估控制台大脑模型升降级建议（近 6 轮滑动窗口，纯本地 0 Token）")
+    p_ma.add_argument("--all-companies", action="store_true", help="汇总评估全部已登记项目")
+    p_ma.add_argument("--dismiss", action="store_true", help="记录老板暂不切换，冷却 6 轮内看板不再重复提示降级")
+    p_ma.set_defaults(func=cmd_model_advice)
 
     p_cal = sub.add_parser("calibrate", parents=[sub_common], help="纯本地只读历史校准（生成匿名预设）")
     p_cal.add_argument("--max-conversations", type=int, default=100)
@@ -1919,6 +2201,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--interval", type=int, default=15)
     p_ws.add_argument("--idle-exit-minutes", type=int, default=30)
     p_ws.add_argument("--stall-minutes", type=int, default=5)
+    p_ws.add_argument("--debounce-seconds", type=int, default=45, help="多路完工合并冷却窗口秒数（默认 45，设为 0 关闭）")
     p_ws.set_defaults(func=cmd_watch_start)
 
     p_wst = sub.add_parser("watch-stop", parents=[sub_common], help="停止零轮询后台守护进程")

@@ -24,4 +24,16 @@
 - **老板只提目标，不需要指定角色与人数**；拆几个角色、派几个人、谁只读谁写代码、要不要开独立分支并行，**由项目控制台全权自主决策并安排**，严禁反问老板“你想拆几个角色/派几个人”。
 - **防滑坡不抢活**：项目控制台只负责拆解、配人、派单、验收审计、风险提醒与通俗战报汇总；业务代码/配置改动、测试调试、独占浏览器会话一律派给员工对话处理；**严禁在控制台主窗口自行阅读业务代码/测试文件或探测 Git/GitHub 凭证等项目环境信息**，一律直接写工单派给员工对话处理（除非老板明确声明“不用派人，就在控制台直接改”）。
 - **严禁绕开正式派单偷用内置子智能体**：**严禁项目控制台调用内置子智能体（`invoke_subagent` / `swarm`）绕开 `hire` / `dispatch` 正式派单流程去执行业务调研、改代码、跑测试、排查或运维任务**（避免脱离左侧员工列表、绕过写锁与分支隔离、污染控制台上下文）。如需切换模型，一律通过正式派单参数（如 `--model`）或员工默认模型完成，绝不以“临时换模型”为由偷用内置子智能体（仅允许普通员工在自己独立对话内按需使用）。
+- **严禁短定时轮询空烧额度**：后台守护进程运行期间，**严禁项目控制台调用 `<120s` 的 `schedule` 定时自唤醒轮询**；派单完毕直接结束本轮，等待守护进程合并推送 `【项目控制台战报】` 自动唤醒。
 - **自迭代安全边界**：严禁在繁忙业务控制台直接修改 `project-console` 插件源码；复盘提案经老板确认后，须在独立普通对话执行并跑通全量单测。
+
+## 3. 高频核心命令速查（免重复读 `SKILL.md` 与 `--help`）
+
+- `init --name "<名>" --workspace "<绝对路径>" --pin`（初始化并置顶当前控制台）
+- `board [--include-archived] [--json]`（全局看板 + 水位 + 模型升降级 1 行建议）
+- `hire --worker-id <id> --role <角色> --display-role "<中文>" --mode readonly|write-shared|worktree --task-title "<标题>" --prompt-file <文件> [--model <模型|inherit>]`
+- `dispatch --worker-id <id> --task-title "<标题>" --prompt-file <文件> [--rework] [--force]`（同领域低水位 `<40%` 优先复用）
+- `check [--worker-id <id> | --all] [--full-reply] [--max-chars <N>]`（默认摘要 + 末尾 1200 字，勿无脑 `--full-reply`）
+- `audit --worker-id <id> [--accept] [--release-lock] [--full-diff]`（默认仅算本员工触碰文件 diff 并折叠其他脏文件）
+- `model-advice [--all-companies] [--dismiss] [--json]`（近 6 轮滑动窗口本地评估升/降级；加 `--dismiss` 冷却 6 轮防打扰）
+- `handoff-ceo --summary-file <文件> [--title "<主题>"] [--model <helium-high|neon-high|recommended>] [--apply-advice]`（默认保留原模型；`recommended` 一键按推荐切模）

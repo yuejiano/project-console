@@ -99,6 +99,54 @@ EVOLVE_CORRECTION_PATTERN = re.compile(
 EVOLVE_ALERT_HEADERS: Tuple[str, ...] = ("[未唤醒告警]", "[阻塞/需人工]", "[启动报错]")
 EVOLVE_STATE_FAULT_DIAGNOSES: Tuple[str, ...] = ("IDLE_NOT_AWAKENED", "STARTUP_ERROR", "STALLED_OR_BLOCKED")
 
+MODEL_ADVICE_INSUFFICIENT = "INSUFFICIENT_DATA"
+MODEL_ADVICE_KEEP = "KEEP_CURRENT"
+MODEL_ADVICE_DOWNGRADE_HELIUM = "RECOMMEND_DOWNGRADE_HELIUM"
+MODEL_ADVICE_UPGRADE_NEON = "RECOMMEND_UPGRADE_NEON"
+MODEL_ADVICE_MIN_TURNS = 6
+MODEL_ADVICE_MIN_HUMAN_TURNS = 1
+MODEL_ADVICE_WINDOW_TURNS = 6
+MODEL_ADVICE_COOLDOWN_TURNS = 6
+
+PROD_STATEFUL_TOOL_TAGS: Tuple[str, ...] = (
+    "ssh",
+    "docker",
+    "ego-browser",
+    "playwright",
+    "chrome-devtools",
+)
+
+ROUTINE_CTL_SUBCOMMANDS: Tuple[str, ...] = (
+    "board",
+    "check",
+    "audit",
+    "watch-status",
+    "watch-stop",
+    "watch-start",
+    "archive-worker",
+    "cleanup-worktree",
+    "model-advice",
+    "report-done",
+)
+
+COMPLEX_TURN_KEYWORDS_PATTERN = re.compile(
+    r"(?:架构|重构|排查|根因|设计|方案|评审|迁移|回滚|并发|安全|故障|权衡|歧义|冲突|升级|降级|拆分|优化|治理|修复|报错|死锁|性能|隔离|bug|rca|refactor|migration)",
+    flags=re.IGNORECASE,
+)
+
+# 仅在真实命令段开头或明确远程执行中匹配外部活状态，排除 grep/echo/源码编辑等文本误报
+_READONLY_TEXT_SEARCH_CMD_RE = re.compile(
+    r"^\s*(?:grep|egrep|fgrep|rg|ripgrep|findstr|select-string|sls|echo|write-output|write-host|printf|cat|type|get-content|head|tail|git\s+(?:diff|log|show|status|grep))\b",
+    flags=re.IGNORECASE,
+)
+_REAL_CMD_STATEFUL_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("ego-browser", r"^\s*(?:&\s*)?(?:[\"'][^\"']*[/\\])?ego-browser(?:\.exe|\.cmd|\.bat)?\b"),
+    ("playwright", r"^\s*(?:&\s*)?(?:npx\s+)?(?:[\"'][^\"']*[/\\])?playwright(?:\.exe|\.cmd)?\b"),
+    ("chrome-devtools", r"^\s*(?:&\s*)?(?:npx\s+)?(?:chrome-devtools|puppeteer)\b"),
+    ("ssh", r"^\s*(?:&\s*)?(?:[\"'][^\"']*[/\\])?(?:ssh|scp|sftp)(?:\.exe)?\s+\S+"),
+    ("docker", r"^\s*(?:&\s*)?(?:[\"'][^\"']*[/\\])?(?:docker|docker-compose)(?:\.exe)?\s+\S+"),
+)
+
 
 # ==============================================================================
 # Transcript 解析、Profile 加载、活状态探测、上下文健康度 & Watchdog 诊断
@@ -311,6 +359,573 @@ def detect_stateful_tools_in_calls(
             if term in combined:
                 _add(term)
     return found
+
+
+def _split_shell_segments(cmd: str) -> List[str]:
+    """引号感知地按 shell 分隔符切分命令段，避免把引号内的正则 `a|b` 误切为独立命令。"""
+    if not cmd:
+        return []
+    segments: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and in_double and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if ch in (";", "\r", "\n", "|"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                if ch == "|" and i + 1 < n and cmd[i + 1] == "|":
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 2
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def detect_real_stateful_tools_in_calls(
+    tool_calls: List[Dict[str, Any]],
+    extra_tools: Optional[List[str]] = None,
+) -> List[str]:
+    """去噪检测真实外部活状态：仅检查工具调用名与 run_command 真实命令，排除源码/报告文本误报。"""
+    found: List[str] = []
+    seen = set()
+
+    def _add(tag: str) -> None:
+        if tag and tag not in seen:
+            seen.add(tag)
+            found.append(tag)
+
+    custom_terms = [str(x).strip().lower() for x in (extra_tools or []) if str(x).strip()]
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        name = str(tc.get("name") or "").strip()
+        name_low = name.lower()
+
+        # 1) 工具名本身命中（如 MCP 工具 ego-browser / playwright 等），绝不扫描 write_file/edit_file/read_file 参数正文
+        for tag, keywords in BUILTIN_STATEFUL_TOOLS:
+            if any(kw.strip() in name_low for kw in keywords):
+                _add(tag)
+        for term in custom_terms:
+            if term in name_low:
+                _add(term)
+
+        if name != "run_command":
+            continue
+
+        args = parse_tool_args(tc.get("args"))
+        if args.get("IsDaemon") is True:
+            _add("daemon-process")
+
+        cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
+        if not cmd:
+            continue
+
+        for seg in _split_shell_segments(cmd):
+            if _READONLY_TEXT_SEARCH_CMD_RE.match(seg):
+                continue
+            for tag, pat in _REAL_CMD_STATEFUL_PATTERNS:
+                if re.search(pat, seg, flags=re.IGNORECASE):
+                    _add(tag)
+            # 远端 SSH 引号内直接调用 docker/docker-compose 也应视作真实 docker 活状态
+            if re.search(r"^\s*(?:&\s*)?ssh(?:\.exe)?\s+", seg, flags=re.IGNORECASE):
+                if re.search(r"\b(?:docker|docker-compose)\s+(?:ps|logs|exec|restart|up|down|start|stop|compose|inspect)\b", seg, flags=re.IGNORECASE):
+                    _add("docker")
+            # 仅在非内联脚本纯打印语句里匹配自定义工具名作为命令头
+            for term in custom_terms:
+                if re.search(rf"^\s*(?:&\s*)?{re.escape(term)}\b", seg, flags=re.IGNORECASE):
+                    _add(term)
+    return found
+
+
+def classify_model_family(raw_model: str) -> Tuple[str, str]:
+    """将模型枚举/ID/名称归类为 (family, human_label)。"""
+    text = str(raw_model or "").strip().lower()
+    if not text:
+        return "unknown", "当前模型"
+    norm = re.sub(r"[^a-z0-9]+", "", text)
+    if any(tok in norm for tok in ("neon", "m532", "m533", "m534", "m535", "m537")):
+        return "neon", "Gemini Neon"
+    if any(tok in norm for tok in ("helium", "m556", "m557", "m558", "m559")):
+        return "helium", "Gemini Helium"
+    if any(tok in norm for tok in ("carbon", "m427", "m437", "m438", "m667")):
+        return "carbon", "Gemini Carbon"
+    if any(tok in norm for tok in ("hydrogen", "m525", "m528")):
+        return "hydrogen", "Gemini Hydrogen"
+    return "other", str(raw_model).strip()
+
+
+def _estimate_peak_concurrency(workers: Dict[str, Any]) -> int:
+    """估算排除未唤醒/启动报错废单后的真实并行员工峰值。"""
+    intervals: List[Tuple[float, float]] = []
+    current_working = 0
+    latest_ts = 0.0
+
+    parsed_workers: List[Tuple[Dict[str, Any], Optional[float], Optional[float]]] = []
+    for _, w in (workers or {}).items():
+        if not isinstance(w, dict):
+            continue
+        diag = str(w.get("last_diagnosis") or "")
+        if diag in ("IDLE_NOT_AWAKENED", "STARTUP_ERROR"):
+            continue
+        status = str(w.get("status") or "")
+        if status == "working":
+            current_working += 1
+
+        start_str = str(w.get("dispatched_at") or w.get("created_at") or "").strip()
+        start_dt = parse_iso_datetime(start_str)
+        start_ts = start_dt.timestamp() if start_dt else None
+
+        end_candidates = [
+            str(w.get("accepted_at") or "").strip(),
+            str((w.get("last_report") or {}).get("reported_at") or "").strip()
+            if isinstance(w.get("last_report"), dict)
+            else "",
+            str(w.get("updated_at") or "").strip(),
+        ]
+        end_ts: Optional[float] = None
+        for c_str in end_candidates:
+            c_dt = parse_iso_datetime(c_str)
+            if c_dt is not None:
+                end_ts = c_dt.timestamp()
+                break
+
+        if start_ts is not None:
+            latest_ts = max(latest_ts, start_ts)
+        if end_ts is not None:
+            latest_ts = max(latest_ts, end_ts)
+        parsed_workers.append((w, start_ts, end_ts))
+
+    ref_end = latest_ts if latest_ts > 0 else now_epoch()
+    for w, start_ts, end_ts in parsed_workers:
+        if start_ts is None:
+            continue
+        status = str(w.get("status") or "")
+        if end_ts is None or (status in ("working", "review", "blocked") and end_ts <= start_ts):
+            eff_end = max(start_ts + 1.0, ref_end)
+        else:
+            eff_end = max(start_ts + 1.0, end_ts)
+        intervals.append((start_ts, eff_end))
+
+    if not intervals:
+        return current_working
+
+    points: List[Tuple[float, int]] = []
+    for s, e in intervals:
+        points.append((s, 1))
+        points.append((e, -1))
+    # 同一时刻先结束再开始，避免串行接力误计为并发 2
+    points.sort(key=lambda item: (item[0], item[1]))
+    cur = 0
+    peak = current_working
+    for _, delta in points:
+        cur += delta
+        if cur > peak:
+            peak = cur
+    return peak
+
+
+def _is_routine_console_turn(user_text: str, tool_calls: List[Dict[str, Any]]) -> bool:
+    """判定单轮控制台交互是否属于常规转发/例行验收。"""
+    is_digest = any(m in user_text for m in ("【项目控制台战报】", "【总控台战报】", "【一人公司系统战报】"))
+    if not is_digest and COMPLEX_TURN_KEYWORDS_PATTERN.search(user_text):
+        return False
+
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        tname = str(tc.get("name") or "").strip()
+        if tname in ("write_file", "edit_file", "invoke_subagent", "swarm", "ask_question"):
+            return False
+        if tname == "run_command":
+            args = parse_tool_args(tc.get("args"))
+            cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
+            if "console_ctl.py" in cmd:
+                m_sub = re.search(
+                    r"console_ctl\.py[\"']?(?:\s+--[a-z-]+(?:\s+\S+)?)*\s+([a-z-]+)\b",
+                    cmd,
+                    flags=re.IGNORECASE,
+                )
+                if m_sub:
+                    subcmd = m_sub.group(1).lower()
+                    if subcmd not in ROUTINE_CTL_SUBCOMMANDS:
+                        return False
+                else:
+                    return False
+            else:
+                # 常规检查外跑其他 shell 命令时保守判为非纯常规轮
+                if re.search(r"\b(?:hire|dispatch|rotate-worker|handoff-ceo|git\s+(?:merge|rebase|push|commit|reset))\b", cmd, flags=re.IGNORECASE):
+                    return False
+    return True
+
+
+def recommend_console_model(
+    company: Dict[str, Any],
+    events: Optional[List[Dict[str, Any]]] = None,
+    brain_root: Optional[str] = None,
+    app_data_dir: Optional[str] = None,
+    profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """纯本地 0 Token 评估控制台大脑模型升降级建议（近 6 轮滑动窗口 + 6 轮防打扰冷却，严禁静默强切）。"""
+    comp = company if isinstance(company, dict) else {}
+    eff_app_data = app_data_dir or get_app_data_dir()
+    eff_profile = profile if isinstance(profile, dict) else load_profile(eff_app_data)
+    eff_brain = brain_root or get_brain_root()
+
+    ceo_id = str(comp.get("ceo_conversation_id") or "").strip()
+    if events is None:
+        ceo_t_path = find_transcript_path(eff_brain, ceo_id) if ceo_id else None
+        ceo_events, _ = load_transcript(ceo_t_path)
+    else:
+        ceo_events = list(events)
+
+    health = analyze_context_health(
+        ceo_events,
+        os.path.join(eff_brain, ceo_id) if ceo_id else "",
+        app_data_dir=eff_app_data,
+        profile=eff_profile,
+    )
+
+    # 识别当前控制台模型（优先最近一次 PLANNER_RESPONSE，其次账本字段）
+    seen_models = set()
+    latest_model = str(health.get("latest_model") or "").strip()
+    if not latest_model:
+        latest_model = str(comp.get("ceo_model") or comp.get("ceo_model_enum") or "").strip()
+    mixed_orchestrator = False
+    for ev in ceo_events:
+        if ev.get("type") == "PLANNER_RESPONSE":
+            m_raw = str(ev.get("model") or "").strip()
+            if m_raw:
+                seen_models.add(m_raw)
+                if "flash-worker" in m_raw.lower():
+                    mixed_orchestrator = True
+    if len(seen_models) > 1 and any("orchestrator" in m.lower() or "helium" in m.lower() for m in seen_models):
+        mixed_orchestrator = True
+
+    model_family, model_label = classify_model_family(latest_model)
+
+    # 按 USER_INPUT 切分轮次（保留每轮起始时间戳用于近 6 轮滑动窗口过滤）
+    turns: List[Dict[str, Any]] = []
+    cur_turn: Optional[Dict[str, Any]] = None
+    for ev in ceo_events:
+        ev_type = ev.get("type")
+        if ev_type == "USER_INPUT":
+            txt = str(ev.get("content") or "")
+            if any(m in txt for m in ("【项目控制台交班】", "【总控台交班】", "【一人公司 CEO 接班】")):
+                continue
+            if cur_turn is not None:
+                turns.append(cur_turn)
+            is_digest = any(m in txt for m in ("【项目控制台战报】", "【总控台战报】", "【一人公司系统战报】"))
+            ev_dt = parse_iso_datetime(str(ev.get("created_at") or "").strip())
+            cur_turn = {
+                "text": txt,
+                "is_human": not is_digest,
+                "calls": 0,
+                "tool_calls": [],
+                "ts": ev_dt.timestamp() if ev_dt is not None else None,
+            }
+        elif ev_type == "PLANNER_RESPONSE" and cur_turn is not None:
+            cur_turn["calls"] += 1
+            for tc in (ev.get("tool_calls") or []):
+                if isinstance(tc, dict):
+                    cur_turn["tool_calls"].append(tc)
+    if cur_turn is not None:
+        turns.append(cur_turn)
+
+    total_turns = len(turns)
+    human_turns = sum(1 for t in turns if t["is_human"])
+
+    # 取最近 6 轮滑动窗口（不足 6 轮取全量）
+    window_turns = turns[-MODEL_ADVICE_WINDOW_TURNS:] if total_turns > MODEL_ADVICE_WINDOW_TURNS else turns
+    window_size = len(window_turns)
+    window_start_ts: Optional[float] = None
+    for wt in window_turns:
+        if wt.get("ts") is not None:
+            window_start_ts = float(wt["ts"])
+            break
+
+    routine_turns = 0
+    complex_turns = 0
+    total_calls = 0
+    complex_calls = 0
+    user_corrections = 0
+
+    for t in window_turns:
+        if t["is_human"] and EVOLVE_CORRECTION_PATTERN.search(t["text"]):
+            user_corrections += 1
+        t_calls = max(1, int(t["calls"]))
+        total_calls += t_calls
+        if _is_routine_console_turn(t["text"], t["tool_calls"]):
+            routine_turns += 1
+        else:
+            complex_turns += 1
+            complex_calls += t_calls
+
+    routine_ratio = round(routine_turns / window_size, 3) if window_size > 0 else 0.0
+    complex_ratio = round(complex_turns / window_size, 3) if window_size > 0 else 0.0
+    complex_call_ratio = round(complex_calls / total_calls, 3) if total_calls > 0 else 0.0
+
+    # 按近 6 轮窗口过滤活跃员工，并区分只读例行运维 vs 高危写运维变更
+    workers = comp.get("workers") if isinstance(comp.get("workers"), dict) else {}
+    relevant_workers: Dict[str, Any] = {}
+    all_workers_idle = True
+    for wid, w in workers.items():
+        if not isinstance(w, dict):
+            continue
+        w_status = str(w.get("status") or "")
+        if w_status != "archived" and w_status != "idle":
+            all_workers_idle = False
+        if window_start_ts is not None:
+            end_ts: Optional[float] = None
+            for c_str in (
+                str(w.get("accepted_at") or "").strip(),
+                str((w.get("last_report") or {}).get("reported_at") or "").strip()
+                if isinstance(w.get("last_report"), dict)
+                else "",
+                str(w.get("updated_at") or "").strip(),
+            ):
+                c_dt = parse_iso_datetime(c_str)
+                if c_dt is not None:
+                    end_ts = c_dt.timestamp()
+                    break
+            if end_ts is not None and end_ts < window_start_ts and w_status not in ("working", "review", "blocked"):
+                continue
+        relevant_workers[wid] = w
+
+    extra_stateful = eff_profile.get("stateful_tools") if isinstance(eff_profile, dict) else None
+    extra_list = extra_stateful if isinstance(extra_stateful, list) else None
+    real_stateful_tags: List[str] = []
+    real_stateful_seen = set()
+    real_stateful_worker_count = 0
+    readonly_stateful_worker_count = 0
+    prod_write_worker_count = 0
+    rework_total = 0
+    rework_max = 0
+
+    for _, w in relevant_workers.items():
+        w_rework = int(w.get("rework_round") or 0)
+        rework_total += w_rework
+        if w_rework > rework_max:
+            rework_max = w_rework
+
+        wcid = str(w.get("conversation_id") or "").strip()
+        w_tags: List[str] = []
+        w_tpath = find_transcript_path(eff_brain, wcid) if wcid else None
+        if w_tpath:
+            w_evs, _ = load_transcript(w_tpath)
+            w_tools: List[Dict[str, Any]] = []
+            for wev in w_evs:
+                if wev.get("type") == "PLANNER_RESPONSE":
+                    for tc in (wev.get("tool_calls") or []):
+                        if isinstance(tc, dict):
+                            w_tools.append(tc)
+            w_tags = detect_real_stateful_tools_in_calls(w_tools, extra_tools=extra_list)
+        elif isinstance(w.get("real_stateful_tools"), list):
+            w_tags = [str(x).strip() for x in w["real_stateful_tools"] if str(x).strip()]
+
+        prod_hits = [t for t in w_tags if t in PROD_STATEFUL_TOOL_TAGS]
+        if prod_hits:
+            real_stateful_worker_count += 1
+            w_mode = str(w.get("mode") or "readonly")
+            if w_mode in ("write-shared", "worktree"):
+                prod_write_worker_count += 1
+            else:
+                readonly_stateful_worker_count += 1
+        for t in w_tags:
+            if t not in real_stateful_seen:
+                real_stateful_seen.add(t)
+                real_stateful_tags.append(t)
+
+    has_real_prod_stateful = any(t in PROD_STATEFUL_TOOL_TAGS for t in real_stateful_tags)
+    peak_concurrency = _estimate_peak_concurrency(relevant_workers)
+    pollution_level = str(health.get("pollution_level") or "LOW")
+    context_usage_pct = float(health.get("context_usage_pct") or 0.0)
+
+    # 高危多线线上运维变更：存在写权限员工操作真实线上环境，且伴随高并发/返工/纠偏/报错波动
+    high_risk_prod_ops = bool(
+        prod_write_worker_count >= 1
+        and (
+            peak_concurrency >= 3
+            or rework_max >= 2
+            or user_corrections >= 1
+            or pollution_level != "LOW"
+        )
+    )
+    natural_breakpoint = bool(all_workers_idle or context_usage_pct >= 35.0)
+
+    metrics: Dict[str, Any] = {
+        "total_turns": total_turns,
+        "human_turns": human_turns,
+        "window_size": window_size,
+        "window_turns_limit": MODEL_ADVICE_WINDOW_TURNS,
+        "routine_turns": routine_turns,
+        "complex_turns": complex_turns,
+        "routine_ratio": routine_ratio,
+        "complex_ratio": complex_ratio,
+        "complex_call_ratio": complex_call_ratio,
+        "peak_concurrency": peak_concurrency,
+        "real_stateful_tools": real_stateful_tags,
+        "real_stateful_worker_count": real_stateful_worker_count,
+        "readonly_stateful_worker_count": readonly_stateful_worker_count,
+        "prod_write_worker_count": prod_write_worker_count,
+        "has_real_prod_stateful": has_real_prod_stateful,
+        "high_risk_prod_ops": high_risk_prod_ops,
+        "user_corrections": user_corrections,
+        "rework_total": rework_total,
+        "rework_max": rework_max,
+        "pollution_level": pollution_level,
+        "health_level": str(health.get("health_level") or "HEALTHY"),
+        "context_usage_pct": context_usage_pct,
+        "all_workers_idle": all_workers_idle,
+        "natural_breakpoint": natural_breakpoint,
+        "avg_tokens_per_call_recent": health.get("avg_tokens_per_call_recent"),
+        "mixed_orchestrator": mixed_orchestrator,
+        "user_turns_total": int(health.get("user_turns_total") or total_turns),
+    }
+
+    verdict = MODEL_ADVICE_KEEP
+    recommended_model = ""
+    recommended_model_label = ""
+    short_label = ""
+    reasons: List[str] = []
+    advice_text = "目前近 6 轮任务强度与当前控制台模型基本匹配，暂时维持现状即可。"
+
+    if total_turns < MODEL_ADVICE_MIN_TURNS or human_turns < MODEL_ADVICE_MIN_HUMAN_TURNS:
+        verdict = MODEL_ADVICE_INSUFFICIENT
+        reasons.append(f"有效轮次仅 {total_turns} 轮（不满 {MODEL_ADVICE_MIN_TURNS} 轮），样本暂不足")
+        advice_text = "当前对话轮次还不多，样本不足以给出升降级建议，先维持当前模型即可。"
+    elif model_family == "neon":
+        if (
+            routine_ratio >= 0.65
+            and peak_concurrency <= 2
+            and user_corrections == 0
+            and rework_max < 2
+            and not high_risk_prod_ops
+            and pollution_level != "HIGH"
+        ):
+            verdict = MODEL_ADVICE_DOWNGRADE_HELIUM
+            recommended_model = "helium-high"
+            recommended_model_label = "Gemini Helium (High)"
+            short_label = "试降Helium"
+            reasons.append(f"近 {window_size} 轮常规调度/验收占 {round(routine_ratio * 100)}%")
+            reasons.append(f"近期并发峰值 {peak_concurrency} 路，无纠偏/多轮返工或高危写运维冲突")
+            if readonly_stateful_worker_count > 0:
+                reasons.append("仅涉及只读例行排查，不锁死降级")
+            advice_text = (
+                f"近 {window_size} 轮主要在平稳派单和例行验收（并发最多 {peak_concurrency} 路，无纠偏和高危变更冲突），"
+                "可以考虑切到 Helium 省额度；后续负载变重或出现纠偏再换回 Neon。"
+            )
+        else:
+            verdict = MODEL_ADVICE_KEEP
+            if peak_concurrency >= 3:
+                reasons.append(f"近期并行员工峰值达 {peak_concurrency} 路")
+            if high_risk_prod_ops:
+                reasons.append(f"存在高危多线写运维（{', '.join(t for t in real_stateful_tags if t in PROD_STATEFUL_TOOL_TAGS)}）")
+            if routine_ratio < 0.65:
+                reasons.append(f"近 {window_size} 轮常规占比仅 {round(routine_ratio * 100)}%")
+            if user_corrections > 0 or rework_max >= 2 or pollution_level == "HIGH":
+                reasons.append(f"近期有纠偏/返工波动（纠偏 {user_corrections} 次、单任务最高返工 {rework_max} 轮）")
+            if not reasons:
+                reasons.append("当前负荷适中，建议维持 Neon")
+            advice_text = "近 6 轮存在多路并行、复杂拍板或高危线上变更风险，建议继续留在 Neon 稳住质量。"
+    elif model_family == "helium":
+        upgrade_reasons: List[str] = []
+        if complex_ratio >= 0.45:
+            upgrade_reasons.append(f"近 {window_size} 轮复杂决策占 {round(complex_ratio * 100)}%")
+        if peak_concurrency >= 3:
+            upgrade_reasons.append(f"近期并行员工峰值达 {peak_concurrency} 路")
+        if user_corrections >= 2:
+            upgrade_reasons.append(f"近 {window_size} 轮出现 {user_corrections} 次纠偏")
+        if rework_max >= 2:
+            upgrade_reasons.append(f"存在单任务返工 {rework_max} 轮")
+        if high_risk_prod_ops:
+            upgrade_reasons.append(f"高危多线写运维伴随波动（{', '.join(t for t in real_stateful_tags if t in PROD_STATEFUL_TOOL_TAGS)}）")
+        if pollution_level == "HIGH":
+            upgrade_reasons.append("近期上下文报错污染偏高")
+
+        if upgrade_reasons:
+            verdict = MODEL_ADVICE_UPGRADE_NEON
+            recommended_model = "neon-high"
+            recommended_model_label = "Gemini Neon (High)"
+            short_label = "建议升Neon"
+            reasons.extend(upgrade_reasons)
+            advice_text = (
+                "最近几轮任务复杂度、并行路数或质量风险明显上升（"
+                + "、".join(upgrade_reasons[:2])
+                + "），建议立刻新开置顶控制台切回 Neon 稳住拆单与验收质量。"
+            )
+        else:
+            verdict = MODEL_ADVICE_KEEP
+            reasons.append(f"近 {window_size} 轮常规调度为主，当前 Helium 表现平稳")
+            advice_text = "近 6 轮以例行调度与验收为主、风险可控，继续用 Helium 既省额度又够用。"
+    else:
+        verdict = MODEL_ADVICE_KEEP
+        reasons.append(f"当前模型为 {model_label}，暂维持现状")
+        advice_text = f"当前控制台使用 {model_label}，暂未发现需要切换的明确信号。"
+
+    # 拒绝后冷却 6 轮防唠叨（升级告警永远不被降级冷却屏蔽）
+    suppressed_by_cooldown = False
+    cooldown_remaining_turns = 0
+    dismissed_turn_raw = comp.get("model_advice_dismissed_turn")
+    current_turn_cursor = int(health.get("user_turns_total") or total_turns)
+    if (
+        isinstance(dismissed_turn_raw, int)
+        and verdict == MODEL_ADVICE_DOWNGRADE_HELIUM
+    ):
+        elapsed = current_turn_cursor - dismissed_turn_raw
+        if 0 <= elapsed < MODEL_ADVICE_COOLDOWN_TURNS:
+            suppressed_by_cooldown = True
+            cooldown_remaining_turns = MODEL_ADVICE_COOLDOWN_TURNS - elapsed
+
+    return {
+        "company_id": str(comp.get("company_id") or ""),
+        "name": str(comp.get("name") or comp.get("company_id") or ""),
+        "verdict": verdict,
+        "current_model": latest_model,
+        "current_model_family": model_family,
+        "current_model_label": model_label,
+        "recommended_model": recommended_model,
+        "recommended_model_label": recommended_model_label,
+        "short_label": short_label,
+        "natural_breakpoint": natural_breakpoint,
+        "suppressed_by_cooldown": suppressed_by_cooldown,
+        "cooldown_remaining_turns": cooldown_remaining_turns,
+        "reasons": reasons,
+        "advice_text": advice_text,
+        "metrics": metrics,
+    }
 
 
 def analyze_context_health(
@@ -1133,6 +1748,21 @@ def analyze_console_evolve(
         evo_state["last_reviewed_at"] = now_iso()
         _save_evolve_state(app_data_dir, evo_state)
 
+    model_advices: List[Dict[str, Any]] = []
+    for comp_id, comp in (st.get("companies") or {}).items():
+        if not isinstance(comp, dict):
+            continue
+        comp_copy = dict(comp)
+        comp_copy.setdefault("company_id", comp_id)
+        model_advices.append(
+            recommend_console_model(
+                comp_copy,
+                brain_root=brain_root,
+                app_data_dir=app_data_dir,
+                profile=profile,
+            )
+        )
+
     return {
         "ok": True,
         "read_only": not mark_reviewed,
@@ -1144,5 +1774,6 @@ def analyze_console_evolve(
         "skipped_reviewed_count": skipped_reviewed,
         "signal_counts": {k: len(v) for k, v in signals.items()},
         "signals": {k: v[:10] for k, v in signals.items()},
+        "model_advices": model_advices,
         "evolve_state_path": get_evolve_state_path(app_data_dir),
     }

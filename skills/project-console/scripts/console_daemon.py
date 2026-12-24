@@ -19,6 +19,7 @@ import console_core as core  # noqa: E402
 
 
 MAX_CONSECUTIVE_RPC_FAILURES = 5
+DEFAULT_DEBOUNCE_SECONDS = 45
 FATAL_RPC_ERROR_MARKERS = (
     "http 401",
     "http 403",
@@ -94,6 +95,7 @@ def run_poll_cycle(
     company_id: str,
     check_ceo_health: bool = False,
     stall_minutes: int = 5,
+    debounce_seconds: int = DEFAULT_DEBOUNCE_SECONDS,
     brain_root: Optional[str] = None,
     app_data_dir: Optional[str] = None,
     now_ts: Optional[float] = None,
@@ -416,11 +418,13 @@ def run_poll_cycle(
         cur_pending: List[Dict[str, Any]] = list(comp.get("pending_events") or [])
         cur_keys = {_event_dedup_key(e) for e in cur_pending}
         added = 0
+        enqueue_ts = core.now_iso()
         for ev in new_events_to_add:
             key = _event_dedup_key(ev)
             if key in cur_keys:
                 continue
             cur_keys.add(key)
+            ev.setdefault("enqueued_at", enqueue_ts)
             cur_pending.append(ev)
             added += 1
         comp["pending_events"] = cur_pending
@@ -445,64 +449,82 @@ def run_poll_cycle(
     # 锁外投递战报（透传双模型配置，失败/缺失则降级纯文本并记告警日志）
     delivered = False
     delivery_deferred = False
+    debounce_deferred = False
     delivery_error = ""
     pending_count_after = len(events_to_send)
 
     if events_to_send and ceo_conv_id:
-        ceo_rpc = core.fetch_conversation_state(ceo_conv_id)
-        rpc_calls_made += 1
-        ceo_rpc_err = str(ceo_rpc.get("error") or "") if isinstance(ceo_rpc, dict) else ""
-        if _is_fatal_rpc_error(ceo_rpc_err):
-            rpc_fatal_errors.append(ceo_rpc_err)
-        ceo_run_state = core.extract_run_state(ceo_rpc)
-        if ceo_run_state == "RUN_STATE_IDLE":
-            custom_agent_spec = None
-            cascade_config = None
-            try:
-                ceo_t_path = core.find_transcript_path(eff_brain, ceo_conv_id)
-                ceo_evs, _ = core.load_transcript(ceo_t_path)
-                src_cfg = core.extract_source_execution_config(ceo_conv_id, ceo_evs)
-                custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
-                if custom_agent_spec is None and cascade_config is None:
-                    _append_log(log_path, f"战报投递告警：未能从控制台 {ceo_conv_id} 提取到有效模型配置，将降级纯文本发送。")
-            except Exception as exc:
-                _append_log(log_path, f"战报投递告警：提取控制台模型配置异常 ({type(exc).__name__}: {exc})，将降级纯文本发送。")
+        # 完工合并冷却窗口：仅当全部为普通 WORKER_DONE、仍有其他 working 员工、且未超冷却窗口时暂缓一次
+        all_routine_done = all(str(ev.get("type") or "") == "WORKER_DONE" for ev in events_to_send)
+        eff_debounce = max(0, int(debounce_seconds))
+        if eff_debounce > 0 and all_routine_done and working_count > 0:
+            oldest_ts: Optional[float] = None
+            for ev in events_to_send:
+                ts_str = str(ev.get("enqueued_at") or ev.get("created_at") or "").strip()
+                dt = core.parse_iso_datetime(ts_str)
+                if dt is not None:
+                    ev_ts = dt.timestamp()
+                    if oldest_ts is None or ev_ts < oldest_ts:
+                        oldest_ts = ev_ts
+            if oldest_ts is not None and (now_epoch_val - oldest_ts) < eff_debounce:
+                delivery_deferred = True
+                debounce_deferred = True
+
+        if not debounce_deferred:
+            ceo_rpc = core.fetch_conversation_state(ceo_conv_id)
+            rpc_calls_made += 1
+            ceo_rpc_err = str(ceo_rpc.get("error") or "") if isinstance(ceo_rpc, dict) else ""
+            if _is_fatal_rpc_error(ceo_rpc_err):
+                rpc_fatal_errors.append(ceo_rpc_err)
+            ceo_run_state = core.extract_run_state(ceo_rpc)
+            if ceo_run_state == "RUN_STATE_IDLE":
                 custom_agent_spec = None
                 cascade_config = None
+                try:
+                    ceo_t_path = core.find_transcript_path(eff_brain, ceo_conv_id)
+                    ceo_evs, _ = core.load_transcript(ceo_t_path)
+                    src_cfg = core.extract_source_execution_config(ceo_conv_id, ceo_evs)
+                    custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+                    if custom_agent_spec is None and cascade_config is None:
+                        _append_log(log_path, f"战报投递告警：未能从控制台 {ceo_conv_id} 提取到有效模型配置，将降级纯文本发送。")
+                except Exception as exc:
+                    _append_log(log_path, f"战报投递告警：提取控制台模型配置异常 ({type(exc).__name__}: {exc})，将降级纯文本发送。")
+                    custom_agent_spec = None
+                    cascade_config = None
 
-            msg_text = format_digest_message(company_name, cid, events_to_send)
-            send_res = core.send_message_to_conversation(
-                ceo_conv_id,
-                msg_text,
-                custom_agent_spec=custom_agent_spec,
-                cascade_config=cascade_config,
-            )
-            if send_res.get("ok"):
-                delivered = True
-                sent_fps = {_event_fingerprint(e) for e in events_to_send}
-                sent_count = len(events_to_send)
+                msg_text = format_digest_message(company_name, cid, events_to_send)
+                send_res = core.send_message_to_conversation(
+                    ceo_conv_id,
+                    msg_text,
+                    custom_agent_spec=custom_agent_spec,
+                    cascade_config=cascade_config,
+                )
+                if send_res.get("ok"):
+                    delivered = True
+                    sent_fps = {_event_fingerprint(e) for e in events_to_send}
+                    sent_count = len(events_to_send)
 
-                # 锁内事务 2：按事件指纹精准移除已发条目，保留投递期间并发新增的事件
-                def _prune_sent(st: Dict[str, Any]) -> int:
-                    comp = (st.get("companies") or {}).get(cid)
-                    if not isinstance(comp, dict):
-                        return 0
-                    cur_pending = list(comp.get("pending_events") or [])
-                    remaining = [e for e in cur_pending if _event_fingerprint(e) not in sent_fps]
-                    comp["pending_events"] = remaining
-                    comp["last_digest_sent_at"] = core.now_iso()
-                    comp["last_digest_count"] = sent_count
-                    comp["daemon_last_heartbeat_at"] = core.now_iso()
-                    return len(remaining)
+                    # 锁内事务 2：按事件指纹精准移除已发条目，保留投递期间并发新增的事件
+                    def _prune_sent(st: Dict[str, Any]) -> int:
+                        comp = (st.get("companies") or {}).get(cid)
+                        if not isinstance(comp, dict):
+                            return 0
+                        cur_pending = list(comp.get("pending_events") or [])
+                        remaining = [e for e in cur_pending if _event_fingerprint(e) not in sent_fps]
+                        comp["pending_events"] = remaining
+                        comp["last_digest_sent_at"] = core.now_iso()
+                        comp["last_digest_count"] = sent_count
+                        comp["daemon_last_heartbeat_at"] = core.now_iso()
+                        return len(remaining)
 
-                _, pending_count_after = core.update_state(state_dir, _prune_sent)
+                    _, pending_count_after = core.update_state(state_dir, _prune_sent)
+                else:
+                    delivery_error = str(send_res.get("error") or "send failed")
+                    if _is_fatal_rpc_error(delivery_error):
+                        rpc_fatal_errors.append(delivery_error)
+                    _append_log(log_path, f"战报投递失败：{delivery_error}")
             else:
-                delivery_error = str(send_res.get("error") or "send failed")
-                if _is_fatal_rpc_error(delivery_error):
-                    rpc_fatal_errors.append(delivery_error)
-                _append_log(log_path, f"战报投递失败：{delivery_error}")
-        else:
-            delivery_deferred = True
+                delivery_deferred = True
 
     rpc_fatal_error = ""
     if rpc_fatal_errors and (rpc_calls_made == 0 or len(rpc_fatal_errors) >= rpc_calls_made):
@@ -519,6 +541,7 @@ def run_poll_cycle(
         "pending_count": pending_count_after,
         "delivered": delivered,
         "delivery_deferred": delivery_deferred,
+        "debounce_deferred": debounce_deferred,
         "delivery_error": delivery_error,
         "rpc_fatal_error": rpc_fatal_error,
     }
@@ -549,6 +572,7 @@ def main() -> int:
     parser.add_argument("--interval", type=int, default=15, help="轮询间隔秒数（默认 15）")
     parser.add_argument("--idle-exit-minutes", type=int, default=30, help="全员空闲后自动退出分钟数（默认 30）")
     parser.add_argument("--stall-minutes", type=int, default=5, help="停滞阻塞阈值分钟数（默认 5）")
+    parser.add_argument("--debounce-seconds", type=int, default=DEFAULT_DEBOUNCE_SECONDS, help="多路完工合并冷却窗口秒数（默认 45，设为 0 关闭）")
     parser.add_argument("--once", action="store_true", help="仅执行一轮巡检后退出")
     args = parser.parse_args()
 
@@ -563,6 +587,7 @@ def main() -> int:
             company_id=company_id,
             check_ceo_health=True,
             stall_minutes=args.stall_minutes,
+            debounce_seconds=args.debounce_seconds,
         )
         print(res)
         return 0 if res.get("ok") else 1
@@ -595,6 +620,7 @@ def main() -> int:
                     company_id=company_id,
                     check_ceo_health=(cycle == 1 or cycle % 5 == 0),
                     stall_minutes=args.stall_minutes,
+                    debounce_seconds=args.debounce_seconds,
                 )
                 if not res.get("ok"):
                     _append_log(log_path, f"巡检返回异常: {res.get('error')}")
