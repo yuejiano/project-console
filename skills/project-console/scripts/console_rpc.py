@@ -568,14 +568,26 @@ def sync_console_activity_badge(
                     "title": "",
                 }
 
-            # 签名无变化且非脏缓存：0 RPC、0 刷盘
+            # 签名无变化、尾标格式未升级且非脏缓存：0 RPC、0 刷盘
+            cached_title = str(cache.get("title") or "").strip() if cache is not None else ""
+            cached_base = (
+                strip_console_activity_badge(str(cache.get("base_title") or cached_title)).strip()
+                if cache is not None
+                else ""
+            )
+            expected_cached_title = (
+                format_console_activity_title(cached_base, working_count, blocked_count)
+                if cached_base
+                else cached_title
+            )
             if (
                 cache_matches_ceo
                 and not cache_is_dirty
                 and cache is not None
                 and cache.get("working_count") == working_count
                 and cache.get("blocked_count") == blocked_count
-                and str(cache.get("title") or "").strip()
+                and cached_title
+                and cached_title == expected_cached_title
             ):
                 return {
                     "ok": True,
@@ -584,7 +596,7 @@ def sync_console_activity_badge(
                     "reason": "unchanged",
                     "working_count": working_count,
                     "blocked_count": blocked_count,
-                    "title": str(cache.get("title") or ""),
+                    "title": cached_title,
                 }
 
         live_raw_title = ""

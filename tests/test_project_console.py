@@ -299,7 +299,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
             self.assertEqual(rc_rot, 0)
             self.assertTrue(mock_arch.call_args_list[0].kwargs.get("archived"))
             self.assertEqual(mock_arch.call_args_list[-1].args, ("ceo-conv-1",))
-            self.assertEqual(mock_arch.call_args_list[-1].kwargs.get("title"), "[项目控制台] TestCo #1 · ⏳1")
+            self.assertEqual(mock_arch.call_args_list[-1].kwargs.get("title"), "[项目控制台] TestCo #1 · 👥1")
 
         with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
              mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-conv-2", "via": "StartCascade"}) as mock_create_ceo, \
@@ -5233,23 +5233,39 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(core.strip_console_activity_badge(""), "")
         self.assertEqual(core.format_console_activity_title(base, 0, 0), base)
         self.assertEqual(core.format_console_activity_title(base, -1, 0), base)
-        self.assertEqual(core.format_console_activity_title(base, 1, 0), f"{base} · ⏳1")
-        self.assertEqual(core.format_console_activity_title(base, 0, 2), f"{base} · ⚠2")
-        self.assertEqual(core.format_console_activity_title(base, 3, 1), f"{base} · ⏳3 ⚠1")
+        self.assertEqual(core.format_console_activity_title(base, 1, 0), f"{base} · 👥1")
+        self.assertEqual(core.format_console_activity_title(base, 0, 2), f"{base} · 🔴2")
+        self.assertEqual(core.format_console_activity_title(base, 3, 1), f"{base} · 👥3 🔴1")
 
         # 幂等剥离（防叠罗汉）
-        stacked = f"{base} · ⏳1 · ⏳2 · ⚠1 · ⏳3 ⚠2"
+        stacked = f"{base} · 👥1 · 👥2 · 🔴1 · 👥3 🔴2"
         once = core.strip_console_activity_badge(stacked)
         twice = core.strip_console_activity_badge(once)
         self.assertEqual(once, base)
         self.assertEqual(twice, base)
         # 重复挂载也绝不叠罗汉
-        rebadged = core.format_console_activity_title(f"{base} · ⏳1 · ⚠2", 2, 0)
-        self.assertEqual(rebadged, f"{base} · ⏳2")
+        rebadged = core.format_console_activity_title(f"{base} · 👥1 · 🔴2", 2, 0)
+        self.assertEqual(rebadged, f"{base} · 👥2")
         # 保留标题中间的间隔号
         mid_dot = "[项目控制台] Demo · Lab #3"
-        self.assertEqual(core.strip_console_activity_badge(f"{mid_dot} · ⏳1 ⚠2"), mid_dot)
+        self.assertEqual(core.strip_console_activity_badge(f"{mid_dot} · 👥1 🔴2"), mid_dot)
         # 标准标题与已交班标题绝不带尾标
+        self.assertEqual(core.format_console_title("DemoApp · 👥2", 4), "[项目控制台] DemoApp #4")
+        self.assertEqual(core.format_handed_off_title("DemoApp · 🔴1", 3), "[已交班] DemoApp #3")
+
+        # 兼容剥离历史旧尾标并平滑切换为新图标或纯净标题
+        self.assertEqual(core.strip_console_activity_badge(f"{base} · ⏳1"), base)
+        self.assertEqual(core.strip_console_activity_badge(f"{base} · ⚠1"), base)
+        self.assertEqual(core.strip_console_activity_badge(f"{base} · ⏳2 ⚠1"), base)
+        self.assertEqual(core.format_console_activity_title(f"{base} · ⏳1", 0, 0), base)
+        self.assertEqual(core.format_console_activity_title(f"{base} · ⚠1", 0, 0), base)
+        self.assertEqual(core.format_console_activity_title(f"{base} · ⏳2 ⚠1", 0, 0), base)
+        self.assertEqual(core.format_console_activity_title(f"{base} · ⏳1", 2, 0), f"{base} · 👥2")
+        self.assertEqual(core.format_console_activity_title(f"{base} · ⚠1", 0, 3), f"{base} · 🔴3")
+        self.assertEqual(core.format_console_activity_title(f"{base} · ⏳2 ⚠1", 1, 2), f"{base} · 👥1 🔴2")
+        # 新旧混叠同样幂等剥离
+        mixed_stacked = f"{base} · ⏳1 · 👥2 · ⚠1 · 🔴1 · ⏳2 ⚠1 · 👥3 🔴2"
+        self.assertEqual(core.strip_console_activity_badge(mixed_stacked), base)
         self.assertEqual(core.format_console_title("DemoApp · ⏳2", 4), "[项目控制台] DemoApp #4")
         self.assertEqual(core.format_handed_off_title("DemoApp · ⚠1", 3), "[已交班] DemoApp #3")
 
@@ -5318,10 +5334,10 @@ class TestProjectConsolePlugin(unittest.TestCase):
             core.update_state(self.state_dir, _mut)
 
         transitions = [
-            ({"w1": "working"}, f"{custom_base} · ⏳1"),
-            ({"w1": "working", "w2": "working"}, f"{custom_base} · ⏳2"),
-            ({"w1": "working", "w2": "blocked"}, f"{custom_base} · ⏳1 ⚠1"),
-            ({"w1": "review", "w2": "blocked"}, f"{custom_base} · ⚠1"),
+            ({"w1": "working"}, f"{custom_base} · 👥1"),
+            ({"w1": "working", "w2": "working"}, f"{custom_base} · 👥2"),
+            ({"w1": "working", "w2": "blocked"}, f"{custom_base} · 👥1 🔴1"),
+            ({"w1": "review", "w2": "blocked"}, f"{custom_base} · 🔴1"),
             ({"w1": "idle", "w2": "idle"}, custom_base),
         ]
         for idx, (status_map, expected_title) in enumerate(transitions):
@@ -5366,8 +5382,32 @@ class TestProjectConsolePlugin(unittest.TestCase):
              mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_fb:
             r_fb = core.sync_console_activity_badge(self.state_dir, "badge-co")
         self.assertTrue(r_fb["ok"])
-        self.assertEqual(r_fb["title"], "[项目控制台] DemoApp #1 · ⏳1")
-        m_fb.assert_called_once_with("ceo-badge-1", title="[项目控制台] DemoApp #1 · ⏳1")
+        self.assertEqual(r_fb["title"], "[项目控制台] DemoApp #1 · 👥1")
+        m_fb.assert_called_once_with("ceo-badge-1", title="[项目控制台] DemoApp #1 · 👥1")
+
+        # 服务端残留旧尾标且缓存持有旧图标时，自动剥离旧尾标并平滑切换为新图标
+        def _seed_legacy_cache_and_work(s: dict) -> None:
+            c = s["companies"]["badge-co"]
+            c["workers"] = {"w1": {"worker_id": "w1", "status": "working"}}
+            c["activity_badge_state"] = {
+                "ceo_conversation_id": "ceo-badge-1",
+                "working_count": 1,
+                "blocked_count": 0,
+                "base_title": "[项目控制台] DemoApp #1",
+                "title": "[项目控制台] DemoApp #1 · ⏳1",
+                "dirty": False,
+            }
+
+        core.update_state(self.state_dir, _seed_legacy_cache_and_work)
+        legacy_conv = {"conversation": {"id": "ceo-badge-1", "annotations": {"title": "[项目控制台] DemoApp #1 · ⏳1"}}}
+        with mock.patch.object(core, "fetch_conversation_state", return_value=legacy_conv), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_mig:
+            r_mig = core.sync_console_activity_badge(self.state_dir, "badge-co")
+        self.assertTrue(r_mig["ok"])
+        self.assertTrue(r_mig["changed"])
+        self.assertEqual(r_mig["title"], "[项目控制台] DemoApp #1 · 👥1")
+        m_mig.assert_called_once_with("ceo-badge-1", title="[项目控制台] DemoApp #1 · 👥1")
 
     def test_sync_console_activity_badge_unread_guard_and_error_degrade(self) -> None:
         st = core.empty_state()
@@ -5466,7 +5506,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
             ))
         self.assertEqual(rc_init, 0)
 
-        # 1) hire 0 延迟挂标 · ⏳1
+        # 1) hire 0 延迟挂标 · 👥1
         with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
              mock.patch.object(core, "extract_source_execution_config", return_value={}), \
              mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-lc-1", "via": "StartCascade"}), \
@@ -5479,7 +5519,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 prompt="开工", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
             ))
         self.assertEqual(rc_hire, 0)
-        m_hire_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1 · ⏳1")
+        m_hire_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1 · 👥1")
 
         # 1b) hire 时挂标 RPC 抛异常也绝不阻断主命令返回 0
         with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
@@ -5522,7 +5562,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertTrue(poll_res["title_badge_changed"])
         m_d_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1")
 
-        # 3) dispatch 0 延迟重新挂标 · ⏳1；audit --accept 0 延迟还原纯净标题
+        # 3) dispatch 0 延迟重新挂标 · 👥1；audit --accept 0 延迟还原纯净标题
         with mock.patch.object(core, "extract_source_execution_config", return_value={}), \
              mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}), \
              mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
@@ -5532,7 +5572,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 prompt="继续", prompt_file=None, rework=False, force=True, json=True,
             ))
         self.assertEqual(rc_disp, 0)
-        m_disp_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1 · ⏳1")
+        m_disp_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1 · 👥1")
 
         with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"id": "w-lc-1", "state": {"runState": "RUN_STATE_IDLE"}}}), \
              mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
@@ -5552,7 +5592,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
              mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}):
             rc_hc = ctl.cmd_handoff_ceo(Namespace(
                 state_dir="", company_id="lc-co", summary="交班纯净标题", summary_file=None,
-                title="[自定义] LifeCo #2 · ⏳3 ⚠1", allow_custom_title=True, model=None,
+                title="[自定义] LifeCo #2 · 👥3 🔴1", allow_custom_title=True, model=None,
                 apply_advice=False, archive_old=True, dry_run=False, json=True,
             ))
         self.assertEqual(rc_hc, 0)
@@ -5569,7 +5609,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
              mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_arch_upd:
             rc_sync_first = core.sync_console_activity_badge(self.state_dir, "lc-co")
             self.assertTrue(rc_sync_first["ok"])
-            self.assertEqual(rc_sync_first["title"], "[自定义] LifeCo #2 · ⏳1")
+            self.assertEqual(rc_sync_first["title"], "[自定义] LifeCo #2 · 👥1")
             m_arch_upd.reset_mock()
             rc_arch = ctl.cmd_archive_worker(Namespace(
                 state_dir="", company_id="lc-co", worker_id="dev1", json=True,
@@ -5606,7 +5646,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 }
             return {"conversation": {"id": cid, "annotations": {"title": server_state["title"]}}}
 
-        # 1) working=1 时服务端实际挂上了 · ⏳1，但客户端 RPC 返回 timeout error -> 必须标脏缓存
+        # 1) working=1 时服务端实际挂上了 · 👥1，但客户端 RPC 返回 timeout error -> 必须标脏缓存
         def _timeout_but_applied(cid: str, title: str = ""):
             server_state["title"] = title
             return {"error": "TimeoutError: timed out"}
@@ -5617,7 +5657,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
             r_err = core.sync_console_activity_badge(self.state_dir, "sh-co")
         self.assertFalse(r_err["ok"])
         self.assertTrue(r_err["dirty"])
-        self.assertEqual(server_state["title"], f"{base} · ⏳1")
+        self.assertEqual(server_state["title"], f"{base} · 👥1")
         dirty_cache = core.load_state(self.state_dir)["companies"]["sh-co"]["activity_badge_state"]
         self.assertTrue(dirty_cache["dirty"])
         self.assertIsNone(dirty_cache["working_count"])
@@ -5640,7 +5680,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertFalse(healed_cache["dirty"])
         self.assertEqual(healed_cache["working_count"], 0)
 
-        # 3) force_restore_clean=True 绕过 (0, 0) 短路：服务端残余尾标立即还原；本已干净则 0 次改名 RPC
+        # 3) force_restore_clean=True 绕过 (0, 0) 短路：服务端残余尾标（兼容历史旧 ⏳）立即还原；本已干净则 0 次改名 RPC
         server_state["title"] = f"{base} · ⏳1"
         with mock.patch.object(core, "fetch_conversation_state", side_effect=_fake_fetch), \
              mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
@@ -5677,7 +5717,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
 
     def test_sync_console_activity_badge_concurrent_stale_snapshot_guard(self) -> None:
         base = "[项目控制台] RaceCo #1"
-        server_state = {"title": f"{base} · ⏳1"}
+        server_state = {"title": f"{base} · 👥1"}
         st = core.empty_state()
         st["active_company_id"] = "rc-co"
         st["companies"]["rc-co"] = {
@@ -5692,7 +5732,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 "working_count": 1,
                 "blocked_count": 0,
                 "base_title": base,
-                "title": f"{base} · ⏳1",
+                "title": f"{base} · 👥1",
                 "dirty": False,
             },
         }
@@ -5712,7 +5752,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertFalse(r_stale["changed"])
         self.assertIn("stale_before_rpc", r_stale["reason"])
         m_stale_upd.assert_not_called()
-        self.assertEqual(server_state["title"], f"{base} · ⏳1")
+        self.assertEqual(server_state["title"], f"{base} · 👥1")
 
         # 2) RPC 执行期间并发进程将 w1 置为 working=1 并写入新缓存 -> 第二道锁内复核拦截，绝不把缓存洗成 0
         core.update_state(self.state_dir, lambda s: s["companies"]["rc-co"]["workers"].clear())
@@ -5726,7 +5766,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
                     "working_count": 1,
                     "blocked_count": 0,
                     "base_title": base,
-                    "title": f"{base} · ⏳1",
+                    "title": f"{base} · 👥1",
                     "dirty": False,
                 }
             core.update_state(self.state_dir, _race)
@@ -5740,7 +5780,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertIn("stale_before_cache_commit", r_race["reason"])
         after_race_cache = core.load_state(self.state_dir)["companies"]["rc-co"]["activity_badge_state"]
         self.assertEqual(after_race_cache["working_count"], 1)
-        self.assertEqual(after_race_cache["title"], f"{base} · ⏳1")
+        self.assertEqual(after_race_cache["title"], f"{base} · 👥1")
 
         # 3) 守护 main() 退出进入 finally 瞬间并发进程已派新活 -> 绝不覆盖活跃标题或将缓存洗成 0
         core.update_state(self.state_dir, lambda s: s["companies"]["rc-co"]["workers"].clear())
@@ -5760,7 +5800,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
                         "working_count": 1,
                         "blocked_count": 0,
                         "base_title": base,
-                        "title": f"{base} · ⏳1",
+                        "title": f"{base} · 👥1",
                         "dirty": False,
                     }
                 core.update_state(self.state_dir, _bg_hire)
@@ -5775,7 +5815,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         m_daemon_exit_upd.assert_not_called()
         final_cache = orig_load_state(self.state_dir)["companies"]["rc-co"]["activity_badge_state"]
         self.assertEqual(final_cache["working_count"], 1)
-        self.assertEqual(final_cache["title"], f"{base} · ⏳1")
+        self.assertEqual(final_cache["title"], f"{base} · 👥1")
 
 
 if __name__ == "__main__":

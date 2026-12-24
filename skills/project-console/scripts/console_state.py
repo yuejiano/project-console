@@ -615,12 +615,12 @@ def release_worker_locks(company: Dict[str, Any], worker_id: str) -> List[str]:
 # ==============================================================================
 
 CONSOLE_ACTIVITY_BADGE_RE = re.compile(
-    r"(?:\s*·\s*(?:⏳\d+(?:\s+⚠\d+)?|⚠\d+))+\s*$"
+    r"(?:\s*·\s*(?:(?:👥|⏳)\d+(?:\s+(?:🔴|⚠)\d+)?|(?:🔴|⚠)\d+))+\s*$"
 )
 
 
 def strip_console_activity_badge(title: str) -> str:
-    """幂等剥离标题末尾由本功能生成的动态活动微标（防止重复挂载叠罗汉）。"""
+    """幂等剥离标题末尾由本功能生成的动态活动微标（兼容新旧图标，防止重复挂载叠罗汉）。"""
     raw = str(title or "")
     if not raw:
         return ""
@@ -654,10 +654,10 @@ def format_console_activity_title(
     if working <= 0 and blocked <= 0:
         return clean_base
     if working > 0 and blocked <= 0:
-        return f"{clean_base} · ⏳{working}"
+        return f"{clean_base} · 👥{working}"
     if working <= 0 and blocked > 0:
-        return f"{clean_base} · ⚠{blocked}"
-    return f"{clean_base} · ⏳{working} ⚠{blocked}"
+        return f"{clean_base} · 🔴{blocked}"
+    return f"{clean_base} · 👥{working} 🔴{blocked}"
 
 
 def count_console_activity_workers(company: Optional[Dict[str, Any]]) -> Tuple[int, int]:

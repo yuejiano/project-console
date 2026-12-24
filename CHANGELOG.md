@@ -5,7 +5,7 @@
 ## [Unreleased]
 
 ### Added
-- **标题尾部极简动态活动微标**：新增 `strip_console_activity_badge`、`format_console_activity_title`、`count_console_activity_workers` 与 `sync_console_activity_badge`，当非归档员工处于 `working` / `blocked` 时在控制台标题末尾挂载 ` · ⏳N` / ` · ⚠M` / ` · ⏳N ⚠M`，全员空闲自动还原纯净标题；状态签名跨进程缓存（无跳变 0 RPC 0 刷盘），派单/续派/轮岗/验收/归档 0 延迟触发，守护巡检与退出清理自动兜底；内置自适应未读蓝点防护（改名前已未读绝不误消，仅改名前已读且异常触发假蓝点时补消）与异常降级容错。
+- **标题尾部极简动态活动微标**：新增 `strip_console_activity_badge`、`format_console_activity_title`、`count_console_activity_workers` 与 `sync_console_activity_badge`，当非归档员工处于 `working` / `blocked` 时在控制台标题末尾挂载 ` · 👥N` / ` · 🔴M` / ` · 👥N 🔴M`，全员空闲自动还原纯净标题（兼容剥离历史旧 ` · ⏳N` / ` · ⚠M` 尾标）；状态签名跨进程缓存（无跳变 0 RPC 0 刷盘），派单/续派/轮岗/验收/归档 0 延迟触发，守护巡检与退出清理自动兜底；内置自适应未读蓝点防护（改名前已未读绝不误消，仅改名前已读且异常触发假蓝点时补消）与异常降级容错。
 - **开源分享精装**：重写面向外部用户与 Antigravity AI 一键自动安装的 `README.md`，补全全部 20 个 CLI 子命令速查、快速上手、隐私与模型定制说明及常见 FAQ。
 - **工程配套完善**：新增 `.gitattributes`（统一 LF 换行符）、`CHANGELOG.md` 与 GitHub Actions CI（`.github/workflows/ci.yml`，覆盖 `windows-latest` 与 `ubuntu-latest` Python 3.11 全量单元测试）。
 - **跨平台测试校验**：核查并确保单元测试在 Windows 与 POSIX（Ubuntu）环境下均兼容通过。
