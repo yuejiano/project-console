@@ -349,6 +349,11 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "ceo_conversation_id": ceo_conv_id,
                 "ceo_generation": ceo_gen,
                 "ceo_history": [],
+                "model_switch_count": 0,
+                "last_model_switch_at": "",
+                "last_model_switch_from": "",
+                "last_model_switch_to": "",
+                "last_model_switch_generation": None,
                 "constraints_path": constraints_path,
                 "write_locks": {},
                 "workers": {},
@@ -513,18 +518,17 @@ def cmd_board(args: argparse.Namespace) -> int:
         "workers": worker_summaries,
     }
 
-    show_advice_banner = (
-        not model_advice.get("suppressed_by_cooldown")
-        and bool(model_advice.get("short_label"))
-        and (
-            model_advice.get("verdict") == core.MODEL_ADVICE_UPGRADE_NEON
-            or (
-                model_advice.get("verdict") == core.MODEL_ADVICE_DOWNGRADE_HELIUM
-                and model_advice.get("natural_breakpoint")
-            )
-        )
+    show_advice_banner = bool(
+        model_advice.get("auto_eligible")
+        and model_advice.get("auto_action") in ("upgrade", "downgrade")
     )
-    advice_suffix = f" | 模型建议={model_advice['short_label']}" if show_advice_banner else ""
+    if show_advice_banner:
+        short_lbl = str(model_advice.get("short_label") or "").strip()
+        advice_suffix = f" | 自动切模就绪={model_advice['auto_action']}"
+        if short_lbl:
+            advice_suffix += f" | 模型建议={short_lbl}"
+    else:
+        advice_suffix = ""
     lines = [
         f"=== 看板：{comp.get('name')} (`{cid}`) ===",
         f"守护：{'运行中 pid=' + str(daemon['pid']) if daemon['running'] else '未运行'} | 待发战报：{len(comp.get('pending_events') or [])} | 校准：{'已加载' if profile else '未校准(500k)'}",
@@ -1599,6 +1603,19 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     new_model_id = "inherit"
     new_model_enum = str(src_cfg.get("plan_model") or "").strip()
     new_model_label = "沿用原控制台模型"
+    old_model_raw = str(
+        comp.get("ceo_model")
+        or comp.get("ceo_model_enum")
+        or src_cfg.get("plan_model")
+        or core.get_latest_planner_model(old_events)
+        or ""
+    ).strip()
+    old_model_enum = str(
+        comp.get("ceo_model_enum")
+        or src_cfg.get("plan_model")
+        or core.get_latest_planner_model(old_events)
+        or ""
+    ).strip()
 
     if cli_model_spec is not None and cli_model_spec.get("mode") == "single":
         new_model_id = str(cli_model_spec["model_id"])
@@ -1619,6 +1636,26 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             if fam_lbl and fam_lbl != "当前模型":
                 new_model_label = f"沿用原控制台模型（{fam_lbl}）"
 
+    model_switched = False
+    if cli_model_spec is not None and cli_model_spec.get("mode") == "single":
+        if not old_model_raw and not old_model_enum:
+            model_switched = True
+        else:
+            old_fam, _ = core.classify_model_family(old_model_raw or old_model_enum)
+            new_fam, _ = core.classify_model_family(new_model_id or new_model_enum)
+            same_enum = bool(
+                old_model_enum
+                and new_model_enum
+                and core._normalize_model_key(old_model_enum) == core._normalize_model_key(new_model_enum)
+            )
+            same_id = bool(
+                old_model_raw
+                and new_model_id
+                and core._normalize_model_key(old_model_raw) == core._normalize_model_key(new_model_id)
+            )
+            if not (same_enum or same_id or (old_fam != "unknown" and old_fam == new_fam and same_enum)):
+                model_switched = True
+
     create_res = core.create_conversation_and_send(
         workspace_uris=comp.get("workspace_uris") or [core.path_to_file_uri(str(comp.get("workspace_dir")))],
         project_id=str(comp.get("project_id") or ""),
@@ -1638,6 +1675,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
 
     new_ceo_id = create_res["new_conversation_id"]
     old_updated = False
+    old_marked_read = False
+    old_mark_read_result: Optional[Dict[str, Any]] = None
     if old_ceo_id:
         old_res = core.update_conversation_annotations(
             old_ceo_id,
@@ -1646,6 +1685,24 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             tags=["project-console", "console-retired", f"project:{cid}"],
         )
         old_updated = "error" not in old_res
+        # 自动消除旧 [已交班] 控制台窗口未读小蓝点（失败温和忽略不阻断交班）
+        old_last_mod = ""
+        try:
+            traj_res = core.fetch_all_trajectory_summaries()
+            if isinstance(traj_res, dict) and traj_res.get("ok"):
+                cand_sum = (traj_res.get("summaries") or {}).get(old_ceo_id)
+                if isinstance(cand_sum, dict):
+                    old_last_mod = str(cand_sum.get("lastModifiedTime") or "").strip()
+        except Exception:
+            old_last_mod = ""
+        try:
+            old_mark_read_result = core.mark_conversation_read(
+                old_ceo_id,
+                last_modified_time=old_last_mod,
+            )
+            old_marked_read = bool(isinstance(old_mark_read_result, dict) and old_mark_read_result.get("ok"))
+        except Exception as exc:
+            old_mark_read_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     now_str = core.now_iso()
 
@@ -1653,11 +1710,17 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         c_obj = (st.get("companies") or {}).get(cid)
         if not isinstance(c_obj, dict):
             raise core.CompanyNotFoundError(f"项目不存在: {cid}")
-        c_obj.setdefault("ceo_history", []).append({
+        hist_entry: Dict[str, Any] = {
             "generation": old_gen,
             "conversation_id": old_ceo_id,
             "handed_off_at": now_str,
-        })
+        }
+        if model_switched:
+            hist_entry["model_switched"] = True
+            hist_entry["switched_from"] = old_model_raw or old_model_enum
+            hist_entry["switched_to"] = new_model_id
+            hist_entry["switched_at"] = now_str
+        c_obj.setdefault("ceo_history", []).append(hist_entry)
         c_obj["ceo_conversation_id"] = new_ceo_id
         c_obj["ceo_generation"] = new_gen
         c_obj["ceo_watermark_warned_conv_id"] = ""
@@ -1665,6 +1728,12 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         if cli_model_spec is not None and cli_model_spec.get("mode") == "single":
             c_obj["ceo_model"] = new_model_id
             c_obj["ceo_model_enum"] = new_model_enum
+        if model_switched:
+            c_obj["last_model_switch_at"] = now_str
+            c_obj["last_model_switch_from"] = old_model_raw or old_model_enum
+            c_obj["last_model_switch_to"] = new_model_id
+            c_obj["last_model_switch_generation"] = new_gen
+            c_obj["model_switch_count"] = int(c_obj.get("model_switch_count") or 0) + 1
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_handoff)
@@ -1681,23 +1750,133 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "new_model": new_model_id,
         "new_model_enum": new_model_enum,
         "new_model_label": new_model_label,
+        "model_switched": model_switched,
         "plan_execute": plan_execute,
         "old_unpinned_and_renamed": old_updated,
+        "old_marked_read": old_marked_read,
         "warnings": all_warnings,
     }
+    if old_mark_read_result is not None:
+        out["old_mark_read_result"] = old_mark_read_result
     if advice_used is not None:
         out["advice_verdict"] = advice_used.get("verdict")
         out["recommended_model_applied"] = bool(cli_model_spec is not None)
+    old_read_note = "，并已消除未读小蓝点" if old_marked_read else ""
     lines = [
         "项目控制台已完成自动置顶交班！",
         f"- 新项目控制台（已置顶）：{new_title} (`{new_ceo_id}`)",
         f"- 新控制台模型：{new_model_label}",
-        f"- 旧项目控制台已取消置顶并改名为 `[已交班] {comp_name} #{old_gen}`",
+        f"- 旧项目控制台已取消置顶并改名为 `[已交班] {comp_name} #{old_gen}`{old_read_note}",
         "- 后台守护进程将在下一轮自动改向新项目控制台投递战报。",
         "- 请点击左侧列表顶部置顶的新项目控制台窗口继续指挥。",
     ]
     _print_output(out, args.json, lines)
     return 0
+
+
+def _build_auto_switch_summary(comp: Dict[str, Any], cid: str, advice: Dict[str, Any]) -> str:
+    """当 auto-switch 未显式传 --summary/--summary-file 时，自动合成精简高保真交班摘要。"""
+    action = str(advice.get("auto_action") or "none")
+    action_desc = "自动升级至更高配模型以稳住质量" if action == "upgrade" else "自动降级至更省额模型并清理历史包袱"
+    rec_label = str(advice.get("recommended_model_label") or advice.get("recommended_model") or "推荐模型")
+    reason = str(advice.get("roi_gate_reason") or advice.get("advice_text") or "").strip()
+    workers = comp.get("workers") if isinstance(comp.get("workers"), dict) else {}
+    active_items: List[str] = []
+    for wid, w in workers.items():
+        if not isinstance(w, dict) or w.get("status") == "archived":
+            continue
+        active_items.append(
+            f"- `{wid}`（{w.get('display_role') or w.get('role') or wid}，状态={w.get('status')}，"
+            f"模式={w.get('mode')}，任务={w.get('task_title') or '无'}）"
+        )
+    worker_block = "\n".join(active_items) if active_items else "- 当前无活跃在途员工"
+    return "\n".join([
+        f"### 自动智能切模交班（{action_desc} -> {rec_label}）",
+        f"- 触发依据：{reason}",
+        f"- 主项目目录：`{comp.get('workspace_dir')}`",
+        f"- 全局红线账本：`{comp.get('constraints_path')}`（已自动继承，请勿丢失约束）",
+        "",
+        "### 当前员工概况",
+        worker_block,
+    ])
+
+
+def cmd_auto_switch(args: argparse.Namespace) -> int:
+    state_dir = core.get_state_dir(args.state_dir or None)
+    _, cid, comp = _ensure_company(state_dir, args.company_id)
+    if not comp:
+        _print_output({"ok": False, "error": "未找到活跃项目，请先运行 init"}, args.json)
+        return 1
+
+    brain_root = core.get_brain_root()
+    app_data = core.get_app_data_dir()
+    profile = core.load_profile(app_data)
+    comp_copy = dict(comp)
+    comp_copy.setdefault("company_id", cid)
+    advice = core.recommend_console_model(
+        comp_copy,
+        brain_root=brain_root,
+        app_data_dir=app_data,
+        profile=profile,
+    )
+
+    auto_eligible = bool(advice.get("auto_eligible"))
+    auto_action = str(advice.get("auto_action") or "none")
+    roi_reason = str(advice.get("roi_gate_reason") or "")
+    if not auto_eligible or auto_action not in ("upgrade", "downgrade"):
+        out_stay = {
+            "ok": True,
+            "company_id": cid,
+            "switched": False,
+            "auto_switch_enabled": bool(advice.get("auto_switch_enabled", True)),
+            "auto_eligible": False,
+            "auto_action": "none",
+            "cooldown_active": bool(advice.get("cooldown_active")),
+            "reason": roi_reason or "当前未满足自动切模条件，维持当前模型",
+            "current_model_label": advice.get("current_model_label", ""),
+        }
+        _print_output(
+            out_stay,
+            args.json,
+            [f"维持当前模型（{advice.get('current_model_label') or '当前模型'}）：{out_stay['reason']}"],
+        )
+        return 0
+
+    custom_summary = _read_text_arg(getattr(args, "summary", None), getattr(args, "summary_file", None), "交班摘要")
+    eff_summary = custom_summary.strip() or _build_auto_switch_summary(comp, cid, advice)
+    eff_title = str(getattr(args, "title", "") or "").strip()
+
+    handoff_args = argparse.Namespace(
+        state_dir=args.state_dir,
+        company_id=cid,
+        summary=eff_summary,
+        summary_file=None,
+        title=eff_title,
+        model="recommended",
+        apply_advice=True,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        json=bool(getattr(args, "json", False)),
+    )
+    if getattr(args, "dry_run", False):
+        dry_out = {
+            "ok": True,
+            "company_id": cid,
+            "dry_run": True,
+            "switched": False,
+            "auto_eligible": True,
+            "auto_action": auto_action,
+            "recommended_model": advice.get("recommended_model") or "",
+            "recommended_model_label": advice.get("recommended_model_label") or "",
+            "reason": roi_reason,
+            "summary_preview": eff_summary,
+        }
+        _print_output(
+            dry_out,
+            args.json,
+            [f"[演练] 自动切模就绪（{auto_action} -> {advice.get('recommended_model_label')}）：{roi_reason}"],
+        )
+        return 0
+    return cmd_handoff_ceo(handoff_args)
 
 
 def cmd_model_advice(args: argparse.Namespace) -> int:
@@ -1768,6 +1947,12 @@ def cmd_model_advice(args: argparse.Namespace) -> int:
             f"近期并发峰值 {m['peak_concurrency']} 路{cd_note}"
         )
         lines.append(f"  建议：{adv['advice_text']}")
+        auto_status_txt = (
+            f"就绪（{adv['auto_action']}）"
+            if adv.get("auto_eligible")
+            else "维持现状"
+        )
+        lines.append(f"  自动切模：{auto_status_txt}（{adv.get('roi_gate_reason') or '未达触发门控'}）")
         if adv["reasons"]:
             lines.append(f"  依据：{'；'.join(adv['reasons'])}")
         if dismiss:
@@ -2491,10 +2676,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_hceo.add_argument("--dry-run", action="store_true")
     p_hceo.set_defaults(func=cmd_handoff_ceo)
 
-    p_ma = sub.add_parser("model-advice", parents=[sub_common], help="评估控制台大脑模型升降级建议（近 6 轮滑动窗口，纯本地 0 Token）")
+    p_ma = sub.add_parser("model-advice", parents=[sub_common], help="评估控制台大脑模型升降级建议与 ROI 自动切模判定（纯本地 0 Token）")
     p_ma.add_argument("--all-companies", action="store_true", help="汇总评估全部已登记项目")
-    p_ma.add_argument("--dismiss", action="store_true", help="记录老板暂不切换，冷却 6 轮内看板不再重复提示降级")
+    p_ma.add_argument("--dismiss", action="store_true", help="记录暂不切换，冷却 6 轮内看板不再重复提示降级")
     p_ma.set_defaults(func=cmd_model_advice)
+
+    p_as = sub.add_parser("auto-switch", parents=[sub_common], help="按 ROI 防横跳门控一键自检并自动置顶切模（未达标则 0 副作用静默返回）")
+    p_as.add_argument("--summary", default=None, help="可选定制交班摘要（省略则自动合成精简摘要）")
+    p_as.add_argument("--summary-file", default=None, help="可选定制交班摘要文件")
+    p_as.add_argument("--title", default="", help="可选新控制台标题")
+    p_as.add_argument("--dry-run", action="store_true", help="仅演练判定与摘要，不实际创建新窗口")
+    p_as.set_defaults(func=cmd_auto_switch)
 
     p_cal = sub.add_parser("calibrate", parents=[sub_common], help="纯本地只读历史校准（生成匿名预设）")
     p_cal.add_argument("--max-conversations", type=int, default=100)

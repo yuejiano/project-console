@@ -107,6 +107,11 @@ MODEL_ADVICE_MIN_TURNS = 6
 MODEL_ADVICE_MIN_HUMAN_TURNS = 1
 MODEL_ADVICE_WINDOW_TURNS = 6
 MODEL_ADVICE_COOLDOWN_TURNS = 6
+AUTO_SWITCH_UPGRADE_COOLDOWN_TURNS = 8
+AUTO_SWITCH_UPGRADE_COOLDOWN_MINUTES = 30
+AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT = 35.0
+AUTO_SWITCH_DOWNGRADE_LONG_STABLE_TURNS = 10
+AUTO_SWITCH_DOWNGRADE_LONG_STABLE_ROUTINE_RATIO = 0.80
 
 PROD_STATEFUL_TOOL_TAGS: Tuple[str, ...] = (
     "ssh",
@@ -591,6 +596,21 @@ def _is_routine_console_turn(user_text: str, tool_calls: List[Dict[str, Any]]) -
     return True
 
 
+def resolve_auto_model_switch_enabled(
+    company: Optional[Dict[str, Any]] = None,
+    profile: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """解析全自动智能切模开关（默认 True 全自动开启）。
+
+    优先级：公司级 auto_model_switch > 本地 profile 的 auto_model_switch > True。
+    """
+    if isinstance(company, dict) and isinstance(company.get("auto_model_switch"), bool):
+        return bool(company["auto_model_switch"])
+    if isinstance(profile, dict) and isinstance(profile.get("auto_model_switch"), bool):
+        return bool(profile["auto_model_switch"])
+    return True
+
+
 def recommend_console_model(
     company: Dict[str, Any],
     events: Optional[List[Dict[str, Any]]] = None,
@@ -598,7 +618,7 @@ def recommend_console_model(
     app_data_dir: Optional[str] = None,
     profile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """纯本地 0 Token 评估控制台大脑模型升降级建议（近 6 轮滑动窗口 + 6 轮防打扰冷却，严禁静默强切）。"""
+    """纯本地 0 Token 评估控制台大脑模型升降级建议与全自动 ROI 防横跳切模判定。"""
     comp = company if isinstance(company, dict) else {}
     eff_app_data = app_data_dir or get_app_data_dir()
     eff_profile = profile if isinstance(profile, dict) else load_profile(eff_app_data)
@@ -701,10 +721,13 @@ def recommend_console_model(
     workers = comp.get("workers") if isinstance(comp.get("workers"), dict) else {}
     relevant_workers: Dict[str, Any] = {}
     all_workers_idle = True
+    has_active_workers = False
     for wid, w in workers.items():
         if not isinstance(w, dict):
             continue
         w_status = str(w.get("status") or "")
+        if w_status in ("working", "review", "blocked"):
+            has_active_workers = True
         if w_status != "archived" and w_status != "idle":
             all_workers_idle = False
         if window_start_ts is not None:
@@ -783,7 +806,56 @@ def recommend_console_model(
             or pollution_level != "LOW"
         )
     )
-    natural_breakpoint = bool(all_workers_idle or context_usage_pct >= 35.0)
+    write_locks = comp.get("write_locks") if isinstance(comp.get("write_locks"), dict) else {}
+    has_write_locks = bool(write_locks)
+    safe_natural_breakpoint = bool(all_workers_idle and not has_active_workers and not has_write_locks)
+    natural_breakpoint = bool(all_workers_idle or context_usage_pct >= AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT)
+
+    # 切模历史与非对称防横跳冷却（升快降慢）
+    last_switch_at = str(comp.get("last_model_switch_at") or "").strip()
+    last_switch_from = str(comp.get("last_model_switch_from") or "").strip()
+    last_switch_to = str(comp.get("last_model_switch_to") or "").strip()
+    last_switch_gen_raw = comp.get("last_model_switch_generation")
+    last_switch_gen = int(last_switch_gen_raw) if isinstance(last_switch_gen_raw, int) else None
+    model_switch_count = int(comp.get("model_switch_count") or 0)
+    current_gen = int(comp.get("ceo_generation") or 1)
+    switch_to_family, _ = classify_model_family(last_switch_to)
+    switch_elapsed_minutes: Optional[float] = None
+    last_switch_dt = parse_iso_datetime(last_switch_at)
+    if last_switch_dt is not None:
+        switch_elapsed_minutes = round(max(0.0, (now_epoch() - last_switch_dt.timestamp()) / 60.0), 1)
+
+    in_same_or_recent_switch_gen = last_switch_gen is None or last_switch_gen == current_gen
+    upgrade_cooldown_active = False
+    upgrade_cooldown_reason = ""
+    if model_family == "neon" and switch_to_family == "neon" and in_same_or_recent_switch_gen:
+        turns_too_few = total_turns < AUTO_SWITCH_UPGRADE_COOLDOWN_TURNS
+        too_recent_and_light = (
+            switch_elapsed_minutes is not None
+            and switch_elapsed_minutes < AUTO_SWITCH_UPGRADE_COOLDOWN_MINUTES
+            and context_usage_pct < AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT
+        )
+        if turns_too_few or too_recent_and_light:
+            upgrade_cooldown_active = True
+            if turns_too_few:
+                upgrade_cooldown_reason = (
+                    f"刚升级到高阶仅 {total_turns} 轮（保护期需满 {AUTO_SWITCH_UPGRADE_COOLDOWN_TURNS} 轮），严禁降级横跳"
+                )
+            else:
+                upgrade_cooldown_reason = (
+                    f"距上次升模仅 {switch_elapsed_minutes} 分钟（不足 {AUTO_SWITCH_UPGRADE_COOLDOWN_MINUTES} 分钟）"
+                    f"且当前水位 {context_usage_pct}% < {AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT:.0f}%，处于防横跳保护期"
+                )
+
+    hard_upgrade_signals: List[str] = []
+    if rework_max >= 2:
+        hard_upgrade_signals.append(f"存在单任务返工 {rework_max} 轮")
+    if high_risk_prod_ops:
+        hard_upgrade_signals.append(
+            f"高危多线写运维伴随波动（{', '.join(t for t in real_stateful_tags if t in PROD_STATEFUL_TOOL_TAGS)}）"
+        )
+    if user_corrections >= 2:
+        hard_upgrade_signals.append(f"近 {window_size} 轮出现 {user_corrections} 次纠偏")
 
     metrics: Dict[str, Any] = {
         "total_turns": total_turns,
@@ -809,7 +881,12 @@ def recommend_console_model(
         "health_level": str(health.get("health_level") or "HEALTHY"),
         "context_usage_pct": context_usage_pct,
         "all_workers_idle": all_workers_idle,
+        "has_active_workers": has_active_workers,
+        "has_write_locks": has_write_locks,
+        "safe_natural_breakpoint": safe_natural_breakpoint,
         "natural_breakpoint": natural_breakpoint,
+        "switch_elapsed_minutes": switch_elapsed_minutes,
+        "upgrade_cooldown_active": upgrade_cooldown_active,
         "avg_tokens_per_call_recent": health.get("avg_tokens_per_call_recent"),
         "mixed_orchestrator": mixed_orchestrator,
         "user_turns_total": int(health.get("user_turns_total") or total_turns),
@@ -822,12 +899,28 @@ def recommend_console_model(
     reasons: List[str] = []
     advice_text = "目前近 6 轮任务强度与当前控制台模型基本匹配，暂时维持现状即可。"
 
-    if total_turns < MODEL_ADVICE_MIN_TURNS or human_turns < MODEL_ADVICE_MIN_HUMAN_TURNS:
+    if model_family == "helium" and hard_upgrade_signals and total_turns < MODEL_ADVICE_MIN_TURNS:
+        # 升快降慢：刚降级到低阶后只要命中硬升级止损信号，即使不满 6 轮样本也允许打破冷却期立即升级
+        verdict = MODEL_ADVICE_UPGRADE_NEON
+        recommended_model = "neon-high"
+        recommended_model_label = "Gemini Neon (High)"
+        short_label = "建议升Neon"
+        reasons.extend(hard_upgrade_signals)
+        advice_text = (
+            "低阶模型出现硬升级止损信号（"
+            + "、".join(hard_upgrade_signals[:2])
+            + "），已打破冷却期准备立刻自动切回 Neon 止损。"
+        )
+    elif total_turns < MODEL_ADVICE_MIN_TURNS or human_turns < MODEL_ADVICE_MIN_HUMAN_TURNS:
         verdict = MODEL_ADVICE_INSUFFICIENT
         reasons.append(f"有效轮次仅 {total_turns} 轮（不满 {MODEL_ADVICE_MIN_TURNS} 轮），样本暂不足")
         advice_text = "当前对话轮次还不多，样本不足以给出升降级建议，先维持当前模型即可。"
     elif model_family == "neon":
-        if (
+        if upgrade_cooldown_active:
+            verdict = MODEL_ADVICE_KEEP
+            reasons.append(upgrade_cooldown_reason)
+            advice_text = "刚升级到高阶不久，处于防横跳保护期内，继续留在 Neon 稳住节奏。"
+        elif (
             routine_ratio >= 0.65
             and peak_concurrency <= 2
             and user_corrections == 0
@@ -845,7 +938,7 @@ def recommend_console_model(
                 reasons.append("仅涉及只读例行排查，不锁死降级")
             advice_text = (
                 f"近 {window_size} 轮主要在平稳派单和例行验收（并发最多 {peak_concurrency} 路，无纠偏和高危变更冲突），"
-                "可以考虑切到 Helium 省额度；后续负载变重或出现纠偏再换回 Neon。"
+                "切到 Helium 更省额度；后续负载变重或出现纠偏会自动切回 Neon。"
             )
         else:
             verdict = MODEL_ADVICE_KEEP
@@ -884,7 +977,7 @@ def recommend_console_model(
             advice_text = (
                 "最近几轮任务复杂度、并行路数或质量风险明显上升（"
                 + "、".join(upgrade_reasons[:2])
-                + "），建议立刻新开置顶控制台切回 Neon 稳住拆单与验收质量。"
+                + "），将自动新开置顶控制台切回 Neon 稳住拆单与验收质量。"
             )
         else:
             verdict = MODEL_ADVICE_KEEP
@@ -909,6 +1002,71 @@ def recommend_console_model(
             suppressed_by_cooldown = True
             cooldown_remaining_turns = MODEL_ADVICE_COOLDOWN_TURNS - elapsed
 
+    # ROI 稳赚门控 + 自动切模决策（默认全自动开启，升快降慢，绝不打断干活）
+    auto_switch_enabled = resolve_auto_model_switch_enabled(comp, eff_profile)
+    golden_baggage_drop = bool(
+        verdict == MODEL_ADVICE_DOWNGRADE_HELIUM
+        and context_usage_pct >= AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT
+    )
+    long_stable_light = bool(
+        verdict == MODEL_ADVICE_DOWNGRADE_HELIUM
+        and total_turns >= AUTO_SWITCH_DOWNGRADE_LONG_STABLE_TURNS
+        and routine_ratio >= AUTO_SWITCH_DOWNGRADE_LONG_STABLE_ROUTINE_RATIO
+        and peak_concurrency <= 1
+        and rework_max == 0
+        and user_corrections == 0
+        and not high_risk_prod_ops
+        and pollution_level != "HIGH"
+    )
+    cooldown_active = bool(upgrade_cooldown_active or suppressed_by_cooldown)
+    auto_eligible = False
+    auto_action = "none"
+    roi_gate_reason = ""
+
+    if not auto_switch_enabled:
+        roi_gate_reason = "已关闭自动切模开关（当前为手动模式）"
+    elif verdict == MODEL_ADVICE_UPGRADE_NEON:
+        auto_eligible = True
+        auto_action = "upgrade"
+        if hard_upgrade_signals:
+            roi_gate_reason = f"命中硬升级止损信号（{'、'.join(hard_upgrade_signals[:2])}），打破冷却期立刻升配"
+        else:
+            roi_gate_reason = f"任务复杂度或并发显著上升（{'、'.join(reasons[:2])}），立即升配止损"
+    elif upgrade_cooldown_active:
+        roi_gate_reason = upgrade_cooldown_reason
+    elif verdict == MODEL_ADVICE_DOWNGRADE_HELIUM:
+        if suppressed_by_cooldown:
+            roi_gate_reason = f"处于手动暂缓冷却期（剩 {cooldown_remaining_turns} 轮），暂不自动降级"
+        elif not safe_natural_breakpoint:
+            if has_active_workers:
+                roi_gate_reason = "仍有在途员工未收口，不在干活中途自动降级"
+            elif has_write_locks:
+                roi_gate_reason = "仍有写锁未释放，暂不自动降级"
+            else:
+                roi_gate_reason = "尚未到达全员空闲自然断点，暂不自动降级"
+        elif golden_baggage_drop:
+            auto_eligible = True
+            auto_action = "downgrade"
+            roi_gate_reason = (
+                f"命中黄金清包袱点（水位 {context_usage_pct}% ≥ {AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT:.0f}%，"
+                f"全员空闲无写锁，近 {window_size} 轮常规占 {round(routine_ratio * 100)}%）"
+            )
+        elif long_stable_light:
+            auto_eligible = True
+            auto_action = "downgrade"
+            roi_gate_reason = (
+                f"命中长期平稳低负载点（有效 {total_turns} 轮 ≥ {AUTO_SWITCH_DOWNGRADE_LONG_STABLE_TURNS}，"
+                f"近 {window_size} 轮常规占 {round(routine_ratio * 100)}% ≥ {round(AUTO_SWITCH_DOWNGRADE_LONG_STABLE_ROUTINE_RATIO * 100)}%，"
+                f"并发峰值 {peak_concurrency}，无返工纠偏）"
+            )
+        else:
+            roi_gate_reason = (
+                f"未达 ROI 稳赚门控（水位 {context_usage_pct}% < {AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT:.0f}%，"
+                f"且未满足有效 ≥ {AUTO_SWITCH_DOWNGRADE_LONG_STABLE_TURNS} 轮/常规 ≥ {round(AUTO_SWITCH_DOWNGRADE_LONG_STABLE_ROUTINE_RATIO * 100)}%/并发 ≤ 1 的长期平稳条件）"
+            )
+    else:
+        roi_gate_reason = reasons[0] if reasons else "当前模型与任务负荷匹配，维持现状"
+
     return {
         "company_id": str(comp.get("company_id") or ""),
         "name": str(comp.get("name") or comp.get("company_id") or ""),
@@ -920,8 +1078,20 @@ def recommend_console_model(
         "recommended_model_label": recommended_model_label,
         "short_label": short_label,
         "natural_breakpoint": natural_breakpoint,
+        "safe_natural_breakpoint": safe_natural_breakpoint,
         "suppressed_by_cooldown": suppressed_by_cooldown,
         "cooldown_remaining_turns": cooldown_remaining_turns,
+        "cooldown_active": cooldown_active,
+        "upgrade_cooldown_active": upgrade_cooldown_active,
+        "auto_switch_enabled": auto_switch_enabled,
+        "auto_eligible": auto_eligible,
+        "auto_action": auto_action,
+        "auto_reason": roi_gate_reason,
+        "roi_gate_reason": roi_gate_reason,
+        "model_switch_count": model_switch_count,
+        "last_model_switch_at": last_switch_at,
+        "last_model_switch_from": last_switch_from,
+        "last_model_switch_to": last_switch_to,
         "reasons": reasons,
         "advice_text": advice_text,
         "metrics": metrics,
@@ -1520,6 +1690,7 @@ def calibrate_from_local_history(
     profile_path = get_profile_path(app_data_dir)
     existing_default_worker_model = ""
     existing_stateful_tools: List[str] = []
+    existing_auto_model_switch: Optional[bool] = None
     if os.path.isfile(profile_path):
         try:
             with open(profile_path, "r", encoding="utf-8") as fh:
@@ -1531,6 +1702,8 @@ def calibrate_from_local_history(
                 raw_st = old_prof.get("stateful_tools")
                 if isinstance(raw_st, list):
                     existing_stateful_tools = [str(x).strip() for x in raw_st if str(x).strip()]
+                if isinstance(old_prof.get("auto_model_switch"), bool):
+                    existing_auto_model_switch = bool(old_prof["auto_model_switch"])
         except Exception:
             pass
 
@@ -1546,6 +1719,8 @@ def calibrate_from_local_history(
     }
     if existing_default_worker_model:
         profile["default_worker_model"] = existing_default_worker_model
+    if existing_auto_model_switch is not None:
+        profile["auto_model_switch"] = existing_auto_model_switch
     _atomic_write_json(profile_path, profile, prefix=".profile_")
     return {"ok": True, "profile_path": profile_path, "profile": profile}
 

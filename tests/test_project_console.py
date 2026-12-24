@@ -3104,6 +3104,354 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertTrue(res_r["old_marked_read"])
         mock_mr_r.assert_called_once_with("ar-c2", last_modified_time="2026-12-24T11:01:00.000Z")
 
+    def _make_routine_events(self, model: str, n: int, input_tokens: int = 200000, complex_tail: bool = False):
+        evs = []
+        for i in range(n):
+            is_c = complex_tail and i >= n - 2
+            evs.append({"step_index": i * 2, "type": "USER_INPUT", "content": ("不对，搞错了，重构架构并发方案" if is_c else f"查看进展 {i}")})
+            evs.append({
+                "step_index": i * 2 + 1,
+                "type": "PLANNER_RESPONSE",
+                "model": model,
+                "input_tokens": input_tokens,
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": ("python console_ctl.py hire --worker-id w1" if is_c else "python console_ctl.py board")}}],
+            })
+        return evs
+
+    def test_auto_switch_upgrade_cooldown_blocks_downgrade_pingpong(self) -> None:
+        recent_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_ts = (datetime.now(timezone.utc) - timedelta(minutes=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1) 刚升模到 Neon 仅 6 轮（< 8 轮），即便水位 45% 也严禁降级横跳
+        comp_few_turns = {
+            "company_id": "sw1",
+            "name": "SwitchCo",
+            "ceo_conversation_id": "ceo-sw1",
+            "ceo_generation": 2,
+            "last_model_switch_at": old_ts,
+            "last_model_switch_from": "gemini-helium-high",
+            "last_model_switch_to": "gemini-4-neon-high",
+            "last_model_switch_generation": 2,
+            "workers": {},
+            "write_locks": {},
+        }
+        adv_few = core.recommend_console_model(
+            comp_few_turns,
+            events=self._make_routine_events("MODEL_PLACEHOLDER_M532", 6, input_tokens=225000),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_few["verdict"], core.MODEL_ADVICE_KEEP)
+        self.assertTrue(adv_few["upgrade_cooldown_active"])
+        self.assertTrue(adv_few["cooldown_active"])
+        self.assertFalse(adv_few["auto_eligible"])
+        self.assertEqual(adv_few["auto_action"], "none")
+
+        # 2) 刚升模不足 30 分钟且水位 < 35%（20%），即便跑满 10 轮也严禁降级
+        comp_recent = dict(comp_few_turns, last_model_switch_at=recent_ts)
+        adv_recent = core.recommend_console_model(
+            comp_recent,
+            events=self._make_routine_events("MODEL_PLACEHOLDER_M532", 10, input_tokens=100000),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_recent["verdict"], core.MODEL_ADVICE_KEEP)
+        self.assertTrue(adv_recent["upgrade_cooldown_active"])
+        self.assertFalse(adv_recent["auto_eligible"])
+
+        # 3) 过冷却期（45 分钟前且跑满 10 轮）且水位 45% -> 恢复放行 auto_downgrade
+        adv_ok = core.recommend_console_model(
+            comp_few_turns,
+            events=self._make_routine_events("MODEL_PLACEHOLDER_M532", 10, input_tokens=225000),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_ok["verdict"], core.MODEL_ADVICE_DOWNGRADE_HELIUM)
+        self.assertFalse(adv_ok["upgrade_cooldown_active"])
+        self.assertTrue(adv_ok["auto_eligible"])
+        self.assertEqual(adv_ok["auto_action"], "downgrade")
+
+    def test_auto_switch_downgrade_blocked_by_active_worker_or_write_lock(self) -> None:
+        evs_golden = self._make_routine_events("MODEL_PLACEHOLDER_M532", 8, input_tokens=220000)
+
+        # 1) 有在途员工 working 时绝不自动降级
+        comp_working = {
+            "company_id": "wk",
+            "name": "WorkingCo",
+            "ceo_conversation_id": "ceo-wk",
+            "workers": {"w1": {"status": "working", "mode": "readonly"}},
+            "write_locks": {},
+        }
+        adv_wk = core.recommend_console_model(comp_working, events=evs_golden, brain_root=self.brain_root, app_data_dir=self.app_data)
+        self.assertFalse(adv_wk["auto_eligible"])
+        self.assertEqual(adv_wk["auto_action"], "none")
+        self.assertIn("在途员工", adv_wk["roi_gate_reason"])
+
+        # 2) 全员空闲但仍持有 write_lock 时绝不自动降级
+        comp_locked = {
+            "company_id": "lk",
+            "name": "LockedCo",
+            "ceo_conversation_id": "ceo-lk",
+            "workers": {"w1": {"status": "idle", "mode": "write-shared"}},
+            "write_locks": {"norm:/repo": {"repo_path": self.repo_dir, "worker_id": "w1", "acquired_at": core.now_iso()}},
+        }
+        adv_lk = core.recommend_console_model(comp_locked, events=evs_golden, brain_root=self.brain_root, app_data_dir=self.app_data)
+        self.assertFalse(adv_lk["auto_eligible"])
+        self.assertEqual(adv_lk["auto_action"], "none")
+        self.assertIn("写锁", adv_lk["roi_gate_reason"])
+
+        # 3) 全员空闲且写锁释放 -> 放行自动降级
+        comp_clean = {
+            "company_id": "cl",
+            "name": "CleanCo",
+            "ceo_conversation_id": "ceo-cl",
+            "workers": {"w1": {"status": "idle", "mode": "write-shared"}},
+            "write_locks": {},
+        }
+        adv_cl = core.recommend_console_model(comp_clean, events=evs_golden, brain_root=self.brain_root, app_data_dir=self.app_data)
+        self.assertTrue(adv_cl["auto_eligible"])
+        self.assertEqual(adv_cl["auto_action"], "downgrade")
+
+    def test_auto_switch_roi_gates_golden_and_long_stable_and_toggle(self) -> None:
+        base_comp = {"company_id": "roi", "name": "RoiCo", "ceo_conversation_id": "ceo-roi", "workers": {}, "write_locks": {}}
+
+        # 1) 7 轮常规 + 水位 40%（>=35%） -> 命中黄金清包袱点
+        adv_gold = core.recommend_console_model(
+            base_comp, events=self._make_routine_events("MODEL_PLACEHOLDER_M532", 7, input_tokens=200000),
+            brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertTrue(adv_gold["auto_eligible"])
+        self.assertEqual(adv_gold["auto_action"], "downgrade")
+        self.assertIn("黄金清包袱点", adv_gold["roi_gate_reason"])
+
+        # 2) 7 轮常规 + 水位 20%（<35%） -> 未达 ROI 门控，拦截不降
+        adv_low = core.recommend_console_model(
+            base_comp, events=self._make_routine_events("MODEL_PLACEHOLDER_M532", 7, input_tokens=100000),
+            brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_low["verdict"], core.MODEL_ADVICE_DOWNGRADE_HELIUM)
+        self.assertFalse(adv_low["auto_eligible"])
+        self.assertEqual(adv_low["auto_action"], "none")
+
+        # 3) 10 轮常规 + 水位 20%（<35%）+ 并发 <= 1 -> 命中长期平稳低负载点
+        adv_long = core.recommend_console_model(
+            base_comp, events=self._make_routine_events("MODEL_PLACEHOLDER_M532", 10, input_tokens=100000),
+            brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertTrue(adv_long["auto_eligible"])
+        self.assertEqual(adv_long["auto_action"], "downgrade")
+        self.assertIn("长期平稳低负载点", adv_long["roi_gate_reason"])
+
+        # 4) profile auto_model_switch=False 关闭全自动，且 calibrate 保留该设置
+        prof_path = core.get_profile_path(self.app_data)
+        with open(prof_path, "w", encoding="utf-8") as fh:
+            json.dump({"default_compaction_threshold": 500000, "auto_model_switch": False}, fh)
+        adv_off = core.recommend_console_model(
+            base_comp, events=self._make_routine_events("MODEL_PLACEHOLDER_M532", 10, input_tokens=250000),
+            brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertFalse(adv_off["auto_switch_enabled"])
+        self.assertFalse(adv_off["auto_eligible"])
+        self.assertEqual(adv_off["auto_action"], "none")
+        cal_res = core.calibrate_from_local_history(self.brain_root, self.app_data, max_conversations=5)
+        self.assertIs(cal_res["profile"].get("auto_model_switch"), False)
+
+    def test_auto_switch_hard_upgrade_breaks_cooldown_even_few_turns(self) -> None:
+        just_now = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        comp_rework = {
+            "company_id": "up",
+            "name": "UpgradeCo",
+            "ceo_conversation_id": "ceo-up",
+            "ceo_generation": 3,
+            "last_model_switch_at": just_now,
+            "last_model_switch_from": "gemini-4-neon-high",
+            "last_model_switch_to": "gemini-helium-high",
+            "last_model_switch_generation": 3,
+            "model_advice_dismissed_turn": 2,
+            "workers": {"w1": {"status": "working", "mode": "worktree", "rework_round": 2}},
+            "write_locks": {},
+        }
+        # 刚降级 1 分钟且只有 3 轮（< 6 轮），遇到返工 >= 2 轮仍立即打破冷却触发升级止损
+        adv_rw = core.recommend_console_model(
+            comp_rework,
+            events=self._make_routine_events("MODEL_PLACEHOLDER_M556", 3, input_tokens=80000),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_rw["verdict"], core.MODEL_ADVICE_UPGRADE_NEON)
+        self.assertTrue(adv_rw["auto_eligible"])
+        self.assertEqual(adv_rw["auto_action"], "upgrade")
+        self.assertIn("返工 2 轮", adv_rw["roi_gate_reason"])
+
+        # 无返工但出现 2 次明显纠偏，同样仅 3 轮即打破冷却升级
+        comp_corr = dict(comp_rework, workers={})
+        evs_corr = self._make_routine_events("MODEL_PLACEHOLDER_M556", 3, input_tokens=80000, complex_tail=True)
+        adv_corr = core.recommend_console_model(
+            comp_corr, events=evs_corr, brain_root=self.brain_root, app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_corr["verdict"], core.MODEL_ADVICE_UPGRADE_NEON)
+        self.assertTrue(adv_corr["auto_eligible"])
+        self.assertEqual(adv_corr["auto_action"], "upgrade")
+
+    def test_handoff_ceo_records_switch_ledger_and_marks_old_read(self) -> None:
+        neon_cfg = {
+            "plan_execute": False,
+            "plan_model": "MODEL_PLACEHOLDER_M532",
+            "user_agent_spec": {"surface": "AGENT_SURFACE_HUB"},
+            "user_config": {"plannerConfig": {"planModel": "MODEL_PLACEHOLDER_M532"}},
+            "workspace_uris": [],
+            "project_id": "proj-1",
+            "environment_id": "",
+        }
+        with mock.patch.object(core, "extract_source_execution_config", return_value=neon_cfg):
+            ctl.cmd_init(Namespace(state_dir="", company_id="hf", name="HandoffLedgerCo", workspace=self.repo_dir, ceo_id="ceo-hf-1", project_id="", pin=False, json=True))
+
+        # 1) 切模 Neon -> Helium：记录切模账本 + 自动消掉旧窗蓝点
+        summaries = {"ceo-hf-1": {"status": "CASCADE_RUN_STATUS_IDLE", "lastModifiedTime": "2026-12-24T11:30:00.000Z", "annotations": {}}}
+        buf1 = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=neon_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-hf-2", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True, "last_user_view_time": "2026-12-24T11:30:01.000Z"}) as mock_mr1, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf1.append
+            rc1 = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="hf", summary="切到 Helium", summary_file=None,
+                title="", model="helium-high", apply_advice=False, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc1, 0)
+        res1 = json.loads("".join(buf1))
+        self.assertTrue(res1["model_switched"])
+        self.assertTrue(res1["old_marked_read"])
+        mock_mr1.assert_called_once_with("ceo-hf-1", last_modified_time="2026-12-24T11:30:00.000Z")
+        comp_after1 = core.load_state(self.state_dir)["companies"]["hf"]
+        self.assertEqual(comp_after1["model_switch_count"], 1)
+        self.assertEqual(comp_after1["last_model_switch_to"], "gemini-helium-high")
+        self.assertEqual(comp_after1["last_model_switch_generation"], 2)
+        self.assertTrue(comp_after1["last_model_switch_at"])
+        self.assertTrue(comp_after1["ceo_history"][-1]["model_switched"])
+
+        # 2) 不切模且消蓝点抛异常：不误增计数、不阻断交班
+        buf2 = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=neon_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-hf-3", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "error": "offline"}), \
+             mock.patch.object(core, "mark_conversation_read", side_effect=RuntimeError("boom")), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf2.append
+            rc2 = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="hf", summary="保持模型", summary_file=None,
+                title="", model="helium-high", apply_advice=False, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc2, 0)
+        res2 = json.loads("".join(buf2))
+        self.assertFalse(res2["model_switched"])
+        self.assertFalse(res2["old_marked_read"])
+        comp_after2 = core.load_state(self.state_dir)["companies"]["hf"]
+        self.assertEqual(comp_after2["model_switch_count"], 1)
+
+    def test_auto_switch_cli_noop_and_executes_with_auto_summary(self) -> None:
+        neon_cfg = {
+            "plan_execute": False,
+            "plan_model": "MODEL_PLACEHOLDER_M532",
+            "user_agent_spec": {"surface": "AGENT_SURFACE_HUB"},
+            "user_config": {"plannerConfig": {"planModel": "MODEL_PLACEHOLDER_M532"}},
+            "workspace_uris": [],
+            "project_id": "proj-1",
+            "environment_id": "",
+        }
+        with mock.patch.object(core, "extract_source_execution_config", return_value=neon_cfg):
+            ctl.cmd_init(Namespace(state_dir="", company_id="asw", name="AutoSwitchCo", workspace=self.repo_dir, ceo_id="ceo-asw-1", project_id="", pin=False, json=True))
+
+        # 1) 未达标（7 轮低水位 20%）-> auto-switch 0 副作用静默返回 & board 不打扰
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-asw-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            self._make_routine_events("MODEL_PLACEHOLDER_M532", 7, input_tokens=100000),
+        )
+        buf_noop = []
+        with mock.patch.object(core, "create_conversation_and_send") as mock_create, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_noop.append
+            rc_noop = ctl.cmd_auto_switch(Namespace(state_dir="", company_id="asw", summary=None, summary_file=None, title="", dry_run=False, json=True))
+        self.assertEqual(rc_noop, 0)
+        res_noop = json.loads("".join(buf_noop))
+        self.assertFalse(res_noop["switched"])
+        self.assertFalse(res_noop["auto_eligible"])
+        mock_create.assert_not_called()
+
+        buf_bd_quiet = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_bd_quiet.append
+            ctl.cmd_board(Namespace(state_dir="", company_id="asw", include_archived=False, json=False))
+        self.assertNotIn("自动切模就绪", "".join(buf_bd_quiet))
+
+        # 2) 达标（7 轮水位 42%，无在途无写锁）-> board 提示就绪，dry-run 演练，实跑自动合成摘要并切模
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-asw-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            self._make_routine_events("MODEL_PLACEHOLDER_M532", 7, input_tokens=210000),
+        )
+        buf_bd_ready = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_bd_ready.append
+            ctl.cmd_board(Namespace(state_dir="", company_id="asw", include_archived=False, json=False))
+        self.assertIn("自动切模就绪=downgrade", "".join(buf_bd_ready))
+
+        buf_dry = []
+        with mock.patch.object(core, "create_conversation_and_send") as mock_dry_create, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_dry.append
+            rc_dry = ctl.cmd_auto_switch(Namespace(state_dir="", company_id="asw", summary=None, summary_file=None, title="", dry_run=True, json=True))
+        self.assertEqual(rc_dry, 0)
+        res_dry = json.loads("".join(buf_dry))
+        self.assertTrue(res_dry["auto_eligible"])
+        self.assertEqual(res_dry["auto_action"], "downgrade")
+        self.assertFalse(res_dry["switched"])
+        self.assertIn("自动智能切模交班", res_dry["summary_preview"])
+        mock_dry_create.assert_not_called()
+
+        buf_run = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=neon_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-asw-2", "via": "StartCascade"}) as mock_run, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}) as mock_run_mr, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_run.append
+            rc_run = ctl.cmd_auto_switch(Namespace(state_dir="", company_id="asw", summary=None, summary_file=None, title="", dry_run=False, json=True))
+        self.assertEqual(rc_run, 0)
+        res_run = json.loads("".join(buf_run))
+        self.assertTrue(res_run["recommended_model_applied"])
+        self.assertTrue(res_run["model_switched"])
+        self.assertTrue(res_run["old_marked_read"])
+        self.assertEqual(res_run["new_model"], "gemini-helium-high")
+        self.assertIn("自动智能切模交班", mock_run.call_args.kwargs["prompt_text"])
+        mock_run_mr.assert_called_once()
+
+    def test_rules_and_docs_auto_switch_no_choice_burden(self) -> None:
+        agents_path = os.path.join(PLUGIN_ROOT, "rules", "AGENTS.md")
+        skill_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "SKILL.md")
+        templates_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "references", "templates.md")
+
+        for path in (agents_path, skill_path):
+            with open(path, "r", encoding="utf-8") as fh:
+                txt = fh.read()
+            self.assertIn("auto-switch", txt, path)
+            self.assertIn("全自动", txt, path)
+            self.assertNotIn("严禁静默强切", txt, path)
+
+        with open(templates_path, "r", encoding="utf-8") as fh:
+            tmpl = fh.read()
+        self.assertIn("自动降级完成", tmpl)
+        self.assertIn("自动升级完成", tmpl)
+        self.assertNotIn("选项 1（推荐）**：我直接新开", tmpl)
+
 
 if __name__ == "__main__":
     unittest.main()

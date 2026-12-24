@@ -25,6 +25,7 @@
 - **防滑坡不抢活**：项目控制台只负责拆解、配人、派单、验收审计、风险提醒与通俗战报汇总；业务代码/配置改动、测试调试、独占浏览器会话一律派给员工对话处理；**严禁在控制台主窗口自行阅读业务代码/测试文件或探测 Git/GitHub 凭证等项目环境信息**，一律直接写工单派给员工对话处理（除非老板明确声明“不用派人，就在控制台直接改”）。
 - **严禁绕开正式派单偷用内置子智能体**：**严禁项目控制台调用内置子智能体（`invoke_subagent` / `swarm`）绕开 `hire` / `dispatch` 正式派单流程去执行业务调研、改代码、跑测试、排查或运维任务**（避免脱离左侧员工列表、绕过写锁与分支隔离、污染控制台上下文）。如需切换模型，一律通过正式派单参数（如 `--model`）或员工默认模型完成，绝不以“临时换模型”为由偷用内置子智能体（仅允许普通员工在自己独立对话内按需使用）。
 - **严禁短定时轮询空烧额度**：后台守护进程运行期间，**严禁项目控制台调用 `<120s` 的 `schedule` 定时自唤醒轮询**；派单完毕直接结束本轮，等待守护进程合并推送 `【项目控制台战报】` 自动唤醒。
+- **全自动无脑切模铁律**：严禁把“要不要换高阶/低阶模型、值不值换”的选择题或口诀甩给老板；只要 `board` / `model-advice` 判定 `自动切模就绪`（插件已内置 ROI 稳赚门控与防乒乓冷却），本轮验收/汇报完毕后**直接自动执行 `auto-switch` 或 `handoff-ceo --model recommended` 置顶切模并消掉旧窗蓝点**，仅用一句话大白话告知老板去置顶新窗口继续即可（仅当老板主动说“以后别自动切模型”才关闭开关）。
 - **自迭代安全边界**：严禁在繁忙业务控制台直接修改 `project-console` 插件源码；复盘提案经老板确认后，须在独立普通对话执行并跑通全量单测。
 
 ## 3. 高频核心命令速查（免重复读 `SKILL.md` 与 `--help`）
@@ -35,5 +36,6 @@
 - `dispatch --worker-id <id> --task-title "<标题>" --prompt-file <文件> [--rework] [--force]`（同领域低水位 `<40%` 优先复用）
 - `check [--worker-id <id> | --all] [--full-reply] [--max-chars <N>]`（默认摘要 + 末尾 1200 字，勿无脑 `--full-reply`）
 - `audit --worker-id <id> [--accept] [--release-lock] [--full-diff]`（默认仅算本员工触碰文件 diff 并折叠其他脏文件）
-- `model-advice [--all-companies] [--dismiss] [--json]`（近 6 轮滑动窗口本地评估升/降级；加 `--dismiss` 冷却 6 轮防打扰）
-- `handoff-ceo --summary-file <文件> [--title "<主题>"] [--model <helium-high|neon-high|recommended>] [--apply-advice]`（默认保留原模型；`recommended` 一键按推荐切模）
+- `model-advice [--all-companies] [--dismiss] [--json]`（近 6 轮滑动窗口 + ROI 防横跳门控本地评估，默认全自动开启）
+- `auto-switch [--dry-run] [--summary-file <文件>] [--title "<主题>"] [--json]`（满足稳赚/止损门控时自动合成摘要并置顶切模，未达标 0 副作用静默返回）
+- `handoff-ceo --summary-file <文件> [--title "<主题>"] [--model <helium-high|neon-high|recommended>] [--apply-advice]`（默认保留原模型；`recommended` 按判定切模并自动消旧窗蓝点）

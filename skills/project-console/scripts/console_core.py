@@ -103,6 +103,11 @@ from console_git import (  # noqa: F401
 )
 
 from console_analytics import (  # noqa: F401
+    AUTO_SWITCH_DOWNGRADE_LONG_STABLE_ROUTINE_RATIO,
+    AUTO_SWITCH_DOWNGRADE_LONG_STABLE_TURNS,
+    AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT,
+    AUTO_SWITCH_UPGRADE_COOLDOWN_MINUTES,
+    AUTO_SWITCH_UPGRADE_COOLDOWN_TURNS,
     BLOCKING_SIGNAL_PATTERNS,
     BUILTIN_STATEFUL_TOOLS,
     CONSOLE_SESSION_MARKERS,
@@ -149,6 +154,7 @@ from console_analytics import (  # noqa: F401
     load_transcript,
     read_file_tail,
     recommend_console_model,
+    resolve_auto_model_switch_enabled,
     resolve_model_threshold,
     strip_generic_header,
 )
@@ -248,6 +254,11 @@ __all__ = [
     "MODEL_ADVICE_MIN_HUMAN_TURNS",
     "MODEL_ADVICE_WINDOW_TURNS",
     "MODEL_ADVICE_COOLDOWN_TURNS",
+    "AUTO_SWITCH_UPGRADE_COOLDOWN_TURNS",
+    "AUTO_SWITCH_UPGRADE_COOLDOWN_MINUTES",
+    "AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT",
+    "AUTO_SWITCH_DOWNGRADE_LONG_STABLE_TURNS",
+    "AUTO_SWITCH_DOWNGRADE_LONG_STABLE_ROUTINE_RATIO",
     "PROD_STATEFUL_TOOL_TAGS",
     "find_transcript_path",
     "load_transcript",
@@ -263,6 +274,7 @@ __all__ = [
     "detect_stateful_tools_in_calls",
     "detect_real_stateful_tools_in_calls",
     "classify_model_family",
+    "resolve_auto_model_switch_enabled",
     "recommend_console_model",
     "analyze_context_health",
     "detect_blocking_signals",
