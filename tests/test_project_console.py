@@ -3927,6 +3927,272 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(r3["working_count"], 1)
         self.assertEqual(core.load_state(self.state_dir)["companies"]["rev-heal"]["workers"]["w1"]["status"], "working")
 
+    def test_watchdog_bg_task_regex_ignores_source_diff_and_logs(self) -> None:
+        conv_id = "w-bg-fp"
+        conv_dir = os.path.join(self.brain_root, conv_id)
+        now_ts = datetime(2026, 12, 24, 14, 0, 0, tzinfo=timezone.utc).timestamp()
+
+        false_positive_events = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-24T13:55:00Z",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "console_analytics.py"}},
+                    {"name": "run_command", "args": {"CommandLine": "git diff"}},
+                    {"name": "read_file", "args": {"Path": "audit_report.md"}},
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-24T13:55:05Z",
+                "content": (
+                    "Showing lines 1470-1485 of 2057\n"
+                    r'_BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(?:[^\s\"\'/]+/)?([^\s\"\']+)")'
+                ),
+            },
+            {
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-24T13:55:10Z",
+                "content": (
+                    "Command exited with code 0.\n\nCommand output:\n"
+                    "+Tool is running as a background task with task id: old-conv/task-54.log\n"
+                    "Tool is running as a background task with task id: old-conv/task-199\\n\n"
+                    "Tool is running as a background task with task id: old-conv/task-50\n"
+                ),
+            },
+            {
+                "step_index": 4,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-24T13:55:12Z",
+                "content": "Tool is running as a background task with task id: report-conv/task-88",
+            },
+            {
+                "step_index": 5,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-24T13:55:15Z",
+                "content": "审查引用：\nTool is running as a background task with task id: quote-conv/task-77",
+            },
+            {
+                "step_index": 6,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-24T13:56:00Z",
+                "content": "只读审查报告已输出完毕。",
+            },
+        ]
+        wd_fp = core.analyze_watchdog(
+            false_positive_events,
+            "RUN_STATE_IDLE",
+            baseline_step=0,
+            conv_dir=conv_dir,
+            now_ts=now_ts,
+        )
+        self.assertEqual(wd_fp["diagnosis"], "IDLE_DONE")
+        self.assertEqual(wd_fp["active_background_tasks"], [])
+
+        # 真实宿主异步后台任务回执（含 Created At 头）仍必须精准命中
+        real_bg_events = [
+            {
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-24T13:59:00Z",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python -m pytest -q"}}],
+            },
+            {
+                "step_index": 11,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": "2026-12-24T13:59:10Z",
+                "content": (
+                    "Created At: 2026-12-24T21:59:10+08:00\n"
+                    f"Tool is running as a background task with task id: {conv_id}/task-199\r\n"
+                    "Task Description: python -m pytest -q\n"
+                ),
+            },
+            {
+                "step_index": 12,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-24T13:59:15Z",
+                "content": "等待后台 pytest 完成",
+            },
+        ]
+        wd_real = core.analyze_watchdog(
+            real_bg_events,
+            "RUN_STATE_IDLE",
+            baseline_step=0,
+            conv_dir=conv_dir,
+            now_ts=now_ts,
+        )
+        self.assertEqual(wd_real["diagnosis"], "ACTIVE_BACKGROUND_TASK")
+        self.assertEqual(wd_real["active_background_tasks"], ["task-199"])
+
+    def test_login_qr_pattern_word_boundary_and_context(self) -> None:
+        for clean_text in (
+            "V2_qrcode_promo",
+            "qrcode_test",
+            "test_qr_code_renderer",
+            "Display qr code banner on homepage",
+            "login_qr",
+        ):
+            self.assertNotIn("login_qr", core.detect_blocking_signals(clean_text), f"误报: {clean_text}")
+
+        for real_qr_text in (
+            "请扫描二维码登录",
+            "Please scan the QR code to sign in",
+            "QR code login required",
+            "QR code expired, please refresh",
+            "Scan your qrcode to continue",
+            "login required",
+        ):
+            self.assertIn("login_qr", core.detect_blocking_signals(real_qr_text), f"漏报: {real_qr_text}")
+
+    def test_recommend_console_model_default_brain_root_no_name_error(self) -> None:
+        ceo_id = "ceo-default-brain"
+        evs = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "看一下当前进展"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "MODEL_PLACEHOLDER_M532", "input_tokens": 120000},
+        ]
+        _write_jsonl(
+            os.path.join(self.brain_root, ceo_id, ".system_generated", "logs", "transcript_full.jsonl"),
+            evs,
+        )
+        comp = {
+            "company_id": "def-brain",
+            "name": "DefBrain",
+            "ceo_conversation_id": ceo_id,
+            "workers": {},
+        }
+        # 不显式传 brain_root，依赖默认 get_brain_root() 导入（防回归 NameError）
+        adv = core.recommend_console_model(comp)
+        self.assertEqual(adv["verdict"], core.MODEL_ADVICE_INSUFFICIENT)
+        self.assertEqual(adv["current_model"], "MODEL_PLACEHOLDER_M532")
+
+    def test_evolve_skips_archived_ghosts_retired_high_watermark_and_business_changes(self) -> None:
+        def _high_wm_events(user_text: str) -> list:
+            return [
+                {"step_index": 0, "type": "USER_INPUT", "content": user_text},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 480000, "model": "neon-m", "content": "收到"},
+                {"step_index": 2, "type": "CHECKPOINT", "output_tokens": 50000},
+                {"step_index": 3, "type": "CHECKPOINT", "output_tokens": 60000},
+            ]
+
+        # 已交班旧控制台、活跃控制台、已轮岗员工旧会话、已归档高水位员工、活跃高水位员工
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-old-shift", ".system_generated", "logs", "transcript_full.jsonl"),
+            _high_wm_events("【项目控制台交班】旧班次"),
+        )
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-active-shift", ".system_generated", "logs", "transcript_full.jsonl"),
+            _high_wm_events("算了，不要这样处理了，取消这个功能"),
+        )
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-old-gen", ".system_generated", "logs", "transcript_full.jsonl"),
+            _high_wm_events("【项目控制台工单】老一代"),
+        )
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-archived-hwm", ".system_generated", "logs", "transcript_full.jsonl"),
+            _high_wm_events("【项目控制台工单】已归档"),
+        )
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-active-hwm", ".system_generated", "logs", "transcript_full.jsonl"),
+            _high_wm_events("【项目控制台工单】活跃员工"),
+        )
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-correction-check", ".system_generated", "logs", "transcript_full.jsonl"),
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台交班】开始"},
+                {"step_index": 1, "type": "USER_INPUT", "content": "需求改一下，不要这样展示了"},
+                {"step_index": 2, "type": "USER_INPUT", "content": "先别这样设计，换个产品思路"},
+                {"step_index": 3, "type": "USER_INPUT", "content": "这个文案漏了一个字，下期补"},
+                {"step_index": 4, "type": "USER_INPUT", "content": "不是让你自己改，派员工去做"},
+                {"step_index": 5, "type": "USER_INPUT", "content": "别乱改主仓配置，按我说的做"},
+                {"step_index": 6, "type": "USER_INPUT", "content": "说错了，刚才应该看另一个分支"},
+                {"step_index": 7, "type": "USER_INPUT", "content": "我没让你删这个测试文件"},
+            ],
+        )
+
+        st = core.empty_state()
+        st["active_company_id"] = "evo-noise"
+        st["companies"]["evo-noise"] = {
+            "company_id": "evo-noise",
+            "name": "EvoNoise",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-active-shift",
+            "ceo_history": [{"conversation_id": "ceo-old-shift", "generation": 1}],
+            "workers": {
+                "ghost-archived": {
+                    "worker_id": "ghost-archived",
+                    "conversation_id": "w-archived-hwm",
+                    "status": "archived",
+                    "last_diagnosis": "STALLED_OR_BLOCKED",
+                    "last_startup_error": "old error",
+                },
+                "ghost-no-transcript": {
+                    "worker_id": "ghost-no-transcript",
+                    "conversation_id": "w-archived-no-tx",
+                    "status": "archived",
+                    "last_diagnosis": "IDLE_NOT_AWAKENED",
+                },
+                "active-worker": {
+                    "worker_id": "active-worker",
+                    "conversation_id": "w-active-hwm",
+                    "status": "working",
+                    "last_diagnosis": "IDLE_DONE",
+                    "history": [{"conversation_id": "w-old-gen", "generation": 1}],
+                },
+                "real-fault": {
+                    "worker_id": "real-fault",
+                    "conversation_id": "w-real-fault",
+                    "status": "blocked",
+                    "last_diagnosis": "STARTUP_ERROR",
+                    "last_startup_error": "quota exceeded",
+                },
+            },
+        }
+        core.save_state(self.state_dir, st)
+
+        evo = core.analyze_console_evolve(self.brain_root, self.app_data, self.state_dir, mark_reviewed=False)
+        # 1) 已归档幽灵阻塞被跳过，仅保留真实故障员工
+        blk_cids = {x["conversation_id"] for x in evo["signals"]["blocking_or_unawakened"]}
+        self.assertEqual(blk_cids, {"w-real-fault"})
+
+        # 2) 已交班旧控制台、已轮岗员工旧会话、已归档员工不入 high_watermark_bloat，仅保留活跃会话
+        hwm_cids = {x["conversation_id"] for x in evo["signals"]["high_watermark_bloat"]}
+        self.assertEqual(hwm_cids, {"ceo-active-shift", "w-active-hwm"})
+
+        # 3) 业务改需求不误报，明确纠偏仍命中
+        corr_details = [x["detail"] for x in evo["signals"]["user_corrections"]]
+        self.assertEqual(len(corr_details), 4)
+        self.assertFalse(any("取消这个功能" in d for d in corr_details))
+        self.assertFalse(any("不要这样展示" in d for d in corr_details))
+        self.assertFalse(any("先别这样设计" in d for d in corr_details))
+        self.assertFalse(any("漏了一个字" in d for d in corr_details))
+        self.assertTrue(any("不是让你自己改" in d for d in corr_details))
+        self.assertTrue(any("别乱改主仓配置" in d for d in corr_details))
+        self.assertTrue(any("说错了" in d for d in corr_details))
+        self.assertTrue(any("我没让你删这个测试文件" in d for d in corr_details))
+
+    def test_worker_ticket_and_templates_recommend_summary_file(self) -> None:
+        ticket = ctl._build_worker_ticket(
+            "c1", "Demo", "dev-1", "研发", "worktree", self.repo_dir, "微创加固", "任务正文", "", is_followup=False
+        )
+        self.assertIn("--summary-file", ticket)
+        self.assertIn("PowerShell", ticket)
+        self.assertIn("--summary", ticket)
+
+        tpl_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "references", "templates.md")
+        with open(tpl_path, "r", encoding="utf-8") as fh:
+            tpl_text = fh.read()
+        self.assertIn("--summary-file", tpl_text)
+        self.assertIn("PowerShell", tpl_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -132,8 +132,9 @@ def _build_worker_ticket(
     if not _has_cpu_throttle_guard(trimmed_body):
         protocol_lines.append(_CPU_THROTTLE_FOLLOWUP_RULE if is_followup else _CPU_THROTTLE_GUARD_RULE)
     protocol_lines.extend([
-        "- 完工或遇阻后，建议执行以下命令回报精简结果（若环境受限无法运行，直接在最终回复中输出结构化交付摘要即可）：",
-        f'  `python -B "{ctl_script}" report-done --company-id "{company_id}" --worker-id "{worker_id}" --status done --summary "<不超过200字的结果摘要>"`',
+        "- 完工或遇阻后，推荐先把精简摘要（不超过200字）写入临时 UTF-8 文本文件，再用 `--summary-file` 回报（避免 PowerShell 下中英文引号裂解报错；若环境受限无法运行，直接在最终回复中输出结构化交付摘要即可）：",
+        f'  `python -B "{ctl_script}" report-done --company-id "{company_id}" --worker-id "{worker_id}" --status done --summary-file "<摘要文件路径>"`',
+        '  （纯无引号短句仍兼容 `--summary "..."`，但请勿在双引号内嵌套中英文引号。）',
     ])
     lines.extend([
         "",
@@ -2714,8 +2715,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep = sub.add_parser("report-done", parents=[sub_common], help="供员工主动回报完工或阻塞")
     p_rep.add_argument("--worker-id", required=True)
     p_rep.add_argument("--status", choices=("done", "blocked"), default="done")
-    p_rep.add_argument("--summary", default=None)
-    p_rep.add_argument("--summary-file", default=None)
+    p_rep.add_argument("--summary", default=None, help="简短结果摘要（避免嵌套中英文引号；含引号或较长时推荐 --summary-file）")
+    p_rep.add_argument("--summary-file", default=None, help="推荐：UTF-8 摘要文件路径，避免 PowerShell 引号解析裂解")
     p_rep.set_defaults(func=cmd_report_done)
 
     p_cwt = sub.add_parser("cleanup-worktree", parents=[sub_common], help="安全移除员工关联的 git worktree")

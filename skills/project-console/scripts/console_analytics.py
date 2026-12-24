@@ -14,6 +14,7 @@ from console_state import (
     PROFILE_FILENAME,
     _atomic_write_json,
     get_app_data_dir,
+    get_brain_root,
     get_evolve_state_path,
     get_profile_path,
     load_state,
@@ -45,7 +46,10 @@ TRANSIENT_API_ERROR_MARKERS: Tuple[str, ...] = (
 
 BLOCKING_SIGNAL_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ("captcha", r"(?:验证码|滑块|人机验证|captcha|recaptcha|hcaptcha|geetest)"),
-    ("login_qr", r"(?:扫码登录|请扫码|扫描二维码|qr\s*code|请先登录|需要登录|login\s*required|sign\s*in\s*required)"),
+    (
+        "login_qr",
+        r"(?:扫码登录|请扫码|扫描二维码|\b(?:scan|login|log\s+in|sign\s+in|auth(?:enticat\w*)?)\b[^\n]{0,30}\bqr\s*code\b|\bqr\s*code\b[^\n]{0,30}\b(?:login|log\s+in|sign\s+in|auth(?:enticat\w*)?|required|expired)\b|请先登录|需要登录|login\s*required|sign\s*in\s*required)",
+    ),
     ("approval", r"(?:等待人工审批|需要人工审批|等待用户确认|等待批准|waiting\s+for\s+(?:user|approval|confirmation))"),
     ("manual_action", r"(?:人工介入|手动操作|手动处理|blocked\s*[:=]\s*true|\"blocked\"\s*:\s*true|\"status\"\s*:\s*\"blocked\")"),
 )
@@ -94,7 +98,8 @@ CONSOLE_SESSION_MARKERS: Tuple[str, ...] = (
 )
 
 EVOLVE_CORRECTION_PATTERN = re.compile(
-    r"(?:不对|搞错了|弄错了|做错了|说错了|改错了|别这样|不要这样|漏改了|漏了|重新做|回错了|发错了|回错|发错|误报了|误报|没改对)"
+    r"(?:不对|搞错了|弄错了|做错了|说错了|改错了|漏改了|回错了|发错了|回错|发错|误报了|误报|没改对"
+    r"|不是让你|我没让你|别(?:自己|乱)(?:改|动|写|删|做|跑|派|发|报)|不要(?:自己|乱)(?:改|动|写|删|做|跑|派|发|报)|按我说的(?:做|改|来|办))"
 )
 EVOLVE_ALERT_HEADERS: Tuple[str, ...] = ("[未唤醒告警]", "[阻塞/需人工]", "[启动报错]")
 EVOLVE_STATE_FAULT_DIAGNOSES: Tuple[str, ...] = ("IDLE_NOT_AWAKENED", "STARTUP_ERROR", "STALLED_OR_BLOCKED")
@@ -1471,12 +1476,13 @@ def inspect_trajectory_startup_error(conv_id: str, baseline_step: int = -1) -> s
 
 
 _BG_TASK_START_RE = re.compile(
-    r"Tool is running as a background task with task id:\s*(?:[^\s\"'/]+/)?([^\s\"']+)",
-    flags=re.IGNORECASE,
+    r"^Tool is running as a background task with task id:[ \t]*(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?([A-Za-z0-9][A-Za-z0-9_-]*)[ \t\r]*$",
+    flags=re.IGNORECASE | re.MULTILINE,
 )
+_BG_CAPABLE_TOOLS = frozenset(("run_command", "invoke_subagent", "run_workflow", "schedule"))
 _BG_TASK_DONE_RE_LIST: Tuple[re.Pattern[str], ...] = (
     re.compile(
-        r'Task id "(?:[^"]*/)?([^/"]+)"\s+(?:finished|was\s+killed|killed|cancelled|canceled|stopped|terminated)\b',
+        r'Task id "(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?([A-Za-z0-9][A-Za-z0-9_-]*)"\s+(?:finished|was\s+killed|killed|cancelled|canceled|stopped|terminated)\b',
         flags=re.IGNORECASE,
     ),
     re.compile(
@@ -1484,7 +1490,7 @@ _BG_TASK_DONE_RE_LIST: Tuple[re.Pattern[str], ...] = (
         flags=re.IGNORECASE,
     ),
     re.compile(
-        r"(?:killed|cancelled|canceled)\s+task[:\s]+\"?(?:[^/\s\"']*/)?(task-\d+)\"?",
+        r"(?:killed|cancelled|canceled)\s+task[:\s]+\"?(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)?(task-\d+)\"?",
         flags=re.IGNORECASE,
     ),
 )
@@ -1557,17 +1563,21 @@ def analyze_watchdog(
                 for pat in _BG_TASK_DONE_RE_LIST:
                     for m in pat.finditer(txt):
                         finished_tasks.add(m.group(1))
-                m_start = _BG_TASK_START_RE.search(txt)
-                if m_start:
-                    tid = m_start.group(1).strip()
-                    if tid:
-                        if _is_daemon_tool_call(matched_tc):
-                            daemon_tasks.add(tid)
-                        if is_current_round:
-                            ev_dt = parse_iso_datetime(str(obj.get("created_at") or "").strip())
-                            started_tasks[tid] = ev_dt.timestamp() if ev_dt is not None else None
-                        else:
-                            old_started_tasks.add(tid)
+                if ev_type == "GENERIC":
+                    tc_name = str(matched_tc.get("name") or "") if matched_tc else ""
+                    if (not tc_name or tc_name in _BG_CAPABLE_TOOLS) and "command exited with code" not in txt.lower():
+                        body_head = strip_generic_header(txt)
+                        m_start = _BG_TASK_START_RE.match(body_head)
+                        if m_start:
+                            tid = m_start.group(1).strip()
+                            if tid:
+                                if _is_daemon_tool_call(matched_tc):
+                                    daemon_tasks.add(tid)
+                                if is_current_round:
+                                    ev_dt = parse_iso_datetime(str(obj.get("created_at") or "").strip())
+                                    started_tasks[tid] = ev_dt.timestamp() if ev_dt is not None else None
+                                else:
+                                    old_started_tasks.add(tid)
 
     tasks_dir = os.path.join(conv_dir, ".system_generated", "tasks") if conv_dir else ""
     task_log_idle_map: Dict[str, int] = {}
@@ -1861,6 +1871,8 @@ def analyze_console_evolve(
     reviewed_ids = set(str(x) for x in evo_state.get("reviewed_conversation_ids") or [])
 
     registered_roles: Dict[str, str] = {}
+    active_conv_ids = set()
+    retired_high_watermark_ids = set()
     state_fault_workers: List[Dict[str, str]] = []
     st = load_state(state_dir)
     for comp_id, comp in (st.get("companies") or {}).items():
@@ -1869,19 +1881,30 @@ def analyze_console_evolve(
         ceo_id = str(comp.get("ceo_conversation_id") or "")
         if ceo_id:
             registered_roles[ceo_id] = "console"
+            active_conv_ids.add(ceo_id)
         for h in (comp.get("ceo_history") or []):
             if isinstance(h, dict) and h.get("conversation_id"):
-                registered_roles[str(h["conversation_id"])] = "console"
+                hcid = str(h["conversation_id"])
+                registered_roles[hcid] = "console"
+                retired_high_watermark_ids.add(hcid)
         for wid, w in (comp.get("workers") or {}).items():
             if not isinstance(w, dict):
                 continue
+            w_status = str(w.get("status") or "")
             wcid = str(w.get("conversation_id") or "")
             if wcid:
                 registered_roles[wcid] = "worker"
+                if w_status == "archived":
+                    retired_high_watermark_ids.add(wcid)
+                else:
+                    active_conv_ids.add(wcid)
             for wh in (w.get("history") or []):
                 if isinstance(wh, dict) and wh.get("conversation_id"):
-                    registered_roles[str(wh["conversation_id"])] = "worker"
-            w_status = str(w.get("status") or "")
+                    whcid = str(wh["conversation_id"])
+                    registered_roles[whcid] = "worker"
+                    retired_high_watermark_ids.add(whcid)
+            if w_status == "archived":
+                continue
             w_diag = str(w.get("last_diagnosis") or "")
             if w_status == "blocked" or w_diag in EVOLVE_STATE_FAULT_DIAGNOSES:
                 fault_id = wcid or f"state:{comp_id}:{wid}"
@@ -1895,6 +1918,7 @@ def analyze_console_evolve(
                     "role": "worker",
                     "detail": " | ".join(detail_parts),
                 })
+    retired_high_watermark_ids -= active_conv_ids
 
     candidates: List[Tuple[float, str, str, str]] = []
     if os.path.isdir(brain_root):
@@ -1951,7 +1975,7 @@ def analyze_console_evolve(
         events, _ = load_transcript(t_path)
         scanned_ids.append(cid)
         health = analyze_context_health(events, os.path.join(brain_root, cid), app_data_dir, profile=profile)
-        if health["should_rotate"]:
+        if health["should_rotate"] and cid not in retired_high_watermark_ids:
             signals["high_watermark_bloat"].append({
                 "conversation_id": cid,
                 "role": role,
