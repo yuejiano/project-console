@@ -11,7 +11,18 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from console_state import get_current_project_id, truncate_text
+from console_state import (
+    count_console_activity_workers,
+    format_console_activity_title,
+    format_console_title,
+    get_current_project_id,
+    load_state,
+    now_iso,
+    resolve_company,
+    strip_console_activity_badge,
+    truncate_text,
+    update_state,
+)
 
 
 DEFAULT_WORKER_MODEL = "gemini-helium-high"
@@ -401,6 +412,416 @@ def mark_conversation_read(
             "last_user_view_time": last_user_view_time,
         }
     return {"ok": True, "last_user_view_time": last_user_view_time}
+
+
+def _resolve_activity_badge_base_title(
+    company: Dict[str, Any],
+    company_id: str,
+    ceo_conv_id: str,
+    cache: Optional[Dict[str, Any]],
+) -> str:
+    """优先复用缓存或当前会话纯净 annotations.title，缺失时回退标准标题。"""
+    if isinstance(cache, dict) and str(cache.get("ceo_conversation_id") or "").strip() == ceo_conv_id:
+        cached_base = strip_console_activity_badge(str(cache.get("base_title") or "")).strip()
+        if cached_base:
+            return cached_base
+
+    fetch_fn = _resolve_hook("fetch_conversation_state", fetch_conversation_state)
+    try:
+        rpc_data = fetch_fn(ceo_conv_id)
+        conv_obj = extract_conversation_obj(rpc_data)
+        ann = conv_obj.get("annotations") if isinstance(conv_obj, dict) else None
+        raw_title = str(ann.get("title") or "").strip() if isinstance(ann, dict) else ""
+        cleaned_title = strip_console_activity_badge(raw_title).strip()
+        if cleaned_title:
+            return cleaned_title
+    except Exception:
+        pass
+
+    comp_name = str(company.get("name") or company_id).strip()
+    ceo_gen = int(company.get("ceo_generation", 1) or 1)
+    return format_console_title(comp_name, ceo_gen)
+
+
+def _check_badge_target_still_current(
+    comp_obj: Any,
+    expected_ceo_id: str,
+    expected_working: int,
+    expected_blocked: int,
+) -> Tuple[bool, str]:
+    """复核最新账本中的控制台会话 ID 与在途/遇阻计数是否仍与本次目标一致。"""
+    if not isinstance(comp_obj, dict):
+        return False, "company_missing"
+    if str(comp_obj.get("ceo_conversation_id") or "").strip() != expected_ceo_id:
+        return False, "ceo_changed"
+    live_w, live_b = count_console_activity_workers(comp_obj)
+    if (live_w, live_b) != (expected_working, expected_blocked):
+        return False, "counts_drifted"
+    return True, "ok"
+
+
+def _mark_badge_cache_dirty(
+    state_dir: str,
+    company_id: str,
+    ceo_conv_id: str,
+    base_title: str,
+    expected_working: int,
+    expected_blocked: int,
+) -> None:
+    """当改名 RPC 超时/失败但服务端可能已生效时，标记脏缓存以便下次对账自愈。"""
+    now_str = now_iso()
+
+    def _mut(st: Dict[str, Any]) -> None:
+        c_obj = (st.get("companies") or {}).get(company_id)
+        if not isinstance(c_obj, dict):
+            return
+        if str(c_obj.get("ceo_conversation_id") or "").strip() != ceo_conv_id:
+            return
+        cur_cache = c_obj.get("activity_badge_state")
+        if isinstance(cur_cache, dict) and str(cur_cache.get("ceo_conversation_id") or "").strip() == ceo_conv_id:
+            cached_w = cur_cache.get("working_count")
+            cached_b = cur_cache.get("blocked_count")
+            # 若并发进程已写入另一组非脏状态，不覆盖并发最新缓存
+            if (
+                not cur_cache.get("dirty")
+                and isinstance(cached_w, int)
+                and isinstance(cached_b, int)
+                and (cached_w, cached_b) != (expected_working, expected_blocked)
+            ):
+                live_w, live_b = count_console_activity_workers(c_obj)
+                if (live_w, live_b) == (cached_w, cached_b):
+                    return
+        eff_base = strip_console_activity_badge(str(base_title or "")).strip()
+        if not eff_base and isinstance(cur_cache, dict):
+            eff_base = strip_console_activity_badge(str(cur_cache.get("base_title") or "")).strip()
+        c_obj["activity_badge_state"] = {
+            "ceo_conversation_id": ceo_conv_id,
+            "working_count": None,
+            "blocked_count": None,
+            "base_title": eff_base,
+            "title": "",
+            "dirty": True,
+            "updated_at": now_str,
+        }
+
+    try:
+        update_state(state_dir, _mut)
+    except Exception:
+        pass
+
+
+def sync_console_activity_badge(
+    state_dir: str,
+    company_id: str,
+    *,
+    company: Optional[Dict[str, Any]] = None,
+    force_restore_clean: bool = False,
+) -> Dict[str, Any]:
+    """按在途/遇阻员工数幂等同步控制台标题末尾动态微标。
+
+    特性：
+    - 状态签名无变化且非脏时 0 RPC、0 刷盘（跨进程持久化缓存于 company.activity_badge_state）；
+    - RPC 超时/失败时标记 dirty=True 脏缓存，下次同步或 force_restore_clean=True 自动查服务端对账还原；
+    - 发出改名 RPC 前与锁内回写缓存前双重复核最新账本计数，严防过期快照或并发竞态覆盖活跃微标；
+    - 仅在状态跳变时更新标题，自适应蓝点防护：改名前本已未读绝不误消，改名前已读且改名后
+      异常变为未读（空闲态或 markedAsUnread 被置位）时才补调一次 mark_conversation_read；
+    - 全程降级容错，绝不抛出异常阻断派单、验收或守护主循环。
+    """
+    try:
+        cid = str(company_id or "").strip()
+        comp = company
+        if not isinstance(comp, dict):
+            state = load_state(state_dir)
+            resolved_cid, resolved_comp = resolve_company(state, cid or None)
+            if not isinstance(resolved_comp, dict):
+                return {"ok": False, "changed": False, "skipped": True, "reason": "company_not_found"}
+            cid = resolved_cid
+            comp = resolved_comp
+
+        ceo_conv_id = str(comp.get("ceo_conversation_id") or "").strip()
+        if not ceo_conv_id:
+            return {"ok": False, "changed": False, "skipped": True, "reason": "no_ceo_conversation"}
+
+        if force_restore_clean:
+            working_count, blocked_count = 0, 0
+        else:
+            working_count, blocked_count = count_console_activity_workers(comp)
+
+        raw_cache = comp.get("activity_badge_state")
+        cache = raw_cache if isinstance(raw_cache, dict) else None
+        cache_matches_ceo = bool(
+            cache is not None
+            and str(cache.get("ceo_conversation_id") or "").strip() == ceo_conv_id
+        )
+        cache_is_dirty = bool(cache_matches_ceo and cache is not None and cache.get("dirty") is True)
+
+        if not force_restore_clean:
+            # 全员空闲且该控制台从未挂载过微标：0 RPC、0 刷盘
+            if working_count == 0 and blocked_count == 0 and not cache_matches_ceo:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "skipped": True,
+                    "reason": "never_badged_and_clean",
+                    "working_count": 0,
+                    "blocked_count": 0,
+                    "title": "",
+                }
+
+            # 签名无变化且非脏缓存：0 RPC、0 刷盘
+            if (
+                cache_matches_ceo
+                and not cache_is_dirty
+                and cache is not None
+                and cache.get("working_count") == working_count
+                and cache.get("blocked_count") == blocked_count
+                and str(cache.get("title") or "").strip()
+            ):
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "skipped": True,
+                    "reason": "unchanged",
+                    "working_count": working_count,
+                    "blocked_count": blocked_count,
+                    "title": str(cache.get("title") or ""),
+                }
+
+        live_raw_title = ""
+        if force_restore_clean:
+            # force_restore_clean=True 绕过短路，直读服务端最新真实标题以对账是否残留尾标
+            fetch_fn = _resolve_hook("fetch_conversation_state", fetch_conversation_state)
+            try:
+                live_rpc = fetch_fn(ceo_conv_id)
+                live_conv = extract_conversation_obj(live_rpc)
+                live_ann = live_conv.get("annotations") if isinstance(live_conv, dict) else None
+                live_raw_title = str(live_ann.get("title") or "").strip() if isinstance(live_ann, dict) else ""
+            except Exception:
+                live_raw_title = ""
+            if live_raw_title:
+                base_title = strip_console_activity_badge(live_raw_title).strip()
+                if live_raw_title == base_title:
+                    # 服务端标题本来就干净：顺手清脏标，不发 update_conversation_annotations
+                    now_str = now_iso()
+
+                    def _clear_verified_clean(st: Dict[str, Any]) -> bool:
+                        c_obj = (st.get("companies") or {}).get(cid)
+                        still_ok, _ = _check_badge_target_still_current(
+                            c_obj, ceo_conv_id, 0, 0
+                        )
+                        if not still_ok:
+                            return False
+                        c_obj["activity_badge_state"] = {
+                            "ceo_conversation_id": ceo_conv_id,
+                            "working_count": 0,
+                            "blocked_count": 0,
+                            "base_title": base_title,
+                            "title": base_title,
+                            "dirty": False,
+                            "updated_at": now_str,
+                        }
+                        return True
+
+                    if cache_is_dirty or not cache_matches_ceo or cache is None or str(cache.get("title") or "") != base_title:
+                        update_state(state_dir, _clear_verified_clean)
+                    return {
+                        "ok": True,
+                        "changed": False,
+                        "skipped": True,
+                        "reason": "already_clean_verified",
+                        "working_count": 0,
+                        "blocked_count": 0,
+                        "base_title": base_title,
+                        "title": base_title,
+                    }
+            else:
+                base_title = _resolve_activity_badge_base_title(comp, cid, ceo_conv_id, cache)
+        else:
+            base_title = _resolve_activity_badge_base_title(comp, cid, ceo_conv_id, cache)
+
+        target_title = format_console_activity_title(base_title, working_count, blocked_count)
+        if not target_title:
+            return {
+                "ok": False,
+                "changed": False,
+                "skipped": True,
+                "reason": "empty_target_title",
+                "working_count": working_count,
+                "blocked_count": blocked_count,
+            }
+
+        # 目标标题未变化且非脏缓存（如交班刚重置缓存后遇到 0/0 空闲态）：不发改名 RPC
+        if (
+            not force_restore_clean
+            and not cache_is_dirty
+            and cache_matches_ceo
+            and cache is not None
+            and str(cache.get("title") or "") == target_title
+        ):
+            now_str = now_iso()
+
+            def _sync_clean_cache(st: Dict[str, Any]) -> bool:
+                c_obj = (st.get("companies") or {}).get(cid)
+                still_ok, _ = _check_badge_target_still_current(
+                    c_obj, ceo_conv_id, working_count, blocked_count
+                )
+                if not still_ok:
+                    return False
+                c_obj["activity_badge_state"] = {
+                    "ceo_conversation_id": ceo_conv_id,
+                    "working_count": working_count,
+                    "blocked_count": blocked_count,
+                    "base_title": base_title,
+                    "title": target_title,
+                    "dirty": False,
+                    "updated_at": now_str,
+                }
+                return True
+
+            update_state(state_dir, _sync_clean_cache)
+            return {
+                "ok": True,
+                "changed": False,
+                "skipped": True,
+                "reason": "title_already_clean",
+                "working_count": working_count,
+                "blocked_count": blocked_count,
+                "title": target_title,
+            }
+
+        # 第一道实时复核：发出改名 RPC 前重新读取最新账本，防过期快照覆盖并发活跃态
+        pre_state = load_state(state_dir)
+        pre_comp = (pre_state.get("companies") or {}).get(cid)
+        pre_ok, pre_reason = _check_badge_target_still_current(
+            pre_comp, ceo_conv_id, working_count, blocked_count
+        )
+        if not pre_ok:
+            return {
+                "ok": True,
+                "changed": False,
+                "skipped": True,
+                "reason": f"stale_before_rpc:{pre_reason}",
+                "working_count": working_count,
+                "blocked_count": blocked_count,
+                "title": "",
+            }
+
+        # 蓝点防护前采：仅在真正需要调用改名 RPC 时探测改名前是否已读
+        traj_fn = _resolve_hook("fetch_all_trajectory_summaries", fetch_all_trajectory_summaries)
+        before_known = False
+        before_info: Dict[str, Any] = {}
+        try:
+            before_traj = traj_fn()
+            if isinstance(before_traj, dict) and before_traj.get("ok"):
+                before_sum = (before_traj.get("summaries") or {}).get(ceo_conv_id)
+                if isinstance(before_sum, dict):
+                    before_info = extract_trajectory_unread_info(before_sum)
+                    before_known = True
+        except Exception:
+            before_known = False
+
+        upd_fn = _resolve_hook("update_conversation_annotations", update_conversation_annotations)
+        try:
+            upd_res = upd_fn(ceo_conv_id, title=target_title)
+        except Exception as exc:
+            _mark_badge_cache_dirty(state_dir, cid, ceo_conv_id, base_title, working_count, blocked_count)
+            return {
+                "ok": False,
+                "changed": False,
+                "skipped": False,
+                "dirty": True,
+                "error": f"{type(exc).__name__}: {exc}",
+                "working_count": working_count,
+                "blocked_count": blocked_count,
+                "title": target_title,
+            }
+        if not isinstance(upd_res, dict) or "error" in upd_res:
+            err_msg = str(upd_res.get("error") or "rpc_failed") if isinstance(upd_res, dict) else "unexpected_response"
+            _mark_badge_cache_dirty(state_dir, cid, ceo_conv_id, base_title, working_count, blocked_count)
+            return {
+                "ok": False,
+                "changed": False,
+                "skipped": False,
+                "dirty": True,
+                "error": err_msg,
+                "working_count": working_count,
+                "blocked_count": blocked_count,
+                "title": target_title,
+            }
+
+        # 蓝点防护后检：仅当改名前本已已读、且改名后触发假未读时才消除假蓝点（绝不误消真未读战报）
+        unread_guard_cleared = False
+        if before_known and not before_info.get("needs_mark_read"):
+            try:
+                after_traj = traj_fn()
+                if isinstance(after_traj, dict) and after_traj.get("ok"):
+                    after_sum = (after_traj.get("summaries") or {}).get(ceo_conv_id)
+                    if isinstance(after_sum, dict):
+                        after_info = extract_trajectory_unread_info(after_sum)
+                        became_marked_unread = bool(
+                            after_info.get("marked_as_unread") and not before_info.get("marked_as_unread")
+                        )
+                        if after_info.get("needs_mark_read") and (after_info.get("is_idle") or became_marked_unread):
+                            mr_fn = _resolve_hook("mark_conversation_read", mark_conversation_read)
+                            mr_res = mr_fn(
+                                ceo_conv_id,
+                                last_modified_time=str(after_info.get("last_modified_time") or ""),
+                            )
+                            unread_guard_cleared = bool(isinstance(mr_res, dict) and mr_res.get("ok"))
+            except Exception:
+                unread_guard_cleared = False
+
+        # 第二道实时复核：锁内回写缓存前复核最新账本计数，严防并发竞态把过期状态写进缓存
+        now_str = now_iso()
+
+        def _commit_badge_cache(st: Dict[str, Any]) -> Tuple[bool, str]:
+            c_obj = (st.get("companies") or {}).get(cid)
+            still_ok, reason = _check_badge_target_still_current(
+                c_obj, ceo_conv_id, working_count, blocked_count
+            )
+            if not still_ok:
+                return False, reason
+            c_obj["activity_badge_state"] = {
+                "ceo_conversation_id": ceo_conv_id,
+                "working_count": working_count,
+                "blocked_count": blocked_count,
+                "base_title": base_title,
+                "title": target_title,
+                "dirty": False,
+                "updated_at": now_str,
+            }
+            return True, "ok"
+
+        _, (committed, commit_reason) = update_state(state_dir, _commit_badge_cache)
+        if not committed:
+            return {
+                "ok": True,
+                "changed": False,
+                "skipped": True,
+                "reason": f"stale_before_cache_commit:{commit_reason}",
+                "working_count": working_count,
+                "blocked_count": blocked_count,
+                "base_title": base_title,
+                "title": target_title,
+                "unread_guard_cleared": unread_guard_cleared,
+            }
+        return {
+            "ok": True,
+            "changed": True,
+            "skipped": False,
+            "working_count": working_count,
+            "blocked_count": blocked_count,
+            "base_title": base_title,
+            "title": target_title,
+            "unread_guard_cleared": unread_guard_cleared,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "changed": False,
+            "skipped": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 def _extract_workspace_uris(meta_resp: Dict[str, Any]) -> List[str]:
@@ -1067,6 +1488,7 @@ _ORIG_HOOKS: Dict[str, Any] = {
     "update_conversation_annotations": update_conversation_annotations,
     "fetch_all_trajectory_summaries": fetch_all_trajectory_summaries,
     "mark_conversation_read": mark_conversation_read,
+    "sync_console_activity_badge": sync_console_activity_badge,
     "normalize_plan_execute_model_enum": normalize_plan_execute_model_enum,
     "send_message_to_conversation": send_message_to_conversation,
 }

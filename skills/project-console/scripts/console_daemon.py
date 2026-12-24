@@ -640,6 +640,7 @@ def run_poll_cycle(
             "ceo_conv_id": str(comp.get("ceo_conversation_id") or "").strip(),
             "company_name": str(comp.get("name") or cid),
             "unnotified_review_count": unnotified_review_count,
+            "activity_counts": core.count_console_activity_workers(comp),
         }
 
     _, merge_res = core.update_state(state_dir, _merge_poll)
@@ -650,6 +651,9 @@ def run_poll_cycle(
     events_to_send: List[Dict[str, Any]] = merge_res["events_to_send"]
     ceo_conv_id = str(merge_res["ceo_conv_id"] or "")
     company_name = str(merge_res["company_name"] or cid)
+    badge_working_count, badge_blocked_count = merge_res["activity_counts"]
+    badge_res = core.sync_console_activity_badge(state_dir, cid)
+    title_badge_changed = bool(isinstance(badge_res, dict) and badge_res.get("changed"))
 
     # 锁外投递战报（透传双模型配置，失败/缺失则降级纯文本并记告警日志）
     delivered = False
@@ -742,6 +746,9 @@ def run_poll_cycle(
         "company_id": cid,
         "ceo_conversation_id": ceo_conv_id,
         "working_count": working_count,
+        "blocked_count": badge_blocked_count,
+        "badge_working_count": badge_working_count,
+        "title_badge_changed": title_badge_changed,
         "new_events": new_events_count,
         "pending_count": pending_count_after,
         "delivered": delivered,
@@ -847,23 +854,33 @@ def main() -> int:
                         break
                 else:
                     consecutive_rpc_failures = 0
-                if res.get("new_events") or res.get("delivered") or res.get("delivery_error") or res.get("marked_read_count"):
+                if (
+                    res.get("new_events")
+                    or res.get("delivered")
+                    or res.get("delivery_error")
+                    or res.get("marked_read_count")
+                    or res.get("title_badge_changed")
+                ):
                     _append_log(
                         log_path,
                         f"cycle={cycle} working={res.get('working_count')} "
+                        f"blocked={res.get('blocked_count', 0)} "
                         f"new={res.get('new_events')} pending={res.get('pending_count')} "
                         f"delivered={res.get('delivered')} deferred={res.get('delivery_deferred')} "
                         f"marked_read={res.get('marked_read_count', 0)} "
+                        f"badge_changed={res.get('title_badge_changed', False)} "
                         f"err={res.get('delivery_error')}",
                     )
                 if (
                     res.get("working_count", 0) == 0
+                    and res.get("blocked_count", 0) == 0
                     and res.get("pending_count", 0) == 0
                     and res.get("unnotified_review_count", 0) == 0
                 ):
                     if idle_since is None:
                         idle_since = time.monotonic()
                     elif time.monotonic() - idle_since >= idle_exit_sec:
+                        core.sync_console_activity_badge(state_dir, company_id)
                         _append_log(log_path, f"连续空闲超过 {args.idle_exit_minutes} 分钟，自动优雅退出。")
                         break
                 else:
@@ -873,6 +890,15 @@ def main() -> int:
 
             time.sleep(interval)
     finally:
+        try:
+            st_exit = core.load_state(state_dir)
+            _, comp_exit = core.resolve_company(st_exit, company_id)
+            if isinstance(comp_exit, dict):
+                w_exit, b_exit = core.count_console_activity_workers(comp_exit)
+                if w_exit == 0 and b_exit == 0:
+                    core.sync_console_activity_badge(state_dir, company_id)
+        except Exception:
+            pass
         _cleanup_pid_file(pid_path)
         _append_log(log_path, f"守护进程已退出 pid={os.getpid()}")
 

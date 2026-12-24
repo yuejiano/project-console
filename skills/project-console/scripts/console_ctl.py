@@ -263,12 +263,12 @@ def _ensure_company(state_dir: str, company_id: Optional[str]):
 
 def _format_console_title(comp_name: str, gen: int) -> str:
     """生成活跃项目控制台统一标准标题。"""
-    return f"[项目控制台] {comp_name} #{gen}"
+    return core.format_console_title(comp_name, gen)
 
 
 def _format_handed_off_title(comp_name: str, gen: int) -> str:
     """生成已交班旧项目控制台统一标准标题。"""
-    return f"[已交班] {comp_name} #{gen}"
+    return core.format_handed_off_title(comp_name, gen)
 
 
 def _resolve_console_handoff_title(
@@ -279,7 +279,7 @@ def _resolve_console_handoff_title(
 ) -> Tuple[str, str]:
     """解析交班目标标题，默认硬锁为统一标准格式，返回 (new_title, ignored_custom_title)。"""
     standard_title = _format_console_title(comp_name, new_gen)
-    requested_title = str(raw_title or "").strip()
+    requested_title = core.strip_console_activity_badge(str(raw_title or "")).strip()
     if allow_custom_title and requested_title:
         return requested_title, ""
     if requested_title and requested_title != standard_title:
@@ -780,6 +780,7 @@ def cmd_hire(args: argparse.Namespace) -> int:
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_hire)
+    core.sync_console_activity_badge(state_dir, cid)
 
     out = {
         "ok": True,
@@ -1010,6 +1011,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return int(cur_w.get("rework_round", 0)), int(cur_w["dispatch_count"])
 
     _, (new_rework_round, new_dispatch_count) = core.update_state(state_dir, _commit_dispatch)
+    core.sync_console_activity_badge(state_dir, cid)
 
     out = {
         "ok": True,
@@ -1233,6 +1235,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
                         cur_w["last_marked_read_modified_time"] = mark_mod
 
                 core.update_state(state_dir, _record_mark_read)
+
+        if args.accept:
+            core.sync_console_activity_badge(state_dir, cid)
 
     out = {
         "ok": True,
@@ -1499,6 +1504,7 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_rotate)
+    core.sync_console_activity_badge(state_dir, cid)
 
     out: Dict[str, Any] = {
         "ok": True,
@@ -1795,6 +1801,14 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         c_obj["ceo_conversation_id"] = new_ceo_id
         c_obj["ceo_generation"] = new_gen
         c_obj["ceo_watermark_warned_conv_id"] = ""
+        c_obj["activity_badge_state"] = {
+            "ceo_conversation_id": new_ceo_id,
+            "working_count": None,
+            "blocked_count": None,
+            "base_title": core.strip_console_activity_badge(new_title).strip(),
+            "title": core.strip_console_activity_badge(new_title).strip(),
+            "updated_at": now_str,
+        }
         c_obj.pop("model_advice_dismissed_turn", None)
         if cli_model_spec is not None and cli_model_spec.get("mode") == "single":
             c_obj["ceo_model"] = new_model_id
@@ -2752,6 +2766,8 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
 
             ann = conv_obj.get("annotations") if isinstance(conv_obj.get("annotations"), dict) else {}
             cur_title = str(ann.get("title") or "").strip()
+            stripped_title = core.strip_console_activity_badge(cur_title).strip()
+            needs_strip_badge = bool(cur_title and stripped_title != cur_title)
             needs_archive = ann.get("archived") is not True
             needs_unpin = ann.get("pinned") is True
             # 若宿主侧已归档，但账本中明确记录 archived=False（如自归档瞬间被强杀未及回写），需幂等补标
@@ -2766,7 +2782,13 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                     needs_mark_read = True
                     last_mod = u_info["last_modified_time"]
 
-            if not needs_archive and not needs_unpin and not needs_mark_read and not needs_ledger_backfill:
+            if (
+                not needs_archive
+                and not needs_unpin
+                and not needs_strip_badge
+                and not needs_mark_read
+                and not needs_ledger_backfill
+            ):
                 already_clean.append({"company_id": c_id, "conversation_id": h_cid, "generation": h_gen})
                 continue
 
@@ -2775,6 +2797,8 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                 planned_actions.append("unpin")
             if needs_archive:
                 planned_actions.append("archive")
+            if needs_strip_badge:
+                planned_actions.append("strip_badge")
             if needs_mark_read:
                 planned_actions.append("mark_read")
             if needs_ledger_backfill:
@@ -2792,22 +2816,26 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
 
             item_archived = False
             item_unpinned = False
+            item_stripped_badge = False
             item_marked_read = False
             item_err: List[str] = []
 
-            if needs_archive or needs_unpin:
+            if needs_archive or needs_unpin or needs_strip_badge:
                 upd_kw: Dict[str, Any] = {}
                 if needs_archive:
                     upd_kw["archived"] = True
                 if needs_unpin:
                     upd_kw["pinned"] = False
-                if not cur_title or "[已交班]" not in cur_title:
+                if not cur_title or "[已交班]" not in stripped_title:
                     upd_kw["title"] = _format_handed_off_title(comp_name, h_gen)
+                elif needs_strip_badge:
+                    upd_kw["title"] = stripped_title
                 try:
                     upd_res = core.update_conversation_annotations(h_cid, **upd_kw)
                     if isinstance(upd_res, dict) and "error" not in upd_res:
                         item_archived = needs_archive
                         item_unpinned = needs_unpin
+                        item_stripped_badge = needs_strip_badge
                     else:
                         err_u = str(upd_res.get("error") or "rpc_failed") if isinstance(upd_res, dict) else "unexpected_response"
                         item_err.append(f"archive_or_unpin:{err_u}")
@@ -2825,7 +2853,7 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                 except Exception as exc:
                     item_err.append(f"mark_read:{type(exc).__name__}: {exc}")
 
-            if item_archived or item_unpinned or item_marked_read or needs_ledger_backfill:
+            if item_archived or item_unpinned or item_stripped_badge or item_marked_read or needs_ledger_backfill:
                 cleaned_entry: Dict[str, Any] = {
                     "company_id": c_id,
                     "conversation_id": h_cid,
@@ -2834,6 +2862,8 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                     "unpinned": item_unpinned,
                     "marked_read": item_marked_read,
                 }
+                if item_stripped_badge:
+                    cleaned_entry["stripped_badge"] = True
                 if needs_ledger_backfill:
                     cleaned_entry["ledger_backfilled"] = True
                 cleaned.append(cleaned_entry)
@@ -2958,6 +2988,7 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_archive)
+    core.sync_console_activity_badge(state_dir, cid)
 
     arch_msg = f"员工 `{worker_id}` 已归档并释放相关写锁" + ("，并已自动标为已读。" if marked_read else "。")
     _print_output(

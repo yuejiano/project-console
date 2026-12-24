@@ -297,7 +297,9 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 handoff="已完成框架搭建，继续实现核心函数。", handoff_file=None, archive_old=True, json=True,
             ))
             self.assertEqual(rc_rot, 0)
-            self.assertTrue(mock_arch.call_args.kwargs.get("archived"))
+            self.assertTrue(mock_arch.call_args_list[0].kwargs.get("archived"))
+            self.assertEqual(mock_arch.call_args_list[-1].args, ("ceo-conv-1",))
+            self.assertEqual(mock_arch.call_args_list[-1].kwargs.get("title"), "[项目控制台] TestCo #1 · ⏳1")
 
         with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
              mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-conv-2", "via": "StartCascade"}) as mock_create_ceo, \
@@ -5223,6 +5225,557 @@ class TestProjectConsolePlugin(unittest.TestCase):
             upper_short = os.path.join(root_parent, "RUNNER~1", "repo", "Docs", "README.md")
             with mock.patch("os.path.normcase", side_effect=lambda s: s.lower()):
                 self.assertEqual(core._to_repo_rel_norm(upper_short, long_base), "docs/readme.md")
+
+    def test_console_activity_badge_format_and_idempotent_strip(self) -> None:
+        base = "[项目控制台] DemoApp #2"
+        # 无尾标与各状态格式
+        self.assertEqual(core.strip_console_activity_badge(base), base)
+        self.assertEqual(core.strip_console_activity_badge(""), "")
+        self.assertEqual(core.format_console_activity_title(base, 0, 0), base)
+        self.assertEqual(core.format_console_activity_title(base, -1, 0), base)
+        self.assertEqual(core.format_console_activity_title(base, 1, 0), f"{base} · ⏳1")
+        self.assertEqual(core.format_console_activity_title(base, 0, 2), f"{base} · ⚠2")
+        self.assertEqual(core.format_console_activity_title(base, 3, 1), f"{base} · ⏳3 ⚠1")
+
+        # 幂等剥离（防叠罗汉）
+        stacked = f"{base} · ⏳1 · ⏳2 · ⚠1 · ⏳3 ⚠2"
+        once = core.strip_console_activity_badge(stacked)
+        twice = core.strip_console_activity_badge(once)
+        self.assertEqual(once, base)
+        self.assertEqual(twice, base)
+        # 重复挂载也绝不叠罗汉
+        rebadged = core.format_console_activity_title(f"{base} · ⏳1 · ⚠2", 2, 0)
+        self.assertEqual(rebadged, f"{base} · ⏳2")
+        # 保留标题中间的间隔号
+        mid_dot = "[项目控制台] Demo · Lab #3"
+        self.assertEqual(core.strip_console_activity_badge(f"{mid_dot} · ⏳1 ⚠2"), mid_dot)
+        # 标准标题与已交班标题绝不带尾标
+        self.assertEqual(core.format_console_title("DemoApp · ⏳2", 4), "[项目控制台] DemoApp #4")
+        self.assertEqual(core.format_handed_off_title("DemoApp · ⚠1", 3), "[已交班] DemoApp #3")
+
+        # 仅统计非 archived 的 working / blocked
+        comp = {
+            "workers": {
+                "a": {"status": "working"},
+                "b": {"status": "working"},
+                "c": {"status": "blocked"},
+                "d": {"status": "review"},
+                "e": {"status": "idle"},
+                "f": {"status": "archived"},
+            }
+        }
+        self.assertEqual(core.count_console_activity_workers(comp), (2, 1))
+        self.assertEqual(core.count_console_activity_workers({"workers": {}}), (0, 0))
+
+    def test_sync_console_activity_badge_transitions_zero_rpc_and_custom_title(self) -> None:
+        st = core.empty_state()
+        st["active_company_id"] = "badge-co"
+        st["companies"]["badge-co"] = {
+            "company_id": "badge-co",
+            "name": "DemoApp",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-badge-1",
+            "ceo_generation": 1,
+            "workers": {},
+        }
+        core.save_state(self.state_dir, st)
+
+        # 0) 从未挂标且全员空闲：0 RPC、0 刷盘
+        with mock.patch.object(core, "fetch_conversation_state") as m_fetch, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries") as m_traj, \
+             mock.patch.object(core, "update_conversation_annotations") as m_upd, \
+             mock.patch.object(core, "update_state") as m_save:
+            r0 = core.sync_console_activity_badge(self.state_dir, "badge-co")
+        self.assertTrue(r0["ok"])
+        self.assertFalse(r0["changed"])
+        m_fetch.assert_not_called()
+        m_traj.assert_not_called()
+        m_upd.assert_not_called()
+        m_save.assert_not_called()
+
+        custom_base = "[自定义标题] 我的控制台"
+        fake_conv = {"conversation": {"id": "ceo-badge-1", "annotations": {"title": custom_base}}}
+        fake_read_traj = {
+            "ok": True,
+            "summaries": {
+                "ceo-badge-1": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastModifiedTime": "2026-12-24T10:00:00.000Z",
+                    "annotations": {
+                        "lastUserViewTime": "2026-12-24T10:01:00.000Z",
+                        "markedAsUnread": False,
+                    },
+                }
+            },
+        }
+
+        def _set_statuses(status_map: dict[str, str]) -> None:
+            def _mut(s: dict) -> None:
+                ws = s["companies"]["badge-co"]["workers"]
+                ws.clear()
+                for k, v in status_map.items():
+                    ws[k] = {"worker_id": k, "status": v}
+            core.update_state(self.state_dir, _mut)
+
+        transitions = [
+            ({"w1": "working"}, f"{custom_base} · ⏳1"),
+            ({"w1": "working", "w2": "working"}, f"{custom_base} · ⏳2"),
+            ({"w1": "working", "w2": "blocked"}, f"{custom_base} · ⏳1 ⚠1"),
+            ({"w1": "review", "w2": "blocked"}, f"{custom_base} · ⚠1"),
+            ({"w1": "idle", "w2": "idle"}, custom_base),
+        ]
+        for idx, (status_map, expected_title) in enumerate(transitions):
+            _set_statuses(status_map)
+            with mock.patch.object(core, "fetch_conversation_state", return_value=fake_conv) as m_fetch, \
+                 mock.patch.object(core, "fetch_all_trajectory_summaries", return_value=fake_read_traj), \
+                 mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_upd, \
+                 mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}) as m_mr:
+                res = core.sync_console_activity_badge(self.state_dir, "badge-co")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["changed"])
+            self.assertEqual(res["title"], expected_title)
+            m_upd.assert_called_once_with("ceo-badge-1", title=expected_title)
+            # 改名后未触发假蓝点 -> 0 次多余 mark_conversation_read
+            m_mr.assert_not_called()
+            # 仅第一次查 GetConversation 获取基础标题，后续复用缓存
+            if idx > 0:
+                m_fetch.assert_not_called()
+
+            # 无跳变再次同步：0 RPC、0 刷盘
+            with mock.patch.object(core, "fetch_conversation_state") as m_f2, \
+                 mock.patch.object(core, "fetch_all_trajectory_summaries") as m_t2, \
+                 mock.patch.object(core, "update_conversation_annotations") as m_u2, \
+                 mock.patch.object(core, "update_state") as m_s2:
+                res_noop = core.sync_console_activity_badge(self.state_dir, "badge-co")
+            self.assertTrue(res_noop["ok"])
+            self.assertFalse(res_noop["changed"])
+            m_f2.assert_not_called()
+            m_t2.assert_not_called()
+            m_u2.assert_not_called()
+            m_s2.assert_not_called()
+
+        # 基础标题缺失时自动回退标准格式 [项目控制台] DemoApp #1
+        def _clear_cache_and_work(s: dict) -> None:
+            c = s["companies"]["badge-co"]
+            c.pop("activity_badge_state", None)
+            c["workers"] = {"w1": {"worker_id": "w1", "status": "working"}}
+
+        core.update_state(self.state_dir, _clear_cache_and_work)
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"error": "offline"}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_fb:
+            r_fb = core.sync_console_activity_badge(self.state_dir, "badge-co")
+        self.assertTrue(r_fb["ok"])
+        self.assertEqual(r_fb["title"], "[项目控制台] DemoApp #1 · ⏳1")
+        m_fb.assert_called_once_with("ceo-badge-1", title="[项目控制台] DemoApp #1 · ⏳1")
+
+    def test_sync_console_activity_badge_unread_guard_and_error_degrade(self) -> None:
+        st = core.empty_state()
+        st["active_company_id"] = "ug-co"
+        st["companies"]["ug-co"] = {
+            "company_id": "ug-co",
+            "name": "GuardApp",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ug-1",
+            "ceo_generation": 1,
+            "workers": {"w1": {"worker_id": "w1", "status": "working"}},
+        }
+        core.save_state(self.state_dir, st)
+
+        # 1) 改名前原本已未读（真实未读战报蓝点）：绝不误消！
+        unread_traj = {
+            "ok": True,
+            "summaries": {
+                "ceo-ug-1": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastModifiedTime": "2026-12-24T10:05:00.000Z",
+                    "annotations": {
+                        "lastUserViewTime": "2026-12-24T10:01:00.000Z",
+                        "markedAsUnread": True,
+                    },
+                }
+            },
+        }
+        with mock.patch.object(core, "fetch_conversation_state", return_value={}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value=unread_traj), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}) as m_mr1:
+            r1 = core.sync_console_activity_badge(self.state_dir, "ug-co")
+        self.assertTrue(r1["ok"])
+        self.assertFalse(r1["unread_guard_cleared"])
+        m_mr1.assert_not_called()
+
+        # 2) 改名前已读，改名后异常触发假蓝点（lastModifiedTime 被刷新）：精准消除 1 次
+        read_before = {
+            "ok": True,
+            "summaries": {
+                "ceo-ug-1": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastModifiedTime": "2026-12-24T10:00:00.000Z",
+                    "annotations": {
+                        "lastUserViewTime": "2026-12-24T10:01:00.000Z",
+                        "markedAsUnread": False,
+                    },
+                }
+            },
+        }
+        unread_after = {
+            "ok": True,
+            "summaries": {
+                "ceo-ug-1": {
+                    "status": "CASCADE_RUN_STATUS_IDLE",
+                    "lastModifiedTime": "2026-12-24T10:02:00.000Z",
+                    "annotations": {
+                        "lastUserViewTime": "2026-12-24T10:01:00.000Z",
+                        "markedAsUnread": False,
+                    },
+                }
+            },
+        }
+        core.update_state(self.state_dir, lambda s: s["companies"]["ug-co"]["workers"].clear())
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", side_effect=[read_before, unread_after]), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}) as m_mr2:
+            r2 = core.sync_console_activity_badge(self.state_dir, "ug-co")
+        self.assertTrue(r2["ok"])
+        self.assertTrue(r2["unread_guard_cleared"])
+        m_mr2.assert_called_once_with("ceo-ug-1", last_modified_time="2026-12-24T10:02:00.000Z")
+
+        # 3) RPC 抛异常或返回 error：降级容错绝不抛出异常，并标记 dirty=True 脏缓存防卡死
+        core.update_state(
+            self.state_dir,
+            lambda s: s["companies"]["ug-co"]["workers"].__setitem__("w2", {"worker_id": "w2", "status": "working"}),
+        )
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=RuntimeError("boom")):
+            r3 = core.sync_console_activity_badge(self.state_dir, "ug-co")
+        self.assertFalse(r3["ok"])
+        self.assertFalse(r3["changed"])
+        self.assertTrue(r3["dirty"])
+        self.assertIn("RuntimeError", r3["error"])
+        cached_after_err = core.load_state(self.state_dir)["companies"]["ug-co"]["activity_badge_state"]
+        self.assertTrue(cached_after_err["dirty"])
+        self.assertIsNone(cached_after_err["working_count"])
+        self.assertIsNone(cached_after_err["blocked_count"])
+
+    def test_activity_badge_lifecycle_hooks_ctl_daemon_and_handoff(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "p1", "environment_id": ""}):
+            rc_init = ctl.cmd_init(Namespace(
+                state_dir="", company_id="lc-co", name="LifeCo", workspace=self.repo_dir,
+                ceo_id="ceo-lc-1", project_id="", pin=False, json=True,
+            ))
+        self.assertEqual(rc_init, 0)
+
+        # 1) hire 0 延迟挂标 · ⏳1
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-lc-1", "via": "StartCascade"}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_hire_upd:
+            rc_hire = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="lc-co", worker_id="dev1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="实现特性",
+                prompt="开工", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_hire, 0)
+        m_hire_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1 · ⏳1")
+
+        # 1b) hire 时挂标 RPC 抛异常也绝不阻断主命令返回 0
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-lc-err", "via": "StartCascade"}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=RuntimeError("rpc down")):
+            rc_hire_err = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="lc-co", worker_id="dev2", role="dev", display_role="研发2",
+                mode="readonly", workspace="", branch="", task_title="容错验证",
+                prompt="开工", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_hire_err, 0)
+        # 清理 dev2 以便后续仅针对 dev1 验证 1 -> 0 还原
+        core.update_state(self.state_dir, lambda s: s["companies"]["lc-co"]["workers"].pop("dev2", None))
+
+        # 2) daemon 巡检识别完工转 review -> 自动还原纯净标题
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-lc-1", ".system_generated", "logs", "transcript_full.jsonl"),
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-23T14:00:00Z", "content": "go"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-23T14:01:00Z", "content": "done"},
+            ],
+        )
+
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"id": "w-lc-1", "state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_d_upd, \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}):
+            poll_res = daemon.run_poll_cycle(
+                state_dir=self.state_dir,
+                company_id="lc-co",
+                brain_root=self.brain_root,
+                app_data_dir=self.app_data,
+                debounce_seconds=0,
+            )
+        self.assertTrue(poll_res["ok"])
+        self.assertTrue(poll_res["title_badge_changed"])
+        m_d_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1")
+
+        # 3) dispatch 0 延迟重新挂标 · ⏳1；audit --accept 0 延迟还原纯净标题
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_disp_upd:
+            rc_disp = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="lc-co", worker_id="dev1", task_title="续派",
+                prompt="继续", prompt_file=None, rework=False, force=True, json=True,
+            ))
+        self.assertEqual(rc_disp, 0)
+        m_disp_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1 · ⏳1")
+
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"id": "w-lc-1", "state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_aud_upd:
+            rc_aud = ctl.cmd_audit(Namespace(
+                state_dir="", company_id="lc-co", worker_id="dev1", accept=True, release_lock=False, json=True,
+            ))
+        self.assertEqual(rc_aud, 0)
+        m_aud_upd.assert_called_once_with("ceo-lc-1", title="[项目控制台] LifeCo #1")
+
+        # 4) handoff-ceo 即使 --allow-custom-title 误传尾标，新旧窗口均绝不携带动态尾标
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-lc-2", "via": "StartCascade"}) as m_hc, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_hu, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}):
+            rc_hc = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="lc-co", summary="交班纯净标题", summary_file=None,
+                title="[自定义] LifeCo #2 · ⏳3 ⚠1", allow_custom_title=True, model=None,
+                apply_advice=False, archive_old=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_hc, 0)
+        self.assertEqual(m_hc.call_args.kwargs.get("title"), "[自定义] LifeCo #2")
+        self.assertEqual(m_hu.call_args_list[0].kwargs.get("title"), "[已交班] LifeCo #1")
+
+        # 5) archive-worker 归档后把工作中的员工移出计数并还原标题
+        core.update_state(
+            self.state_dir,
+            lambda s: s["companies"]["lc-co"]["workers"]["dev1"].__setitem__("status", "working"),
+        )
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"id": "w-lc-1", "state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_arch_upd:
+            rc_sync_first = core.sync_console_activity_badge(self.state_dir, "lc-co")
+            self.assertTrue(rc_sync_first["ok"])
+            self.assertEqual(rc_sync_first["title"], "[自定义] LifeCo #2 · ⏳1")
+            m_arch_upd.reset_mock()
+            rc_arch = ctl.cmd_archive_worker(Namespace(
+                state_dir="", company_id="lc-co", worker_id="dev1", json=True,
+            ))
+        self.assertEqual(rc_arch, 0)
+        self.assertEqual(m_arch_upd.call_args_list[-1].args, ("ceo-lc-2",))
+        self.assertEqual(m_arch_upd.call_args_list[-1].kwargs, {"title": "[自定义] LifeCo #2"})
+
+    def test_sync_console_activity_badge_timeout_dirty_cache_self_heal(self) -> None:
+        base = "[项目控制台] SelfHeal #1"
+        server_state = {"title": base}
+        st = core.empty_state()
+        st["active_company_id"] = "sh-co"
+        st["companies"]["sh-co"] = {
+            "company_id": "sh-co",
+            "name": "SelfHeal",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-sh-1",
+            "ceo_generation": 1,
+            "workers": {"w1": {"worker_id": "w1", "status": "working"}},
+            "ceo_history": [
+                {"generation": 0, "conversation_id": "ceo-sh-0", "archived": True},
+            ],
+        }
+        core.save_state(self.state_dir, st)
+
+        def _fake_fetch(cid: str):
+            if cid == "ceo-sh-0":
+                return {
+                    "conversation": {
+                        "id": "ceo-sh-0",
+                        "annotations": {"title": "[已交班] SelfHeal #0 · ⏳2", "archived": True, "pinned": False},
+                    }
+                }
+            return {"conversation": {"id": cid, "annotations": {"title": server_state["title"]}}}
+
+        # 1) working=1 时服务端实际挂上了 · ⏳1，但客户端 RPC 返回 timeout error -> 必须标脏缓存
+        def _timeout_but_applied(cid: str, title: str = ""):
+            server_state["title"] = title
+            return {"error": "TimeoutError: timed out"}
+
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=_fake_fetch), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=_timeout_but_applied):
+            r_err = core.sync_console_activity_badge(self.state_dir, "sh-co")
+        self.assertFalse(r_err["ok"])
+        self.assertTrue(r_err["dirty"])
+        self.assertEqual(server_state["title"], f"{base} · ⏳1")
+        dirty_cache = core.load_state(self.state_dir)["companies"]["sh-co"]["activity_badge_state"]
+        self.assertTrue(dirty_cache["dirty"])
+        self.assertIsNone(dirty_cache["working_count"])
+
+        # 2) 员工完工回到 (0, 0)：普通同步绝不卡死，自动将服务端还原纯净原名并清脏标
+        def _ok_upd(cid: str, title: str = ""):
+            server_state["title"] = title
+            return {"ok": True}
+
+        core.update_state(self.state_dir, lambda s: s["companies"]["sh-co"]["workers"].clear())
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=_fake_fetch), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=_ok_upd) as m_heal:
+            r_heal = core.sync_console_activity_badge(self.state_dir, "sh-co")
+        self.assertTrue(r_heal["ok"])
+        self.assertTrue(r_heal["changed"])
+        self.assertEqual(server_state["title"], base)
+        m_heal.assert_called_once_with("ceo-sh-1", title=base)
+        healed_cache = core.load_state(self.state_dir)["companies"]["sh-co"]["activity_badge_state"]
+        self.assertFalse(healed_cache["dirty"])
+        self.assertEqual(healed_cache["working_count"], 0)
+
+        # 3) force_restore_clean=True 绕过 (0, 0) 短路：服务端残余尾标立即还原；本已干净则 0 次改名 RPC
+        server_state["title"] = f"{base} · ⏳1"
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=_fake_fetch), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=_ok_upd) as m_force:
+            r_force = core.sync_console_activity_badge(self.state_dir, "sh-co", force_restore_clean=True)
+        self.assertTrue(r_force["ok"])
+        self.assertTrue(r_force["changed"])
+        self.assertEqual(server_state["title"], base)
+        m_force.assert_called_once_with("ceo-sh-1", title=base)
+
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=_fake_fetch), \
+             mock.patch.object(core, "update_conversation_annotations") as m_noop:
+            r_clean = core.sync_console_activity_badge(self.state_dir, "sh-co", force_restore_clean=True)
+        self.assertTrue(r_clean["ok"])
+        self.assertFalse(r_clean["changed"])
+        self.assertEqual(r_clean["reason"], "already_clean_verified")
+        m_noop.assert_not_called()
+
+        # 4) cleanup-handoffs 加固：历史已交班窗标题若残留尾标，自动改名剥离
+        out_buf: list[str] = []
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "fetch_conversation_state", side_effect=_fake_fetch), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_ch_upd, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = out_buf.append
+            rc_ch = ctl.cmd_cleanup_handoffs(Namespace(
+                state_dir="", company_id="sh-co", all_companies=False, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_ch, 0)
+        m_ch_upd.assert_called_once_with("ceo-sh-0", title="[已交班] SelfHeal #0")
+        ch_res = json.loads("".join(out_buf))
+        self.assertEqual(ch_res["cleaned_count"], 1)
+        self.assertTrue(ch_res["cleaned"][0]["stripped_badge"])
+
+    def test_sync_console_activity_badge_concurrent_stale_snapshot_guard(self) -> None:
+        base = "[项目控制台] RaceCo #1"
+        server_state = {"title": f"{base} · ⏳1"}
+        st = core.empty_state()
+        st["active_company_id"] = "rc-co"
+        st["companies"]["rc-co"] = {
+            "company_id": "rc-co",
+            "name": "RaceCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rc-1",
+            "ceo_generation": 1,
+            "workers": {},
+            "activity_badge_state": {
+                "ceo_conversation_id": "ceo-rc-1",
+                "working_count": 1,
+                "blocked_count": 0,
+                "base_title": base,
+                "title": f"{base} · ⏳1",
+                "dirty": False,
+            },
+        }
+        core.save_state(self.state_dir, st)
+
+        # 1) 传入过期 (0, 0) 快照，但磁盘最新账本已被并发进程设为 working=1 -> 第一道复核拦截，0 RPC
+        stale_idle_snapshot = json.loads(json.dumps(core.load_state(self.state_dir)["companies"]["rc-co"]))
+        core.update_state(
+            self.state_dir,
+            lambda s: s["companies"]["rc-co"]["workers"].__setitem__("w1", {"worker_id": "w1", "status": "working"}),
+        )
+        with mock.patch.object(core, "update_conversation_annotations") as m_stale_upd:
+            r_stale = core.sync_console_activity_badge(
+                self.state_dir, "rc-co", company=stale_idle_snapshot
+            )
+        self.assertTrue(r_stale["ok"])
+        self.assertFalse(r_stale["changed"])
+        self.assertIn("stale_before_rpc", r_stale["reason"])
+        m_stale_upd.assert_not_called()
+        self.assertEqual(server_state["title"], f"{base} · ⏳1")
+
+        # 2) RPC 执行期间并发进程将 w1 置为 working=1 并写入新缓存 -> 第二道锁内复核拦截，绝不把缓存洗成 0
+        core.update_state(self.state_dir, lambda s: s["companies"]["rc-co"]["workers"].clear())
+
+        def _concurrent_hire_during_rpc(cid: str, title: str = ""):
+            def _race(s: dict) -> None:
+                c = s["companies"]["rc-co"]
+                c["workers"]["w_new"] = {"worker_id": "w_new", "status": "working"}
+                c["activity_badge_state"] = {
+                    "ceo_conversation_id": "ceo-rc-1",
+                    "working_count": 1,
+                    "blocked_count": 0,
+                    "base_title": base,
+                    "title": f"{base} · ⏳1",
+                    "dirty": False,
+                }
+            core.update_state(self.state_dir, _race)
+            return {"ok": True}
+
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False, "summaries": {}}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=_concurrent_hire_during_rpc):
+            r_race = core.sync_console_activity_badge(self.state_dir, "rc-co")
+        self.assertTrue(r_race["ok"])
+        self.assertFalse(r_race["changed"])
+        self.assertIn("stale_before_cache_commit", r_race["reason"])
+        after_race_cache = core.load_state(self.state_dir)["companies"]["rc-co"]["activity_badge_state"]
+        self.assertEqual(after_race_cache["working_count"], 1)
+        self.assertEqual(after_race_cache["title"], f"{base} · ⏳1")
+
+        # 3) 守护 main() 退出进入 finally 瞬间并发进程已派新活 -> 绝不覆盖活跃标题或将缓存洗成 0
+        core.update_state(self.state_dir, lambda s: s["companies"]["rc-co"]["workers"].clear())
+        orig_load_state = core.load_state
+        load_calls = {"n": 0}
+
+        def _load_with_race_on_finally(sdir: str):
+            res = orig_load_state(sdir)
+            load_calls["n"] += 1
+            # 第一次是 finally 内的 st_exit 读取（此时尚为 0/0），随后立即模拟并发进程派单为 working=1
+            if load_calls["n"] == 1:
+                def _bg_hire(s: dict) -> None:
+                    c = s["companies"]["rc-co"]
+                    c["workers"]["w_bg"] = {"worker_id": "w_bg", "status": "working"}
+                    c["activity_badge_state"] = {
+                        "ceo_conversation_id": "ceo-rc-1",
+                        "working_count": 1,
+                        "blocked_count": 0,
+                        "base_title": base,
+                        "title": f"{base} · ⏳1",
+                        "dirty": False,
+                    }
+                core.update_state(self.state_dir, _bg_hire)
+            return res
+
+        with mock.patch("sys.argv", ["console_daemon.py", "--company-id", "rc-co", "--state-dir", self.state_dir]), \
+             mock.patch.object(daemon, "run_poll_cycle", return_value={"ok": False, "error": "stop"}), \
+             mock.patch.object(core, "load_state", side_effect=_load_with_race_on_finally), \
+             mock.patch.object(core, "update_conversation_annotations") as m_daemon_exit_upd:
+            rc_daemon = daemon.main()
+        self.assertEqual(rc_daemon, 0)
+        m_daemon_exit_upd.assert_not_called()
+        final_cache = orig_load_state(self.state_dir)["companies"]["rc-co"]["activity_badge_state"]
+        self.assertEqual(final_cache["working_count"], 1)
+        self.assertEqual(final_cache["title"], f"{base} · ⏳1")
 
 
 if __name__ == "__main__":

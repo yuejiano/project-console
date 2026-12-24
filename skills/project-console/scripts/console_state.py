@@ -608,3 +608,75 @@ def release_worker_locks(company: Dict[str, Any], worker_id: str) -> List[str]:
             locks.pop(lock_key, None)
             released.append(lock_key)
     return released
+
+
+# ==============================================================================
+# 项目控制台标题格式与尾部极简动态活动微标
+# ==============================================================================
+
+CONSOLE_ACTIVITY_BADGE_RE = re.compile(
+    r"(?:\s*·\s*(?:⏳\d+(?:\s+⚠\d+)?|⚠\d+))+\s*$"
+)
+
+
+def strip_console_activity_badge(title: str) -> str:
+    """幂等剥离标题末尾由本功能生成的动态活动微标（防止重复挂载叠罗汉）。"""
+    raw = str(title or "")
+    if not raw:
+        return ""
+    cleaned = CONSOLE_ACTIVITY_BADGE_RE.sub("", raw)
+    return cleaned.rstrip() if cleaned != raw else raw
+
+
+def format_console_title(comp_name: str, gen: int) -> str:
+    """生成活跃项目控制台统一标准纯净标题（绝不携带动态尾标）。"""
+    clean_name = strip_console_activity_badge(str(comp_name or "").strip())
+    return f"[项目控制台] {clean_name} #{gen}"
+
+
+def format_handed_off_title(comp_name: str, gen: int) -> str:
+    """生成已交班旧项目控制台统一标准纯净标题（绝不携带动态尾标）。"""
+    clean_name = strip_console_activity_badge(str(comp_name or "").strip())
+    return f"[已交班] {clean_name} #{gen}"
+
+
+def format_console_activity_title(
+    base_title: str,
+    working_count: int,
+    blocked_count: int = 0,
+) -> str:
+    """在纯净基础标题最末尾挂载极简状态微标，全员空闲时还原纯净标题。"""
+    clean_base = strip_console_activity_badge(str(base_title or "")).strip()
+    if not clean_base:
+        return ""
+    working = max(0, int(working_count or 0))
+    blocked = max(0, int(blocked_count or 0))
+    if working <= 0 and blocked <= 0:
+        return clean_base
+    if working > 0 and blocked <= 0:
+        return f"{clean_base} · ⏳{working}"
+    if working <= 0 and blocked > 0:
+        return f"{clean_base} · ⚠{blocked}"
+    return f"{clean_base} · ⏳{working} ⚠{blocked}"
+
+
+def count_console_activity_workers(company: Optional[Dict[str, Any]]) -> Tuple[int, int]:
+    """统计项目下非归档员工中的 (working_count, blocked_count)。"""
+    if not isinstance(company, dict):
+        return 0, 0
+    workers = company.get("workers")
+    if not isinstance(workers, dict):
+        return 0, 0
+    working_count = 0
+    blocked_count = 0
+    for w in workers.values():
+        if not isinstance(w, dict):
+            continue
+        status = str(w.get("status") or "").strip()
+        if status == "archived":
+            continue
+        if status == "working":
+            working_count += 1
+        elif status == "blocked":
+            blocked_count += 1
+    return working_count, blocked_count

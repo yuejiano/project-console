@@ -10,6 +10,7 @@
 
 from console_state import (  # noqa: F401
     CONSTRAINTS_FILENAME,
+    CONSOLE_ACTIVITY_BADGE_RE,
     DAEMON_LOG_FILENAME,
     DAEMON_PID_FILENAME,
     EVOLVE_STATE_FILENAME,
@@ -25,8 +26,12 @@ from console_state import (  # noqa: F401
     _save_state_unlocked,
     acquire_write_lock,
     configure_utf8_stdio,
+    count_console_activity_workers,
     empty_state,
     fcntl,
+    format_console_activity_title,
+    format_console_title,
+    format_handed_off_title,
     get_app_data_dir,
     get_brain_root,
     get_company_dir,
@@ -55,6 +60,7 @@ from console_state import (  # noqa: F401
     slugify_id,
     stable_short_hash,
     state_file_lock,
+    strip_console_activity_badge,
     truncate_text,
     update_state,
 )
@@ -88,6 +94,7 @@ from console_rpc import (  # noqa: F401
     normalize_plan_execute_model_enum,
     resolve_worker_model_spec,
     send_message_to_conversation,
+    sync_console_activity_badge,
     update_conversation_annotations,
 )
 
@@ -166,11 +173,17 @@ __all__ = [
     "CONSTRAINTS_FILENAME",
     "DAEMON_PID_FILENAME",
     "DAEMON_LOG_FILENAME",
+    "CONSOLE_ACTIVITY_BADGE_RE",
     "PROFILE_FILENAME",
     "FALLBACK_PROFILE_FILENAME",
     "EVOLVE_STATE_FILENAME",
     "CompanyNotFoundError",
     "configure_utf8_stdio",
+    "strip_console_activity_badge",
+    "format_console_title",
+    "format_handed_off_title",
+    "format_console_activity_title",
+    "count_console_activity_workers",
     "now_iso",
     "now_epoch",
     "truncate_text",
@@ -226,6 +239,7 @@ __all__ = [
     "resolve_worker_model_spec",
     "build_single_model_cascade_config",
     "send_message_to_conversation",
+    "sync_console_activity_badge",
     "create_conversation_and_send",
     # console_git
     "READONLY_SHELL_WRITE_PATTERNS",
