@@ -2548,6 +2548,87 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(res_down["new_model"], "gemini-helium-high")
         self.assertEqual(mock_down.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M556")
 
+    def test_cpu_throttle_guard_injected_without_duplication(self) -> None:
+        required_tokens = (
+            "BelowNormal",
+            "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "OPENCV_FOR_THREADS_NUM",
+            "ORT_NUM_THREADS",
+            "nice -n 10",
+        )
+        # 1) _build_worker_ticket 首派/续派精简注入，且 body 已含约束时不重复注入
+        t_first = ctl._build_worker_ticket("c1", "Demo", "w1", "研发", "readonly", self.repo_dir, "首派", "实现功能", "", is_followup=False)
+        for tok in required_tokens:
+            self.assertIn(tok, t_first)
+        self.assertEqual(t_first.count("BelowNormal"), 1)
+        self.assertIn("PriorityClass='BelowNormal'", t_first)
+
+        t_follow = ctl._build_worker_ticket("c1", "Demo", "w1", "研发", "readonly", self.repo_dir, "续派", "继续优化", "", is_followup=True)
+        for tok in required_tokens:
+            self.assertIn(tok, t_follow)
+        self.assertEqual(t_follow.count("BelowNormal"), 1)
+        self.assertLess(len(t_follow), len(t_first))
+
+        # 已有约束的正文不重复注入
+        existing_body = "已约定 BelowNormal 与 OMP_NUM_THREADS=4。"
+        t_dedup = ctl._build_worker_ticket("c1", "Demo", "w1", "研发", "readonly", self.repo_dir, "去重", existing_body, "", is_followup=True)
+        self.assertEqual(t_dedup.count("BelowNormal"), 1)
+        self.assertEqual(t_dedup.count("OMP_NUM_THREADS"), 1)
+        self.assertNotIn("前台防卡顿礼让", t_dedup)
+
+        # 2) 端到端验证 hire / dispatch / rotate-worker 三处拼装的工单正文均带礼让约束且不重复
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"workspace_uris": [], "project_id": "proj-1", "environment_id": ""}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="cpu", name="CpuCo", workspace=self.repo_dir, ceo_id="ceo-cpu", project_id="", pin=False, json=True))
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-cpu-1", "via": "StartCascade"}) as mock_hire:
+            rc_h = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="cpu", worker_id="dev-cpu", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="开发", prompt="做回归测试",
+                prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_h, 0)
+        hire_prompt = mock_hire.call_args.kwargs["prompt_text"]
+        self.assertIn("BelowNormal", hire_prompt)
+        self.assertIn("OMP_NUM_THREADS", hire_prompt)
+        self.assertEqual(hire_prompt.count("BelowNormal"), 1)
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as mock_disp:
+            rc_d = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="cpu", worker_id="dev-cpu", task_title="续派压测",
+                prompt="跑一次压测", prompt_file=None, model=None, rework=False, force=False, json=True,
+            ))
+        self.assertEqual(rc_d, 0)
+        disp_prompt = mock_disp.call_args.args[1]
+        self.assertIn("BelowNormal", disp_prompt)
+        self.assertIn("OMP_NUM_THREADS", disp_prompt)
+        self.assertEqual(disp_prompt.count("BelowNormal"), 1)
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-cpu-2", "via": "StartCascade"}) as mock_rot, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
+            rc_r = ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="cpu", worker_id="dev-cpu", task_title="接力压测",
+                handoff="接力执行剩余用例", handoff_file=None, model=None, archive_old=True, json=True,
+            ))
+        self.assertEqual(rc_r, 0)
+        rot_prompt = mock_rot.call_args.kwargs["prompt_text"]
+        self.assertIn("BelowNormal", rot_prompt)
+        self.assertIn("OMP_NUM_THREADS", rot_prompt)
+        self.assertEqual(rot_prompt.count("BelowNormal"), 1)
+
+        # 3) 文档中应包含重型压测错峰提醒
+        skill_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "SKILL.md")
+        templates_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "references", "templates.md")
+        with open(skill_path, "r", encoding="utf-8") as fh:
+            self.assertIn("错峰", fh.read())
+        with open(templates_path, "r", encoding="utf-8") as fh:
+            self.assertIn("错峰", fh.read())
+
 
 if __name__ == "__main__":
     unittest.main()

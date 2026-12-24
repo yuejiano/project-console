@@ -76,6 +76,25 @@ def _tail_reply_text(text: str, limit: int) -> str:
     return marker + body[-keep:]
 
 
+_CPU_THROTTLE_GUARD_RULE = (
+    "- **前台防卡顿礼让**：优先跑定向验证；跑全量测试、编译构建、OCR/视觉/AI推理或重度批处理前，"
+    "Windows PowerShell 须先执行 `[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass='BelowNormal'` "
+    "并设 `$env:OMP_NUM_THREADS='4'; $env:OPENBLAS_NUM_THREADS='4'; $env:MKL_NUM_THREADS='4'; "
+    "$env:NUMEXPR_NUM_THREADS='4'; $env:OPENCV_FOR_THREADS_NUM='4'; $env:ORT_NUM_THREADS='4'`"
+    "（Unix 用 `nice -n 10` 及同类环境变量），防打满 CPU 卡死前台。"
+)
+_CPU_THROTTLE_FOLLOWUP_RULE = (
+    "- **前台防卡顿礼让**：重度任务仍须优先定向验证，并先设 `BelowNormal`（Unix `nice -n 10`）"
+    "与 `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`MKL_NUM_THREADS`/`NUMEXPR_NUM_THREADS`/`OPENCV_FOR_THREADS_NUM`/`ORT_NUM_THREADS` 均为 `4`。"
+)
+
+
+def _has_cpu_throttle_guard(text: str) -> bool:
+    """判定工单正文是否已自带 CPU 礼让约束，避免重复注入造成臃肿。"""
+    body = str(text or "")
+    return ("BelowNormal" in body) and ("OMP_NUM_THREADS" in body)
+
+
 def _build_worker_ticket(
     company_id: str,
     company_name: str,
@@ -104,16 +123,24 @@ def _build_worker_ticket(
     ]
     if _has_substantive_constraints(constraints_path):
         lines.append(f"全局红线账本：`{constraints_path}`（开工前请先读取确认）")
-    lines.extend([
-        "",
-        "## 任务要求",
-        body.strip(),
-        "",
+    trimmed_body = body.strip()
+    protocol_lines = [
         "## 纪律与回报协议",
         "- 你是执行员工，严禁扮演项目控制台/CEO、严禁初始化项目账本或招聘新员工。",
         "- 遇到需要人工介入的真实阻塞（扫码、验证码、权限审批、关键歧义拍板）时，立即停下并回报 `blocked`。",
+    ]
+    if not _has_cpu_throttle_guard(trimmed_body):
+        protocol_lines.append(_CPU_THROTTLE_FOLLOWUP_RULE if is_followup else _CPU_THROTTLE_GUARD_RULE)
+    protocol_lines.extend([
         "- 完工或遇阻后，建议执行以下命令回报精简结果（若环境受限无法运行，直接在最终回复中输出结构化交付摘要即可）：",
         f'  `python -B "{ctl_script}" report-done --company-id "{company_id}" --worker-id "{worker_id}" --status done --summary "<不超过200字的结果摘要>"`',
+    ])
+    lines.extend([
+        "",
+        "## 任务要求",
+        trimmed_body,
+        "",
+        *protocol_lines,
     ])
     return "\n".join(lines)
 
