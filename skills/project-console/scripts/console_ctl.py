@@ -420,7 +420,7 @@ def cmd_hire(args: argparse.Namespace) -> int:
             ex = (c_obj.get("workers") or {}).get(worker_id)
             if isinstance(ex, dict) and ex.get("status") != "archived" and not args.replace:
                 return False, f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker"
-            return core.acquire_write_lock(c_obj, repo_dir, worker_id)
+            return core.acquire_write_lock(c_obj, repo_dir, worker_id, state=st, current_company_id=cid)
 
         _, (ok_lock, lock_msg) = core.update_state(state_dir, _reserve_lock)
         if not ok_lock:
@@ -665,7 +665,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             norm_repo = core.normalize_repo_path(repo_dir)
             prev_lock = (c_obj.get("write_locks") or {}).get(norm_repo)
             already_held_by_self = isinstance(prev_lock, dict) and str(prev_lock.get("worker_id") or "") == worker_id
-            ok_l, msg_l = core.acquire_write_lock(c_obj, repo_dir, worker_id)
+            ok_l, msg_l = core.acquire_write_lock(c_obj, repo_dir, worker_id, state=st, current_company_id=cid)
             return ok_l, msg_l, bool(ok_l and not already_held_by_self)
 
         _, (ok_lock, lock_msg, lock_newly_acquired) = core.update_state(state_dir, _acquire_disp_lock)
@@ -1806,7 +1806,7 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
         c_obj = (st.get("companies") or {}).get(cid)
         if not isinstance(c_obj, dict):
             return
-        core.release_write_lock(c_obj, repo_dir, worker_id)
+        core.release_worker_locks(c_obj, worker_id)
         cur_w = (c_obj.get("workers") or {}).get(worker_id)
         if isinstance(cur_w, dict):
             cur_w["status"] = "archived"

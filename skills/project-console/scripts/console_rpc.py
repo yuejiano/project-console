@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""项目控制台 (Project Console) 本地 RPC 通信、模型解析与双模型/单模型配置构造模块。"""
+
+import copy
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+from console_state import get_current_project_id, truncate_text
+
+
+DEFAULT_WORKER_MODEL = "gemini-helium-high"
+DEFAULT_WORKER_MODEL_ENUM = "MODEL_PLACEHOLDER_M556"
+DEFAULT_WORKER_MODEL_LABEL = "Gemini Helium (High)"
+
+# 常用模型静态兜底映射表（当 GetCascadeModelConfigData 不可用或未命中时使用）
+STATIC_MODEL_SPECS: Tuple[Dict[str, Any], ...] = (
+    {
+        "enum": "MODEL_PLACEHOLDER_M556",
+        "model_id": "gemini-helium-high",
+        "label": "Gemini Helium (High)",
+        "aliases": ("helium-high", "gemini-helium-high", "gemini-4-helium-high"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M559",
+        "model_id": "gemini-helium-xhigh",
+        "label": "Gemini Helium (XHigh)",
+        "aliases": ("helium-xhigh", "gemini-helium-xhigh", "gemini-4-helium-xhigh"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M557",
+        "model_id": "gemini-helium-medium",
+        "label": "Gemini Helium (Medium)",
+        "aliases": ("helium-medium", "gemini-helium-medium", "gemini-4-helium-medium"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M558",
+        "model_id": "gemini-helium-low",
+        "label": "Gemini Helium (Low)",
+        "aliases": ("helium-low", "gemini-helium-low", "gemini-4-helium-low"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M532",
+        "model_id": "gemini-4-neon-high",
+        "label": "Gemini Neon (High)",
+        "aliases": ("neon-high", "gemini-neon-high", "gemini-4-neon-high"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M535",
+        "model_id": "gemini-4-neon-xhigh",
+        "label": "Gemini Neon (XHigh)",
+        "aliases": ("neon-xhigh", "gemini-neon-xhigh", "gemini-4-neon-xhigh"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M533",
+        "model_id": "gemini-4-neon-medium",
+        "label": "Gemini Neon (Medium)",
+        "aliases": ("neon-medium", "gemini-neon-medium", "gemini-4-neon-medium"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M534",
+        "model_id": "gemini-4-neon-low",
+        "label": "Gemini Neon (Low)",
+        "aliases": ("neon-low", "gemini-neon-low", "gemini-4-neon-low"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M427",
+        "model_id": "gemini-4-carbon-high",
+        "label": "Gemini Carbon (High)",
+        "aliases": ("carbon-high", "gemini-carbon-high", "gemini-4-carbon-high"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M437",
+        "model_id": "gemini-4-carbon-medium",
+        "label": "Gemini Carbon (Medium)",
+        "aliases": ("carbon-medium", "gemini-carbon-medium", "gemini-4-carbon-medium"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M438",
+        "model_id": "gemini-4-carbon-low",
+        "label": "Gemini Carbon (Low)",
+        "aliases": ("carbon-low", "gemini-carbon-low", "gemini-4-carbon-low"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M525",
+        "model_id": "gemini-4-hydrogen-high",
+        "label": "Gemini Hydrogen (High)",
+        "aliases": ("hydrogen-high", "gemini-hydrogen-high", "gemini-4-hydrogen-high"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M528",
+        "model_id": "gemini-4-hydrogen-xhigh",
+        "label": "Gemini Hydrogen (XHigh)",
+        "aliases": ("hydrogen-xhigh", "gemini-hydrogen-xhigh", "gemini-4-hydrogen-xhigh"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M526",
+        "model_id": "gemini-4-hydrogen-medium",
+        "label": "Gemini Hydrogen (Medium)",
+        "aliases": ("hydrogen-medium", "gemini-hydrogen-medium", "gemini-4-hydrogen-medium"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M527",
+        "model_id": "gemini-4-hydrogen-low",
+        "label": "Gemini Hydrogen (Low)",
+        "aliases": ("hydrogen-low", "gemini-hydrogen-low", "gemini-4-hydrogen-low"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M537",
+        "model_id": "gemini-pro-orchestrator-neon",
+        "label": "Orchestrator (Neon)",
+        "aliases": ("orchestrator-neon", "gemini-pro-orchestrator-neon"),
+    },
+    {
+        "enum": "MODEL_PLACEHOLDER_M667",
+        "model_id": "gemini-pro-orchestrator",
+        "label": "Orchestrator (Carbon)",
+        "aliases": ("orchestrator-carbon", "gemini-pro-orchestrator-carbon", "gemini-pro-orchestrator"),
+    },
+)
+
+
+def _resolve_hook(name: str, local_func: Any) -> Any:
+    """兼容 mock.patch('console_core.xxx') / mock.patch.object(core, 'xxx')，同时支持子模块独立导入与直接 patch。"""
+    core_mod = sys.modules.get("console_core")
+    if core_mod is not None:
+        attr = getattr(core_mod, name, None)
+        orig = _ORIG_HOOKS.get(name)
+        if attr is not None and attr is not orig:
+            return attr
+    return local_func
+
+
+# ==============================================================================
+# 本地 RPC 封装（Connect HTTP+JSON）
+# ==============================================================================
+
+
+def _post_rpc_json(
+    service_name: str,
+    method: str,
+    body: Dict[str, Any],
+    timeout: int = 10,
+) -> Dict[str, Any]:
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if not addr or not token:
+        return {"error": "missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN"}
+
+    url = f"http://{addr}/{service_name}/{method}"
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": token,
+    }
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {"error": "unexpected RPC response"}
+    except urllib.error.HTTPError as exc:
+        body_text = ""
+        try:
+            body_text = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        return {"error": f"HTTP {exc.code}: {exc.reason}", "detail": body_text}
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def call_conversation_service(method: str, body: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
+    return _post_rpc_json("product.v1.ConversationService", method, body, timeout=timeout)
+
+
+def call_language_server_service(method: str, body: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
+    return _post_rpc_json("exa.language_server_pb.LanguageServerService", method, body, timeout=timeout)
+
+
+def fetch_conversation_state(conv_id: str) -> Dict[str, Any]:
+    if not conv_id:
+        return {"error": "empty conversation_id"}
+    fn = _resolve_hook("call_conversation_service", call_conversation_service)
+    return fn("GetConversation", {"conversationId": conv_id}, timeout=8)
+
+
+def extract_conversation_obj(rpc_data: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(rpc_data, dict):
+        return {}
+    conv = rpc_data.get("conversation")
+    if isinstance(conv, dict):
+        return conv
+    if "id" in rpc_data:
+        return rpc_data
+    return {}
+
+
+def extract_conv_title(conv: Dict[str, Any], max_len: int = 80) -> str:
+    if not isinstance(conv, dict):
+        return ""
+    ann = conv.get("annotations")
+    if isinstance(ann, dict):
+        title = str(ann.get("title") or "").strip()
+        if title:
+            return title
+    state = conv.get("state")
+    if isinstance(state, dict):
+        summary = re.sub(r"\s+", " ", str(state.get("summary") or "")).strip()
+        if summary:
+            return truncate_text(summary, max_len, compact=True)
+    return ""
+
+
+def extract_run_state(rpc_data: Dict[str, Any]) -> str:
+    conv = extract_conversation_obj(rpc_data)
+    state = conv.get("state") if isinstance(conv, dict) else None
+    if isinstance(state, dict):
+        rs = str(state.get("runState") or "").strip()
+        if rs:
+            return rs
+    return "UNKNOWN"
+
+
+def update_conversation_annotations(
+    conv_id: str,
+    title: Optional[str] = None,
+    pinned: Optional[bool] = None,
+    archived: Optional[bool] = None,
+    tags: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    if not conv_id:
+        return {"error": "empty conversation_id"}
+    annotations: Dict[str, Any] = {}
+    if title is not None:
+        annotations["title"] = title
+    if pinned is not None:
+        annotations["pinned"] = bool(pinned)
+    if archived is not None:
+        annotations["archived"] = bool(archived)
+    if tags is not None:
+        annotations["tags"] = list(tags)
+    if not annotations:
+        return {"ok": True}
+    fn = _resolve_hook("call_conversation_service", call_conversation_service)
+    return fn(
+        "UpdateConversation",
+        {"conversationId": conv_id, "annotations": annotations},
+        timeout=10,
+    )
+
+
+def _extract_workspace_uris(meta_resp: Dict[str, Any]) -> List[str]:
+    if not isinstance(meta_resp, dict):
+        return []
+    meta = meta_resp.get("metadata")
+    if isinstance(meta, dict) and isinstance(meta.get("workspaceUris"), list):
+        return [str(u).strip() for u in meta["workspaceUris"] if str(u).strip()]
+    return []
+
+
+def get_latest_planner_model(events: List[Dict[str, Any]]) -> str:
+    for obj in reversed(events):
+        if obj.get("type") == "PLANNER_RESPONSE":
+            m = str(obj.get("model") or "").strip()
+            if m:
+                return m
+    return ""
+
+
+def extract_planner_fallback_model(
+    events: List[Dict[str, Any]],
+    plan_execute: bool = False,
+) -> str:
+    """在 planExecute 双模型模式下优先提取每轮规划阶段模型，避免误取执行阶段模型。"""
+    if not events:
+        return ""
+    if plan_execute:
+        last_round_planner = ""
+        expecting_planner = False
+        first_planner_any = ""
+        for obj in events:
+            ev_type = obj.get("type")
+            if ev_type == "USER_INPUT":
+                expecting_planner = True
+            elif ev_type == "PLANNER_RESPONSE":
+                m = str(obj.get("model") or "").strip()
+                if not m:
+                    continue
+                if not first_planner_any:
+                    first_planner_any = m
+                if expecting_planner:
+                    last_round_planner = m
+                    expecting_planner = False
+        if last_round_planner:
+            return last_round_planner
+        if first_planner_any:
+            return first_planner_any
+    return get_latest_planner_model(events)
+
+
+def _has_effective_execution_config(cfg: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("plan_execute"):
+        return True
+    if isinstance(cfg.get("user_agent_spec"), dict) and cfg["user_agent_spec"]:
+        return True
+    user_cfg = cfg.get("user_config")
+    planner_cfg = user_cfg.get("plannerConfig") if isinstance(user_cfg, dict) else None
+    if isinstance(planner_cfg, dict) and any(
+        k in planner_cfg for k in ("planModel", "planExecuteConfig", "requestedModel")
+    ):
+        return True
+    return False
+
+
+def extract_source_execution_config(
+    conv_id: str,
+    events: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """提取源对话的双模型 Orchestrator / workspace / project 配置，失败时静默降级。"""
+    user_agent_spec: Optional[Dict[str, Any]] = None
+    user_config: Optional[Dict[str, Any]] = None
+    plan_execute = False
+    plan_model = ""
+    execution_model = ""
+    requested_model: Any = None
+    workspace_uris: List[str] = []
+    project_id = ""
+    environment_id = ""
+
+    if conv_id:
+        ls_fn = _resolve_hook("call_language_server_service", call_language_server_service)
+        steps_resp = ls_fn(
+            "GetCascadeTrajectorySteps",
+            {"cascadeId": conv_id},
+            timeout=8,
+        )
+        if isinstance(steps_resp, dict) and "error" not in steps_resp:
+            steps = steps_resp.get("steps")
+            if isinstance(steps, list):
+                fallback_spec: Optional[Dict[str, Any]] = None
+                fallback_cfg: Optional[Dict[str, Any]] = None
+                for step in reversed(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    if step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT":
+                        continue
+                    ui = step.get("userInput")
+                    if not isinstance(ui, dict):
+                        continue
+                    raw_spec = ui.get("userAgentSpec")
+                    spec_dict = raw_spec if isinstance(raw_spec, dict) and raw_spec else None
+                    raw_cfg = ui.get("userConfig")
+                    cfg_dict = raw_cfg if isinstance(raw_cfg, dict) and raw_cfg else None
+                    if spec_dict is None and cfg_dict is None:
+                        continue
+                    planner_sub = cfg_dict.get("plannerConfig") if isinstance(cfg_dict, dict) else None
+                    has_model_cfg = bool(
+                        spec_dict
+                        or (
+                            isinstance(planner_sub, dict)
+                            and any(
+                                planner_sub.get(k) is not None
+                                for k in ("planModel", "planExecuteConfig", "requestedModel")
+                            )
+                        )
+                        or (
+                            isinstance(cfg_dict, dict)
+                            and isinstance(cfg_dict.get("executorConfig"), dict)
+                            and cfg_dict["executorConfig"]
+                        )
+                    )
+                    if has_model_cfg:
+                        user_agent_spec = spec_dict
+                        user_config = cfg_dict
+                        break
+                    if fallback_cfg is None and cfg_dict is not None:
+                        fallback_cfg = cfg_dict
+                        fallback_spec = spec_dict
+                if user_agent_spec is None and user_config is None and (fallback_spec or fallback_cfg):
+                    user_agent_spec = fallback_spec
+                    user_config = fallback_cfg
+
+        if isinstance(user_agent_spec, dict):
+            builtin = user_agent_spec.get("builtinAgent")
+            default_agent = builtin.get("defaultAgent") if isinstance(builtin, dict) else None
+            if isinstance(default_agent, dict) and default_agent.get("planExecute") is True:
+                plan_execute = True
+
+        planner_cfg = user_config.get("plannerConfig") if isinstance(user_config, dict) else None
+        if isinstance(planner_cfg, dict):
+            plan_model = str(planner_cfg.get("planModel") or "").strip()
+            pe_cfg = planner_cfg.get("planExecuteConfig")
+            if isinstance(pe_cfg, dict):
+                execution_model = str(pe_cfg.get("executionModel") or "").strip()
+            requested_model = planner_cfg.get("requestedModel")
+
+        meta_resp = ls_fn(
+            "GetConversationMetadata",
+            {"conversationId": conv_id},
+            timeout=8,
+        )
+        if isinstance(meta_resp, dict) and "error" not in meta_resp:
+            workspace_uris = _extract_workspace_uris(meta_resp)
+            meta = meta_resp.get("metadata")
+            if isinstance(meta, dict):
+                project_id = str(meta.get("projectId") or "").strip()
+                environment_id = str(meta.get("environmentId") or "").strip()
+
+        if not project_id:
+            fetch_fn = _resolve_hook("fetch_conversation_state", fetch_conversation_state)
+            conv_resp = fetch_fn(conv_id)
+            conv_obj = extract_conversation_obj(conv_resp)
+            c_meta = conv_obj.get("metadata") if isinstance(conv_obj, dict) else None
+            if isinstance(c_meta, dict):
+                project_id = str(c_meta.get("projectId") or "").strip()
+                environment_id = str(c_meta.get("environmentId") or environment_id).strip()
+
+    fallback_model_name = extract_planner_fallback_model(events or [], plan_execute=plan_execute)
+    return {
+        "user_agent_spec": user_agent_spec,
+        "user_config": user_config,
+        "plan_execute": plan_execute,
+        "plan_model": plan_model,
+        "execution_model": execution_model,
+        "requested_model": requested_model,
+        "workspace_uris": workspace_uris,
+        "project_id": project_id or get_current_project_id(),
+        "environment_id": environment_id,
+        "fallback_model_name": fallback_model_name,
+    }
+
+
+def normalize_plan_execute_model_enum(
+    plan_model_enum: str,
+    fallback_plan_model: str = "",
+) -> str:
+    """将 planExecute 模式下误设为 Orchestrator 枚举的 planModel 自愈回基础规划模型枚举。"""
+    base_enum = str(plan_model_enum or "").strip()
+    if not base_enum:
+        return ""
+    fallback_enum = str(fallback_plan_model or "").strip()
+
+    ls_fn = _resolve_hook("call_language_server_service", call_language_server_service)
+    resp = ls_fn("GetCascadeModelConfigData", {}, timeout=8)
+    if not isinstance(resp, dict) or "error" in resp:
+        return base_enum
+    configs = resp.get("clientModelConfigs")
+    if not isinstance(configs, list) or not configs:
+        return base_enum
+
+    def _entry_enum(entry: Dict[str, Any]) -> str:
+        moa = entry.get("modelOrAlias")
+        return str(moa.get("model") or "").strip() if isinstance(moa, dict) else ""
+
+    def _is_orch_entry(entry: Dict[str, Any]) -> bool:
+        lbl = str(entry.get("label") or "").lower()
+        mid = str(entry.get("modelId") or "").lower()
+        return ("orchestrator" in lbl) or ("orchestrator" in mid)
+
+    entries_by_enum: Dict[str, Dict[str, Any]] = {}
+    for entry in configs:
+        if isinstance(entry, dict):
+            ev = _entry_enum(entry)
+            if ev:
+                entries_by_enum[ev] = entry
+
+    src_entry = entries_by_enum.get(base_enum)
+    if src_entry is None or not _is_orch_entry(src_entry):
+        return base_enum
+
+    if fallback_enum and fallback_enum != base_enum:
+        fb_entry = entries_by_enum.get(fallback_enum)
+        if fb_entry is None or not _is_orch_entry(fb_entry):
+            return fallback_enum
+
+    src_lbl = str(src_entry.get("label") or "").lower()
+    src_mid = str(src_entry.get("modelId") or "").lower()
+    family = ""
+    m_paren = re.search(r"\(([a-z0-9]+)\)", src_lbl)
+    if m_paren:
+        family = m_paren.group(1)
+    else:
+        m_mid = re.search(r"orchestrator-([a-z0-9]+)", src_mid)
+        if m_mid:
+            family = m_mid.group(1)
+    if not family:
+        return base_enum
+
+    fam_pat = rf"(?<![a-z0-9]){re.escape(family)}(?![a-z0-9])"
+    candidates = [
+        entry
+        for entry in configs
+        if isinstance(entry, dict)
+        and not entry.get("disabled")
+        and not _is_orch_entry(entry)
+        and _entry_enum(entry)
+        and (
+            re.search(fam_pat, str(entry.get("label") or "").lower())
+            or re.search(fam_pat, str(entry.get("modelId") or "").lower())
+        )
+    ]
+    if not candidates:
+        return base_enum
+
+    for entry in candidates:
+        lbl = str(entry.get("label") or "").lower()
+        mid = str(entry.get("modelId") or "").lower()
+        if "(high)" in lbl or mid.endswith("-high"):
+            return _entry_enum(entry) or base_enum
+    return _entry_enum(candidates[0]) or base_enum
+
+
+def build_cascade_message_config(
+    source_cfg: Optional[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """从源会话配置构造精简的 (customAgentSpec, cascadeConfig)，并自愈 planModel。"""
+    if not _has_effective_execution_config(source_cfg):
+        return None, None
+    assert isinstance(source_cfg, dict)
+
+    raw_spec = source_cfg.get("user_agent_spec")
+    custom_agent_spec: Optional[Dict[str, Any]] = (
+        dict(raw_spec) if isinstance(raw_spec, dict) and raw_spec else None
+    )
+
+    is_plan_execute = bool(source_cfg.get("plan_execute"))
+    if not is_plan_execute and isinstance(custom_agent_spec, dict):
+        builtin = custom_agent_spec.get("builtinAgent")
+        default_agent = builtin.get("defaultAgent") if isinstance(builtin, dict) else None
+        if isinstance(default_agent, dict) and default_agent.get("planExecute") is True:
+            is_plan_execute = True
+
+    fallback_model_name = str(source_cfg.get("fallback_model_name") or "").strip()
+    norm_fn = _resolve_hook("normalize_plan_execute_model_enum", normalize_plan_execute_model_enum)
+
+    user_config = source_cfg.get("user_config")
+    cascade_config: Optional[Dict[str, Any]] = None
+    if isinstance(user_config, dict):
+        compact_cc: Dict[str, Any] = {}
+        raw_pc = user_config.get("plannerConfig")
+        compact_pc: Dict[str, Any] = {}
+        if isinstance(raw_pc, dict):
+            for key in (
+                "planModel",
+                "planExecuteConfig",
+                "requestedModel",
+                "toolConfig",
+                "useAiCredits",
+                "supportsLatexRendering",
+            ):
+                if key in raw_pc and raw_pc[key] is not None:
+                    compact_pc[key] = raw_pc[key]
+        if is_plan_execute:
+            raw_pm = str(compact_pc.get("planModel") or "").strip()
+            if not raw_pm:
+                raw_pm = fallback_model_name or "pro"
+            compact_pc["planModel"] = norm_fn(
+                raw_pm,
+                fallback_plan_model=fallback_model_name,
+            )
+        if compact_pc:
+            compact_cc["plannerConfig"] = compact_pc
+        if isinstance(user_config.get("executorConfig"), dict):
+            compact_cc["executorConfig"] = user_config["executorConfig"]
+        if compact_cc:
+            raw_chc = user_config.get("conversationHistoryConfig")
+            compact_cc["conversationHistoryConfig"] = dict(raw_chc) if isinstance(raw_chc, dict) else {}
+            cascade_config = compact_cc
+    elif is_plan_execute:
+        raw_pm = str(source_cfg.get("plan_model") or "").strip() or fallback_model_name or "pro"
+        resolved_pm = norm_fn(
+            raw_pm,
+            fallback_plan_model=fallback_model_name,
+        )
+        cascade_config = {
+            "plannerConfig": {"planModel": resolved_pm},
+            "conversationHistoryConfig": {},
+        }
+
+    return custom_agent_spec, cascade_config
+
+
+def _normalize_model_key(raw: str) -> str:
+    """忽略大小写、空格、括号与分隔符，生成用于模型匹配的规范键。"""
+    return re.sub(r"[^a-z0-9]+", "", str(raw or "").strip().lower())
+
+
+def _model_short_alias_keys(model_id: str, label: str) -> List[str]:
+    """为动态模型项派生短别名（如 Gemini Neon (High) -> neonhigh）。"""
+    keys: List[str] = []
+    for raw in (model_id, label):
+        nk = _normalize_model_key(raw)
+        if not nk:
+            continue
+        keys.append(nk)
+        for prefix in ("gemini4", "geminipro", "gemini"):
+            if nk.startswith(prefix) and len(nk) > len(prefix):
+                keys.append(nk[len(prefix):])
+    return keys
+
+
+def resolve_worker_model_spec(
+    raw_model: Optional[str] = None,
+    profile: Optional[Dict[str, Any]] = None,
+    model_configs: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """解析员工模型配置：inherit 或精确单模型枚举/ID/标签，无法识别时抛 ValueError 拒绝盲发。"""
+    candidate = str(raw_model or "").strip()
+    if not candidate and isinstance(profile, dict):
+        candidate = str(profile.get("default_worker_model") or "").strip()
+    if not candidate:
+        candidate = DEFAULT_WORKER_MODEL
+
+    if candidate.lower() == "inherit":
+        return {"mode": "inherit"}
+
+    norm_target = _normalize_model_key(candidate)
+    if not norm_target:
+        raise ValueError(f"无法识别的员工模型: {candidate!r}")
+
+    configs: Optional[List[Dict[str, Any]]] = model_configs
+    if configs is None:
+        ls_fn = _resolve_hook("call_language_server_service", call_language_server_service)
+        resp = ls_fn("GetCascadeModelConfigData", {}, timeout=8)
+        if isinstance(resp, dict) and "error" not in resp and isinstance(resp.get("clientModelConfigs"), list):
+            configs = resp["clientModelConfigs"]
+        else:
+            configs = []
+
+    # 1) 优先动态匹配 GetCascadeModelConfigData
+    if configs:
+        for entry in configs:
+            if not isinstance(entry, dict):
+                continue
+            moa = entry.get("modelOrAlias")
+            enum_val = str(moa.get("model") or "").strip() if isinstance(moa, dict) else ""
+            if not enum_val:
+                continue
+            mid = str(entry.get("modelId") or "").strip()
+            lbl = str(entry.get("label") or "").strip()
+            exact_keys = {_normalize_model_key(v) for v in (enum_val, mid, lbl) if v}
+            if norm_target in exact_keys:
+                return {
+                    "mode": "single",
+                    "enum": enum_val,
+                    "model_id": mid or candidate,
+                    "label": lbl or mid or enum_val,
+                }
+        for entry in configs:
+            if not isinstance(entry, dict):
+                continue
+            moa = entry.get("modelOrAlias")
+            enum_val = str(moa.get("model") or "").strip() if isinstance(moa, dict) else ""
+            if not enum_val:
+                continue
+            mid = str(entry.get("modelId") or "").strip()
+            lbl = str(entry.get("label") or "").strip()
+            alias_keys = set(_model_short_alias_keys(mid, lbl))
+            if norm_target in alias_keys:
+                return {
+                    "mode": "single",
+                    "enum": enum_val,
+                    "model_id": mid or candidate,
+                    "label": lbl or mid or enum_val,
+                }
+
+    # 2) 动态不可用或未命中时回退静态兜底表
+    for spec in STATIC_MODEL_SPECS:
+        keys = {
+            _normalize_model_key(spec["enum"]),
+            _normalize_model_key(spec["model_id"]),
+            _normalize_model_key(spec["label"]),
+            *(_normalize_model_key(a) for a in spec.get("aliases") or ()),
+        }
+        if norm_target in keys:
+            return {
+                "mode": "single",
+                "enum": spec["enum"],
+                "model_id": spec["model_id"],
+                "label": spec["label"],
+            }
+
+    raise ValueError(f"无法识别的员工模型: {candidate}（请检查模型名、modelId、枚举，或使用 inherit 继承控制台）")
+
+
+def build_single_model_cascade_config(
+    model_enum: str,
+    base_source_cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """构造纯单模型直跑的 (customAgentSpec, cascadeConfig)，强制剥离双模型字段并安全复用非模型选项。"""
+    enum_val = str(model_enum or "").strip()
+    if not enum_val:
+        raise ValueError("model_enum 不能为空")
+
+    custom_agent_spec: Dict[str, Any] = {"surface": "AGENT_SURFACE_HUB"}
+    raw_spec = base_source_cfg.get("user_agent_spec") if isinstance(base_source_cfg, dict) else None
+    if isinstance(raw_spec, dict) and raw_spec:
+        spec_copy = copy.deepcopy(raw_spec)
+        builtin = spec_copy.get("builtinAgent")
+        if isinstance(builtin, dict):
+            default_agent = builtin.get("defaultAgent")
+            if isinstance(default_agent, dict):
+                default_agent.pop("planExecute", None)
+                if not default_agent:
+                    builtin.pop("defaultAgent", None)
+            if not builtin:
+                spec_copy.pop("builtinAgent", None)
+        spec_copy.setdefault("surface", "AGENT_SURFACE_HUB")
+        custom_agent_spec = spec_copy
+
+    planner_cfg: Dict[str, Any] = {}
+    executor_cfg: Dict[str, Any] = {"useCoreDirect": True}
+    history_cfg: Dict[str, Any] = {}
+
+    raw_user_cfg = base_source_cfg.get("user_config") if isinstance(base_source_cfg, dict) else None
+    if isinstance(raw_user_cfg, dict):
+        raw_pc = raw_user_cfg.get("plannerConfig")
+        if isinstance(raw_pc, dict):
+            for key in ("toolConfig", "useAiCredits", "supportsLatexRendering"):
+                if key in raw_pc and raw_pc[key] is not None:
+                    planner_cfg[key] = copy.deepcopy(raw_pc[key])
+        if isinstance(raw_user_cfg.get("executorConfig"), dict) and raw_user_cfg["executorConfig"]:
+            executor_cfg = copy.deepcopy(raw_user_cfg["executorConfig"])
+        if isinstance(raw_user_cfg.get("conversationHistoryConfig"), dict):
+            history_cfg = copy.deepcopy(raw_user_cfg["conversationHistoryConfig"])
+
+    # 强制移除双模型及请求模型字段，只设置实际生效的 planModel
+    planner_cfg.pop("planExecuteConfig", None)
+    planner_cfg.pop("requestedModel", None)
+    planner_cfg["planModel"] = enum_val
+
+    cascade_config: Dict[str, Any] = {
+        "plannerConfig": planner_cfg,
+        "executorConfig": executor_cfg,
+        "conversationHistoryConfig": history_cfg,
+    }
+    return custom_agent_spec, cascade_config
+
+
+def send_message_to_conversation(
+    conv_id: str,
+    text: str,
+    custom_agent_spec: Optional[Dict[str, Any]] = None,
+    cascade_config: Optional[Dict[str, Any]] = None,
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    if not conv_id:
+        return {"ok": False, "error": "empty conversation_id"}
+    msg_body: Dict[str, Any] = {
+        "cascadeId": conv_id,
+        "items": [{"text": text}],
+    }
+    if custom_agent_spec:
+        msg_body["customAgentSpec"] = custom_agent_spec
+    if cascade_config:
+        msg_body["cascadeConfig"] = cascade_config
+    ls_fn = _resolve_hook("call_language_server_service", call_language_server_service)
+    resp = ls_fn("SendUserCascadeMessage", msg_body, timeout=timeout)
+    if "error" in resp:
+        return {"ok": False, "error": resp["error"], "detail": resp.get("detail", "")}
+    return {"ok": True, "response": resp}
+
+
+def create_conversation_and_send(
+    workspace_uris: List[str],
+    project_id: str,
+    environment_id: str,
+    title: str,
+    tags: List[str],
+    prompt_text: str,
+    plan_execute: bool = False,
+    custom_agent_spec: Optional[Dict[str, Any]] = None,
+    cascade_config: Optional[Dict[str, Any]] = None,
+    pinned: bool = False,
+    fallback_model: str = "pro",
+) -> Dict[str, Any]:
+    """优先走 StartCascade 保留完整双模型配置，失败时回退 CreateConversation。"""
+    warnings: List[str] = []
+    start_body: Dict[str, Any] = {
+        "source": "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE",
+        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+    }
+    if workspace_uris:
+        start_body["workspaceUris"] = workspace_uris
+    if project_id:
+        proj_env: Dict[str, Any] = {"projectId": project_id}
+        if environment_id:
+            proj_env["environmentId"] = environment_id
+        start_body["projectEnvConfig"] = proj_env
+    if tags:
+        start_body["tags"] = tags
+
+    ls_fn = _resolve_hook("call_language_server_service", call_language_server_service)
+    conv_fn = _resolve_hook("call_conversation_service", call_conversation_service)
+    upd_fn = _resolve_hook("update_conversation_annotations", update_conversation_annotations)
+    send_fn = _resolve_hook("send_message_to_conversation", send_message_to_conversation)
+
+    start_resp = ls_fn("StartCascade", start_body, timeout=15)
+    new_id = str(start_resp.get("cascadeId") or "").strip() if isinstance(start_resp, dict) else ""
+
+    if "error" not in start_resp and new_id:
+        ann_body: Dict[str, Any] = {}
+        if title:
+            ann_body["title"] = title
+        if tags:
+            ann_body["tags"] = tags
+        if plan_execute:
+            ann_body["planExecute"] = True
+        if pinned:
+            ann_body["pinned"] = True
+        if ann_body:
+            ann_resp = ls_fn(
+                "UpdateConversationAnnotations",
+                {"cascadeId": new_id, "mergeAnnotations": True, "annotations": ann_body},
+                timeout=10,
+            )
+            if "error" in ann_resp:
+                warnings.append(f"UpdateConversationAnnotations 失败: {ann_resp['error']}")
+
+        if pinned:
+            pin_resp = upd_fn(new_id, pinned=True, title=title or None, tags=tags or None)
+            if "error" in pin_resp:
+                warnings.append(f"UpdateConversation(pinned) 失败: {pin_resp['error']}")
+
+        prompt_sent = False
+        if prompt_text:
+            send_res = send_fn(
+                new_id,
+                prompt_text,
+                custom_agent_spec=custom_agent_spec,
+                cascade_config=cascade_config,
+            )
+            if not send_res.get("ok"):
+                return {
+                    "ok": False,
+                    "new_conversation_id": new_id,
+                    "step": "SendUserCascadeMessage",
+                    "error": send_res.get("error", ""),
+                    "detail": send_res.get("detail", ""),
+                    "warnings": warnings,
+                }
+            prompt_sent = True
+
+        out: Dict[str, Any] = {
+            "ok": True,
+            "new_conversation_id": new_id,
+            "title": title,
+            "prompt_sent": prompt_sent,
+            "via": "StartCascade",
+            "pinned": pinned,
+        }
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    if isinstance(start_resp, dict) and "error" in start_resp:
+        warnings.append(f"StartCascade 失败已回退 CreateConversation: {start_resp['error']}")
+
+    fb_payload: Dict[str, Any] = {"model": fallback_model or "pro"}
+    if title:
+        fb_payload["title"] = title
+    if project_id:
+        fb_payload["projectId"] = project_id
+        if environment_id:
+            fb_payload["environmentId"] = environment_id
+    if tags:
+        fb_payload["tags"] = tags
+    if prompt_text:
+        fb_payload["prompt"] = [{"text": prompt_text}]
+
+    fb_resp = conv_fn("CreateConversation", fb_payload, timeout=15)
+    if "error" in fb_resp:
+        return {
+            "ok": False,
+            "step": "CreateConversation",
+            "error": fb_resp["error"],
+            "detail": fb_resp.get("detail", ""),
+            "warnings": warnings,
+        }
+    conv_obj = extract_conversation_obj(fb_resp)
+    fb_id = str(conv_obj.get("id") or "").strip()
+    if not fb_id:
+        return {
+            "ok": False,
+            "step": "CreateConversation",
+            "error": "missing conversation id",
+            "warnings": warnings,
+        }
+    if pinned:
+        pin_resp = upd_fn(fb_id, pinned=True)
+        if "error" in pin_resp:
+            warnings.append(f"UpdateConversation(pinned) 失败: {pin_resp['error']}")
+
+    out_fb: Dict[str, Any] = {
+        "ok": True,
+        "new_conversation_id": fb_id,
+        "title": title,
+        "prompt_sent": bool(prompt_text),
+        "via": "CreateConversation",
+        "pinned": pinned,
+    }
+    if warnings:
+        out_fb["warnings"] = warnings
+    return out_fb
+
+
+_ORIG_HOOKS: Dict[str, Any] = {
+    "call_conversation_service": call_conversation_service,
+    "call_language_server_service": call_language_server_service,
+    "fetch_conversation_state": fetch_conversation_state,
+    "update_conversation_annotations": update_conversation_annotations,
+    "normalize_plan_execute_model_enum": normalize_plan_execute_model_enum,
+    "send_message_to_conversation": send_message_to_conversation,
+}

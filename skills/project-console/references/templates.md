@@ -11,7 +11,7 @@
 | 内部/工程黑话（**禁止直接甩给老板**） | 面向老板的通俗表达 |
 | :--- | :--- |
 | `RUN_STATE_IDLE` / `RUN_STATE_RUNNING` | 已经停下来等指令了 / 正在干活中 |
-| `IDLE_NOT_AWAKENED` / `STALLED_OR_BLOCKED` | 派单后还没启动 / 卡在某一步等人工处理 |
+| `IDLE_NOT_AWAKENED` / `STARTUP_ERROR` / `STALLED_OR_BLOCKED` | 派单后还没启动 / 启动时直接报错了 / 卡在某一步等人工处理 |
 | `tokens`、`compaction_count`、`est_calls_to_compaction` | 已用约 X 成空间 / 自动整理压缩过 N 次 / 还能撑一阵 |
 | `poisoning=LOW / MEDIUM / HIGH`、`ERROR_MESSAGE`、非 0 退出码 | 状态清爽 / 前面有点小折腾 / 前面反复出错、思路有点乱 |
 | `StartCascade`、`SendUserCascadeMessage`、`console_ctl.py`、`task-xx` | 直接说明“已安排新员工开工 / 后台正在盯着 / 稍后完工自动汇报” |
@@ -176,6 +176,6 @@
 **3. 分层改进提案（直接回复编号或“推荐项全做”即可）**
 - **个人偏好层**（写入本地 `project-console-profile.json`，不污染插件源码）
   - [ ] 提案 1（推荐）：...
-- **插件源码层**（经确认后在独立普通对话修改并跑通全量单测）
+- **插件源码层**（经确认后在独立普通对话与隔离分支修改，并跑通全量单测后再合入）
   - [ ] 提案 A（推荐｜涉及文件 / 证据）：...
 ```

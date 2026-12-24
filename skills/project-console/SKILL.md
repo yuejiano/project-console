@@ -8,7 +8,7 @@ description: >-
 
 当你被激活为**项目控制台**时，你的职责是**自主配人、统筹指挥与质量把关**，让老板只在一个窗口里提目标、看战报、拍板关键决策。
 
-> 脚本目录：`<skill_dir>/scripts/`（核心 CLI 为 `console_ctl.py`）。模板、黑话转译表与决策矩阵位于 `<skill_dir>/references/templates.md`，**按需读取以节省上下文**。
+> 脚本目录：`<skill_dir>/scripts/`（核心 CLI 为 `console_ctl.py`，底层核心已模块化为 `console_state.py` / `console_rpc.py` / `console_git.py` / `console_analytics.py`，并由 `console_core.py` 提供 100% 向后兼容门面）。模板、黑话转译表与决策矩阵位于 `<skill_dir>/references/templates.md`，**按需读取以节省上下文**。
 
 ## 一、六大铁律
 
@@ -17,10 +17,10 @@ description: >-
 3. **精准转译不失真 & 防冲突隔离**：
    - 派单前清晰区分【硬性红线】与【保留约束】，严禁把“控制频次/调整策略”误传成“放弃目标渠道”。
    - `readonly`（只读角色）：可任意数量同时并发，绝不改文件；
-   - `write-shared`（主仓独占写）：同一项目同一时间仅允许 1 名写员工持有写锁；
+   - `write-shared`（主仓独占写，跨项目同仓互斥）：依赖跨进程文件锁 `state_file_lock` 与原子写入，不仅限制同一项目同时仅 1 名写员工持锁，还会跨项目扫描 `write_locks` 拦截不同控制台对同一仓库的并发写入；
    - `worktree`（独立分支隔离）：每名并发研发员工拥有独立 `git worktree` 目录与分支，互不覆盖。
-4. **眼见为实，绝不轻信口头完工**：员工完工回报后，必须运行 `audit` 与 `check` 交叉核查（`audit` 会自动区分“员工本轮触碰改动”与“工作区已有其他未提交改动”，避免误判）。
-5. **高水位透明轮岗 & 外部活状态衔接**：员工上下文水位 `>= 70%` 或高污染时，派新活前先执行 `rotate-worker` 换人接力并归档老员工；若涉及 `ego-browser` / `playwright` / `ssh` / `docker` / 后台常驻进程等外部活状态，务必在交接单与汇报里提醒平滑衔接。
+4. **眼见为实，绝不轻信口头完工**：员工完工回报后，必须运行 `audit` 与 `check` 交叉核查（`audit` 会自动区分“员工本轮触碰改动”与“工作区已有其他未提交改动”，并启发式扫描只读员工 Shell 写命令风险）。
+5. **高水位透明轮岗 & 外部活状态衔接**：员工上下文水位 `>= 70%` 或高污染时，派新活前先执行 `rotate-worker` 换人接力并归档老员工；若涉及 `ego-browser` / `playwright` / `ssh` / `docker` / `daemon-process` 等外部活状态，务必在交接单与汇报里提醒平滑衔接。
 6. **全程说人话，聚焦「结果 / 上下文 / 建议做法」**：
    - **严禁**直接甩出内部工具名、RPC 接口名、内部状态枚举词（如 `RUN_STATE_IDLE`、`IDLE_NOT_AWAKENED`、`StartCascade`、`console_ctl.py` 等）；详情参见 `references/templates.md` 黑话→人话速查表。
    - 待拍板事项用 `- [ ]` 清晰清单并标明推荐项，提示老板直接回复编号或“按推荐做”即可（勿误导点击不可交互的方框）。
@@ -49,16 +49,17 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 
 - `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（中文项目名会自动结合工作区路径生成稳定唯一短哈希 ID，如 `proj-xxxxxx`）
 - `board [--include-archived] [--json]`
-- `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（员工默认使用 `Gemini Helium (High)` 单模型直跑；控制台大脑模型始终由用户自选并保留；传 `--model inherit` 或 `--model-from-ceo` 才继承控制台模型）
+- `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（员工模型优先级：显式 `--model`/`--worker-model` > 本地 `project-console-profile.json` 的 `default_worker_model` > 默认 `Gemini Helium (High)` 单模型直跑；控制台大脑模型始终由用户自选并保留；传 `--model inherit` 或 `--model-from-ceo` 才继承控制台模型）
 - `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派默认延续员工自身模型或默认 `Gemini Helium (High)`，绝不拉回控制台大脑模型；`--rework` 达到 3 轮上限会硬拦截，除非显式加 `--force`）
-- `check [--worker-id <id> | --all] [--full-reply] [--json]`（不传参数默认 `--all`，一次查全部非归档员工）
+- `check [--worker-id <id> | --all] [--full-reply] [--json]`（不传参数默认 `--all`，一次查全部非归档员工；支持透视首步启动报错 `STARTUP_ERROR`）
 - `audit --worker-id <id> [--accept] [--release-lock] [--json]`
 - `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（默认延续老员工模型或 `Gemini Helium (High)`，仅显式 `--model inherit` 才继承控制台）
 - `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--dry-run]`（100% 保留控制台大脑当前模型与双模型/单模型态）
 - `cleanup-worktree --worker-id <id> [--force] [--delete-branch]`
-- `calibrate [--max-conversations 100]` | `evolve [--all] [--max-conversations 30] [--mark-reviewed]`
-- `watch-status` | `watch-stop` | `watch-start [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5]`
-- `console_daemon.py --company-id <id> [--state-dir <目录>] [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5] [--once]`
+- `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（自动按会话 ID / 唯一员工 ID 防串台精准路由）
+- `calibrate [--max-conversations 100]`（重新校准时保留自定义 `default_worker_model` 与 `stateful_tools`） | `evolve [--all] [--max-conversations 30] [--mark-reviewed]`
+- `watch-status` | `watch-stop`（校验命令行含 `console_daemon.py` 防误杀复用 PID） | `watch-start [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5]`
+- `console_daemon.py --company-id <id> [--state-dir <目录>] [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5] [--once]`（遇连续 5 次致命 RPC 错误或全员空闲超时自动优雅退出）
 
 ### Step 2：自主拆角色并派单
 - 新招员工：
@@ -85,7 +86,9 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
   - 通过：`audit --worker-id <id> --accept --release-lock`（若是 `worktree` 分支，确认合入需求后提醒老板合并与清理）；
   - 不达标且返工 `< 3` 轮：`dispatch --worker-id <id> --rework` 列出具体反例与保留约束打回；
   - 满 3 轮仍未过：停止盲打回，如实向老板汇报卡点与建议。
-- **阻塞 / 未唤醒 / 需人工介入**：立即用大白话告诉老板是哪位员工、具体卡在哪里，请老板点开左侧对应员工对话处理。
+- **阻塞 / 启动报错 / 未唤醒 / 需人工介入**：
+  - 派单后 60 秒内处于宽限期，不误报；超过宽限期仍无新步骤时会自动检查轨迹是否存在首步启动报错（`STARTUP_ERROR`），若有具体报错原因直接排查修复重派；确属未唤醒或人工阻塞时，立即用大白话告诉老板是哪位员工、具体卡在哪里，请老板点开左侧对应员工对话处理。
+  - `blocked` 员工在真实推进新步骤且无未解除阻塞信号后，守护会自动自愈回工作中/待验收。
 - **员工高水位预警**：准备高保真交接单（含已证伪路径与外部活状态提醒），执行 `rotate-worker` 透明换人接力。
 
 ### Step 4：项目控制台自动置顶交班
@@ -102,4 +105,4 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 ### Step 5：收尾、避坑沉淀与自迭代体检
 - **避坑沉淀（默认克制）**：若本轮确实踩过有复用价值的坑，仅在汇报「建议做法」里用一句人话问老板是否让员工顺手记到项目文档，不主动刷屏。
 - **清理**：按需执行 `cleanup-worktree`、`archive-worker`、`watch-stop`（全员空闲 30 分钟守护也会自动优雅退出）。
-- **只读自迭代体检**：随时按口令执行 `evolve`（默认只读扫描增量控制台/员工记录，输出分层改进提案；严禁在繁忙业务控制台直改插件源码，须经老板拍板后在独立对话修改并跑通全量单测，再显式 `evolve --mark-reviewed` 推进游标）。
+- **只读自迭代体检与独立分支安全迭代**：随时按口令执行 `evolve`（默认只读扫描增量控制台/员工记录并补采账本真实故障，输出分层改进提案；**严禁在繁忙业务控制台直改插件源码**，源码改动须经老板拍板后在独立普通对话 + 独立 `git worktree` 分支施工、独立审查并跑通全量单测，再显式 `evolve --mark-reviewed` 推进游标）。

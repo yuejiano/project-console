@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """project-console（项目控制台）插件全量单元测试。"""
 
+import contextlib
+import io
 import json
 import multiprocessing
 import os
@@ -52,8 +54,11 @@ class TestProjectConsolePlugin(unittest.TestCase):
             clear=False,
         )
         self.env_patcher.start()
+        self._stdout_redirect = contextlib.redirect_stdout(io.StringIO())
+        self._stdout_redirect.__enter__()
 
     def tearDown(self) -> None:
+        self._stdout_redirect.__exit__(None, None, None)
         self.env_patcher.stop()
         self.tmp.cleanup()
 
@@ -1672,6 +1677,173 @@ class TestProjectConsolePlugin(unittest.TestCase):
             self.assertIn("绕开", content, path)
             self.assertIn("正式派单", content, path)
             self.assertIn("--model", content, path)
+
+    def test_cross_project_write_lock_mutual_exclusion(self) -> None:
+        # 1) 底层 acquire_write_lock 跨项目扫描拦截、幂等与释放后接管
+        st = core.empty_state()
+        st["companies"]["proj-a"] = {
+            "company_id": "proj-a",
+            "name": "Alpha 项目",
+            "workspace_dir": self.repo_dir,
+            "write_locks": {},
+            "workers": {"dev-a": {"worker_id": "dev-a", "status": "working"}},
+        }
+        st["companies"]["proj-b"] = {
+            "company_id": "proj-b",
+            "name": "Beta 项目",
+            "workspace_dir": self.repo_dir,
+            "write_locks": {},
+            "workers": {"dev-b": {"worker_id": "dev-b", "status": "working"}},
+        }
+
+        ok_a, _ = core.acquire_write_lock(st["companies"]["proj-a"], self.repo_dir, "dev-a", state=st, current_company_id="proj-a")
+        self.assertTrue(ok_a)
+        # 项目 A 同一员工续持保持幂等放行
+        ok_a_idem, _ = core.acquire_write_lock(st["companies"]["proj-a"], self.repo_dir, "dev-a", state=st, current_company_id="proj-a")
+        self.assertTrue(ok_a_idem)
+
+        # 项目 B 对同仓（故意使用含冗余分隔符的等价路径）申请写锁 -> 必须被拦截并携带对方项目信息
+        alt_repo_path = os.path.join(self.repo_dir, ".")
+        ok_b, msg_b = core.acquire_write_lock(st["companies"]["proj-b"], alt_repo_path, "dev-b", state=st, current_company_id="proj-b")
+        self.assertFalse(ok_b)
+        self.assertIn("proj-a", msg_b)
+        self.assertIn("Alpha 项目", msg_b)
+        self.assertIn("dev-a", msg_b)
+
+        # 释放项目 A 写锁后，项目 B 可成功加锁
+        self.assertEqual(len(core.release_worker_locks(st["companies"]["proj-a"], "dev-b")), 0)
+        self.assertEqual(len(core.release_worker_locks(st["companies"]["proj-a"], "dev-a")), 1)
+        ok_b2, _ = core.acquire_write_lock(st["companies"]["proj-b"], self.repo_dir, "dev-b", state=st, current_company_id="proj-b")
+        self.assertTrue(ok_b2)
+
+        # 2) 若对方持锁员工在账本中已标记 archived，不阻塞新项目加锁
+        st["companies"]["proj-b"]["workers"]["dev-b"]["status"] = "archived"
+        ok_a2, _ = core.acquire_write_lock(st["companies"]["proj-a"], self.repo_dir, "dev-a", state=st, current_company_id="proj-a")
+        self.assertTrue(ok_a2)
+
+        # 3) CLI 端到端验证：cmd_hire 跨项目写锁拦截 & audit --accept 释放后接管
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            self.assertEqual(ctl.cmd_init(Namespace(state_dir="", company_id="lock-a", name="LockAlpha", workspace=self.repo_dir, ceo_id="ceo-a", project_id="", pin=False, json=True)), 0)
+            self.assertEqual(ctl.cmd_init(Namespace(state_dir="", company_id="lock-b", name="LockBeta", workspace=self.repo_dir, ceo_id="ceo-b", project_id="", pin=False, json=True)), 0)
+
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-la-1", "via": "StartCascade"}):
+            rc_la = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="lock-a", worker_id="da", role="dev", display_role="主程A",
+                mode="write-shared", workspace=self.repo_dir, branch="", task_title="任务A",
+                prompt="改主仓", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_la, 0)
+
+        buf_err = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_err.append
+            rc_lb_blk = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="lock-b", worker_id="db", role="dev", display_role="主程B",
+                mode="write-shared", workspace=self.repo_dir, branch="", task_title="任务B",
+                prompt="也改主仓", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_lb_blk, 1)
+        err_payload = json.loads("".join(buf_err))
+        self.assertIn("lock-a", err_payload["error"])
+        self.assertIn("LockAlpha", err_payload["error"])
+        self.assertIn("da", err_payload["error"])
+
+        # 项目 A 验收并释放写锁后，项目 B 可成功招聘 write-shared 员工
+        self.assertEqual(ctl.cmd_audit(Namespace(state_dir="", company_id="lock-a", worker_id="da", accept=True, release_lock=True, json=True)), 0)
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-lb-1", "via": "StartCascade"}):
+            rc_lb_ok = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="lock-b", worker_id="db", role="dev", display_role="主程B",
+                mode="write-shared", workspace=self.repo_dir, branch="", task_title="任务B",
+                prompt="接管主仓", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_lb_ok, 0)
+
+    def test_core_modular_facade_compatibility_and_mock_patch(self) -> None:
+        import console_analytics as mod_analytics
+        import console_git as mod_git
+        import console_rpc as mod_rpc
+        import console_state as mod_state
+
+        # 1) __all__ 中的全部公共符号均可正常访问
+        for sym in core.__all__:
+            self.assertTrue(hasattr(core, sym), f"console_core 缺少导出符号: {sym}")
+
+        # 2) 关键符号与拆分后子模块保持同一对象引用
+        self.assertIs(core.acquire_write_lock, mod_state.acquire_write_lock)
+        self.assertIs(core.state_file_lock, mod_state.state_file_lock)
+        self.assertIs(core.resolve_worker_model_spec, mod_rpc.resolve_worker_model_spec)
+        self.assertIs(core.build_single_model_cascade_config, mod_rpc.build_single_model_cascade_config)
+        self.assertIs(core.run_git_audit, mod_git.run_git_audit)
+        self.assertIs(core.path_to_file_uri, mod_git.path_to_file_uri)
+        self.assertIs(core.analyze_watchdog, mod_analytics.analyze_watchdog)
+        self.assertIs(core.analyze_console_evolve, mod_analytics.analyze_console_evolve)
+
+        # 3) mock.patch('console_core.call_language_server_service') 可正确透传到子模块内部
+        fake_models = {
+            "clientModelConfigs": [
+                {"label": "Patched Model (Pro)", "modelId": "patched-pro", "modelOrAlias": {"model": "MODEL_PATCHED_1"}}
+            ]
+        }
+        with mock.patch("console_core.call_language_server_service", return_value=fake_models):
+            spec = mod_rpc.resolve_worker_model_spec("patched-pro")
+        self.assertEqual(spec["enum"], "MODEL_PATCHED_1")
+
+        fake_err = {
+            "steps": [
+                {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "stepIndex": 0, "errorMessage": {"error": {"shortError": "facade patch hit"}}}
+            ]
+        }
+        with mock.patch("console_core.call_language_server_service", return_value=fake_err):
+            msg = mod_analytics.inspect_trajectory_startup_error("conv-patch", baseline_step=-1)
+        self.assertEqual(msg, "facade patch hit")
+
+        # 4) 直接 mock.patch.object(console_rpc, ...) 同样生效
+        with mock.patch.object(mod_rpc, "call_language_server_service", return_value=fake_models):
+            spec2 = mod_rpc.resolve_worker_model_spec("patched-pro")
+        self.assertEqual(spec2["enum"], "MODEL_PATCHED_1")
+
+    def test_submodules_isolated_import_no_cycles(self) -> None:
+        modules = [
+            "console_state",
+            "console_rpc",
+            "console_git",
+            "console_analytics",
+            "console_core",
+            "console_ctl",
+            "console_daemon",
+        ]
+        for mod_name in modules:
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", f"import sys; sys.path.insert(0, {SCRIPTS_DIR!r}); import {mod_name}; print('OK')"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"独立导入 {mod_name} 失败: {proc.stderr or proc.stdout}")
+            self.assertIn("OK", proc.stdout)
+
+        # 确认 4 个底层子模块均未静态导入 console_core（仅允许通过门面单向汇聚）
+        for sub_name in ("console_state", "console_rpc", "console_git", "console_analytics"):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    f"import sys; sys.path.insert(0, {SCRIPTS_DIR!r}); import {sub_name}; assert 'console_core' not in sys.modules",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"子模块 {sub_name} 意外导入了 console_core: {proc.stderr}")
 
 
 if __name__ == "__main__":
