@@ -9,6 +9,7 @@ import argparse
 from datetime import datetime, timezone
 import os
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -327,7 +328,9 @@ def run_poll_cycle(
             orig_status == "idle"
             and is_fresh_unnotified_idle_report(w_raw, now_ts=now_epoch_val)
         )
-        if orig_status == "archived" or (orig_status == "idle" and not is_fresh_idle_report):
+        if orig_status == "archived":
+            continue
+        if orig_status == "idle" and not is_fresh_idle_report:
             conv_id_idle = str(w_raw.get("conversation_id") or "").strip()
             last_diag = str(w_raw.get("last_diagnosis") or "").strip()
             last_rep = w_raw.get("last_report")
@@ -1047,10 +1050,62 @@ def run_poll_cycle(
     }
 
 
+def _is_daemon_pid_running(pid: int) -> bool:
+    """确认 PID 存活且确实为 console_daemon.py 进程（防崩溃后 PID 被无关进程复用误判存活）。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if not core.is_pid_alive(pid):
+        return False
+    cmdline = core.get_process_command_line(pid)
+    if cmdline is None:
+        return False
+    return "console_daemon.py" in cmdline.lower()
+
+
 def _write_pid_file(pid_path: str) -> None:
-    os.makedirs(os.path.dirname(pid_path), exist_ok=True)
-    with open(pid_path, "w", encoding="utf-8") as fh:
-        fh.write(str(os.getpid()))
+    """原子写入 PID 文件（mkstemp + flush + fsync + os.replace）。"""
+    pid_dir = os.path.dirname(os.path.abspath(pid_path))
+    os.makedirs(pid_dir, exist_ok=True)
+    payload = str(os.getpid())
+    fd = -1
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=pid_dir, prefix=".daemon_pid_", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, pid_path)
+    finally:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _try_acquire_and_write_pid(pid_path: str, log_path: str) -> bool:
+    """在公司目录进程锁内执行单实例检查（含命令行校验）并原子写入 PID 文件。"""
+    lock_dir = os.path.dirname(os.path.abspath(pid_path))
+    os.makedirs(lock_dir, exist_ok=True)
+    with core.state_file_lock(lock_dir, timeout=10.0):
+        if os.path.isfile(pid_path):
+            try:
+                with open(pid_path, "r", encoding="utf-8") as fh:
+                    existing_pid = int((fh.read() or "0").strip() or 0)
+                if existing_pid > 0 and existing_pid != os.getpid() and _is_daemon_pid_running(existing_pid):
+                    _append_log(log_path, f"已有守护进程存活 (pid={existing_pid})，当前实例退出。")
+                    return False
+            except (OSError, ValueError):
+                pass
+        _write_pid_file(pid_path)
+        return True
 
 
 def _cleanup_pid_file(pid_path: str) -> None:
@@ -1092,17 +1147,8 @@ def main() -> int:
         print(res)
         return 0 if res.get("ok") else 1
 
-    if os.path.isfile(pid_path):
-        try:
-            with open(pid_path, "r", encoding="utf-8") as fh:
-                existing_pid = int((fh.read() or "0").strip() or 0)
-            if existing_pid > 0 and existing_pid != os.getpid() and core.is_pid_alive(existing_pid):
-                _append_log(log_path, f"已有守护进程存活 (pid={existing_pid})，当前实例退出。")
-                return 0
-        except Exception:
-            pass
-
-    _write_pid_file(pid_path)
+    if not _try_acquire_and_write_pid(pid_path, log_path):
+        return 0
     _append_log(log_path, f"守护进程启动 pid={os.getpid()} project={company_id} interval={args.interval}s")
 
     idle_since: Optional[float] = None

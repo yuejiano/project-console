@@ -123,13 +123,13 @@ rm -rf "$PLUGIN_DIR"
 
 ## 核心能力一览
 
-- **自主拆解编排**：根据目标复杂度与文件依赖自主决定派 1 人还是多路并行（只读调研、研发、审查），不反问人数；严禁控制台绕开 `hire` / `dispatch` 正式派单偷用内置子智能体。
+- **自主拆解编排**：根据目标复杂度与文件依赖自主决定派 1 人还是多路并行（只读调研、研发、审查），不反问人数；按风险分层提速（纯文档/小配置走轻流程直做直验，高危核心改动走独立分支+只读审查）；严禁控制台绕开 `hire` / `dispatch` 正式派单偷用内置子智能体或 `send_message` 私下唤醒续派员工。
 - **三模式防冲突隔离 + 跨项目同仓写锁互斥**：
   - `readonly`（只读并行）：调研、架构评估、代码审查可任意并发；
   - `write-shared`（主仓独占写锁）：基于跨进程文件锁 `state_file_lock` 与原子写入，跨项目扫描 `write_locks` 拦截不同控制台对同一仓库的并发写入；
   - `worktree`（独立分支隔离）：自动创建独立 `git worktree` 分支目录，多名研发安全并行编码，收尾可用 `cleanup-worktree --delete-branch` 一并清理。
-- **零轮询后台守护**：纯 Python 静默监测活跃员工的完工、阻塞、启动报错、未唤醒与高水位，平时 0 Token 消耗；多路完工默认开启 `45s` 合并冷却窗口减少连环唤醒（阻塞/启动报错/未唤醒/高水位 `0` 延迟直投）；连续 5 次遇到致命 RPC 错误或全员空闲 30 分钟后自动优雅退出。
-- **精准脏区隔离审计（`audit`）**：交叉比对员工本轮真实触碰文件与 Git 脏工作区，拆分“本员工改动 / 工作区已有其他未提交改动 / 未跟踪文件”，并启发式扫描只读员工真实 Shell 写命令风险。
+- **零轮询后台守护**：纯 Python 静默监测活跃员工的完工、阻塞、启动报错、未唤醒与高水位，平时 0 Token 消耗；多路完工默认开启 `45s` 合并冷却窗口减少连环唤醒（阻塞/启动报错/未唤醒/高水位 `0` 延迟直投）；每 15 分钟执行一次安全低频自动归档清扫（退出前再清场一次），并主动 0-Token 评估推送切模就绪提醒；连续 5 次遇到致命 RPC 错误或全员空闲 30 分钟后自动优雅退出。
+- **精准脏区隔离审计（`audit`）**：交叉比对员工本轮真实触碰文件与 Git 脏工作区，拆分“本员工改动 / 工作区已有其他未提交改动 / 未跟踪文件”，并启发式扫描只读员工真实 Shell 写命令风险；`audit --accept` 回填最新水位，若水位 `>=40%` 且通过 4 道安全门禁则自动归档。
 - **高水位透明轮岗与外部活状态预警**：员工上下文水位过高或污染严重时自动换新对话接力并归档老员工；涉及浏览器会话、SSH、Docker、常驻进程等活状态时自动提示平滑衔接。
 - **自动置顶交班与旧窗自动归档**：控制台满载时自动创建置顶新控制台，旧窗口取消置顶、改名为 `[已交班] 项目名 #N`、自动归档并消除未读小蓝点；守护进程自动改投新控制台。
 - **智能省额切模（`model-advice` / `auto-switch`）**：基于近 6 轮滑动窗口、ROI 稳赚门控与非对称防横跳冷却（升快降慢）自动评估升降级；支持 `calibrate` 纯本地匿名校准。
@@ -189,14 +189,14 @@ project-console/
 │           ├── console_git.py             # 路径 URI、Worktree 与脏区隔离审计
 │           ├── console_analytics.py       # Transcript 解析、健康度、校准与体检
 │           ├── console_daemon.py          # 零轮询后台守护进程
-│           └── console_ctl.py             # 主控 CLI（全部 20 个子命令）
+│           └── console_ctl.py             # 主控 CLI（全部 21 个子命令）
 └── tests/
     └── test_project_console.py            # 纯标准库单元测试套件
 ```
 
 ---
 
-## 完整 CLI 命令速查（全部 20 个子命令）
+## 完整 CLI 命令速查（全部 21 个子命令）
 
 脚本路径：`~/.gemini/config/plugins/project-console/skills/project-console/scripts/console_ctl.py`
 
@@ -205,12 +205,12 @@ project-console/
 | 分类 | 子命令 | 核心参数与用途 |
 | :--- | :--- | :--- |
 | 建台与看板 | `init` | `[--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]` 初始化并绑定当前对话为项目控制台，默认项目名取工作区根目录名，`--pin` 自动置顶并命名为 `[项目控制台] 项目名 #N` |
-| 建台与看板 | `board` | `[--include-idle] [--include-archived]` 查看全局看板（默认将已验收正常空闲员工折叠为 1 行并标注 `[可复用]`，加 `--include-idle` 展开） |
+| 建台与看板 | `board` | `[--include-idle] [--include-archived]` 查看全局看板（默认将已验收正常空闲员工折叠为 1 行并展示真实闲置时长与水位，加 `--include-idle` 展开） |
 | 员工调度 | `hire` | `--worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly\|write-shared\|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> \| --prompt-file <文件>) [--model <模型\|inherit>] [--model-from-ceo] [--replace]` 招聘并创建新员工对话 |
 | 员工调度 | `dispatch` | `--worker-id <id> [--task-title <标题>] (--prompt <文本> \| --prompt-file <文件>) [--model <模型\|inherit>] [--rework] [--force]` 向已有员工续派任务或打回返工（`--rework` 上限 3 轮） |
 | 员工调度 | `report-done` | `[--company-id <cid>] --worker-id <wid> [--status done\|blocked] (--summary <文本> \| --summary-file <文件>)` 供员工主动回报完工或阻塞（推荐使用 UTF-8 `--summary-file`） |
 | 检查与审计 | `check` | `[--worker-id <id> \| --all] [--include-idle] [--full-reply] [--max-chars <N>]` 查看员工详情（`--all` 文本模式默认折叠已验收正常空闲员工为 1 行摘要，单员工或 `--include-idle` 全展开） |
-| 检查与审计 | `audit` | `--worker-id <id> [--accept] [--release-lock] [--full-diff]` 脏区隔离 Git 验收审计与只读误报降噪风险扫描（白名单放行任务摘要/临时目录，红线写入仍高危拦截） |
+| 检查与审计 | `audit` | `--worker-id <id> [--accept] [--release-lock] [--full-diff]` 脏区隔离 Git 验收审计与只读误报降噪风险扫描（白名单放行任务摘要/临时目录，红线写入仍高危拦截；`--accept` 回填水位，`>=40%` 且过 4 道安全门禁则自动归档） |
 | 检查与审计 | `clear-unread` | `[--worker-id <id> \| --all]` 批量清理已验收/已归档且空闲员工的遗留未读小蓝点 |
 | 轮岗与交班 | `rotate-worker` | `--worker-id <id> [--task-title <标题>] (--handoff <文本> \| --handoff-file <文件>) [--model <模型\|inherit>] [--no-archive-old]` 员工高水位透明轮岗接力 |
 | 轮岗与交班 | `handoff-ceo` | `(--summary <文本> \| --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <模型\|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]` 控制台自动置顶交班（默认硬锁 `[项目控制台] 项目名 #N` 并自动忽略未加 `--allow-custom-title` 的自定义 `--title`，旧窗改名 `[已交班] 项目名 #N` 并归档） |
@@ -223,7 +223,8 @@ project-console/
 | 守护进程 | `watch-stop` | 校验命令行包含 `console_daemon.py` 后安全停止后台守护，防误杀复用 PID |
 | 守护进程 | `watch-status` | 查看零轮询后台守护运行状态与心跳 |
 | 收尾清理 | `cleanup-worktree` | `--worker-id <id> [--force] [--delete-branch]` 安全移除员工关联的 `git worktree`（可选同步删分支） |
-| 收尾清理 | `archive-worker` | `--worker-id <id>` 归档不再需要的员工并释放其写锁 |
+| 收尾清理 | `archive-worker` | `--worker-id <id> [--force]` 安全归档不再需要的员工（默认开启 4 道安全门禁：拦截在途/未清 worktree/持写锁/新鲜未推回报；`--force` 强行越过并释放写锁；RPC 失败绝不误标账本） |
+| 收尾清理 | `cleanup-workers` | `[--company-id <id> \| --all-companies] [--idle-hours 4.0] [--high-water-pct 40.0] [--max-idle-keep 15] [--dry-run]` 批量安全归档命中超期/高水位/超上限且通过 4 道安全门禁的 `idle` 员工 |
 
 ---
 

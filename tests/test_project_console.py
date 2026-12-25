@@ -2911,9 +2911,9 @@ class TestProjectConsolePlugin(unittest.TestCase):
             r1 = daemon.run_poll_cycle(self.state_dir, "dm-ur", brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=now_ts)
 
         self.assertTrue(r1["ok"])
-        self.assertEqual(r1["marked_read_count"], 2)
+        self.assertEqual(r1["marked_read_count"], 1)
         called_ids = {c.args[0] for c in mock_mr.call_args_list}
-        self.assertEqual(called_ids, {"c-idle", "c-arch"})
+        self.assertEqual(called_ids, {"c-idle"})
         self.assertEqual(r1["rpc_fatal_error"], "")
 
         # 第 2 轮：即使服务端回显尚未刷新，因 last_marked_read_modified_time 相同，必须严格幂等不再刷 RPC
@@ -6601,13 +6601,13 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertEqual(r["new_events"], 2)
         self.assertEqual(r["blocked_count"], 1)
-        # fresh-done / fresh-blk 绝不抹蓝点；stale/normal/archived 保持原有静默消蓝点行为
+        # fresh-done / fresh-blk 绝不抹蓝点；stale/normal 保持静默消蓝点；archived 不再被守护每 15s 重复扫描
         self.assertNotIn("c-fresh-done", marked_cids)
         self.assertNotIn("c-fresh-blk", marked_cids)
         self.assertIn("c-normal-idle", marked_cids)
         self.assertIn("c-stale-2h", marked_cids)
         self.assertIn("c-stale-24h", marked_cids)
-        self.assertIn("c-arch-fresh", marked_cids)
+        self.assertNotIn("c-arch-fresh", marked_cids)
         # 仅对控制台测一次运行态，不对 fresh idle 员工发多余 fetch_conversation_state
         self.assertEqual(m_fetch.call_count, 1)
         self.assertEqual(m_fetch.call_args[0][0], "ceo-ig")
@@ -7937,6 +7937,403 @@ class TestProjectConsolePlugin(unittest.TestCase):
         )
         skipped_ids = {s["worker_id"] for s in res_skew["skipped"]}
         self.assertIn("w_skew", skipped_ids)
+
+    def test_p1_1_corrupt_state_blocks_update_state_without_overwrite(self) -> None:
+        state_path = core.get_state_path(self.state_dir)
+        os.makedirs(self.state_dir, exist_ok=True)
+        # 1) 损坏 JSON：strict=True 与 update_state 必须抛错且原文件毫发无损
+        corrupt_raw = "{corrupt json!!!"
+        with open(state_path, "w", encoding="utf-8") as fh:
+            fh.write(corrupt_raw)
+        # 默认 strict=False 保持只读向后兼容
+        compat = core.load_state(self.state_dir)
+        self.assertEqual(compat["companies"], {})
+        with self.assertRaises(json.JSONDecodeError):
+            core.load_state(self.state_dir, strict=True)
+        with self.assertRaises(json.JSONDecodeError):
+            core.update_state(self.state_dir, lambda st: st.__setitem__("active_company_id", "oops"))
+        with open(state_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), corrupt_raw)
+
+        # 2) 非 dict 根节点 JSON：strict=True 与 update_state 必须抛 ValueError 且原文件不被覆盖
+        list_raw = '["not", "a", "dict"]'
+        with open(state_path, "w", encoding="utf-8") as fh:
+            fh.write(list_raw)
+        with self.assertRaises(ValueError):
+            core.load_state(self.state_dir, strict=True)
+        with self.assertRaises(ValueError):
+            core.update_state(self.state_dir, lambda st: st.__setitem__("active_company_id", "oops"))
+        with open(state_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), list_raw)
+
+        # 3) 文件不存在时 update_state 正常初始化 empty_state 并落盘
+        os.remove(state_path)
+        _, _ = core.update_state(self.state_dir, lambda st: st.__setitem__("active_company_id", "fresh"))
+        self.assertEqual(core.load_state(self.state_dir, strict=True)["active_company_id"], "fresh")
+
+    def test_p1_2_rotate_worker_clears_old_fields_prevents_false_auto_archive(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(
+                state_dir="", company_id="rot-clr", name="RotClrCo", workspace=self.repo_dir,
+                ceo_id="ceo-rc", project_id="", pin=False, json=True,
+            ))
+
+        def _seed(st: dict) -> None:
+            st["companies"]["rot-clr"]["workers"]["dev"] = {
+                "worker_id": "dev",
+                "role": "dev",
+                "display_role": "研发",
+                "mode": "readonly",
+                "repo_dir": self.repo_dir,
+                "work_dir": self.repo_dir,
+                "conversation_id": "old-conv-75",
+                "generation": 1,
+                "status": "idle",
+                "dispatch_count": 7,
+                "rework_round": 2,
+                "last_context_usage_pct": 75.0,
+                "last_health_level": "CRITICAL",
+                "last_seen_step": 120,
+                "last_diagnosis": "IDLE_DONE",
+                "last_run_state": "RUN_STATE_IDLE",
+                "last_startup_error": "old err",
+                "last_stateful_tools": ["ssh"],
+                "accepted_at": "2020-01-01T00:00:00Z",
+                "last_accepted_rework_round": 2,
+                "last_accepted_rework_at": "2020-01-01T00:00:00Z",
+                "last_marked_read_modified_time": "2026-12-24T01:00:00Z",
+                "last_marked_read_at": "2026-12-24T01:00:05Z",
+            }
+
+        core.update_state(self.state_dir, _seed)
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "new-conv-0", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}):
+            rc = ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="rot-clr", worker_id="dev", task_title="接力",
+                handoff="交接单", handoff_file=None, model=None, archive_old=True, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        w = core.load_state(self.state_dir)["companies"]["rot-clr"]["workers"]["dev"]
+        self.assertEqual(w["conversation_id"], "new-conv-0")
+        self.assertIsNone(w["last_context_usage_pct"])
+        self.assertIsNone(w["last_health_level"])
+        self.assertEqual(w["last_seen_step"], -1)
+        self.assertIsNone(w["last_diagnosis"])
+        self.assertIsNone(w["accepted_at"])
+        self.assertIsNone(w["last_marked_read_modified_time"])
+        self.assertIsNone(w["last_marked_read_at"])
+        self.assertEqual(w["rework_round"], 0)
+        self.assertEqual(w["dispatch_count"], 1)
+        self.assertNotIn("last_startup_error", w)
+        self.assertNotIn("last_stateful_tools", w)
+        self.assertNotIn("last_accepted_rework_round", w)
+        self.assertNotIn("last_accepted_rework_at", w)
+
+        # 新员工 transcript 为空时验收，绝不会回退读到上一任 75% 高水位而被误自动归档
+        buf = []
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_arch, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc_a = ctl.cmd_audit(Namespace(
+                state_dir="", company_id="rot-clr", worker_id="dev",
+                accept=True, release_lock=False, full_diff=False, json=True,
+            ))
+        self.assertEqual(rc_a, 0)
+        aud_res = json.loads("".join(buf))
+        self.assertFalse(aud_res["auto_archived"])
+        arch_calls = [
+            c for c in m_arch.call_args_list
+            if (c.args and c.args[0] == "new-conv-0") or c.kwargs.get("archived") is True
+        ]
+        self.assertEqual(arch_calls, [])
+        w_after = core.load_state(self.state_dir)["companies"]["rot-clr"]["workers"]["dev"]
+        self.assertEqual(w_after["status"], "idle")
+
+    def test_p1_3_rotate_worker_commits_before_archiving_old(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(
+                state_dir="", company_id="rot-ord", name="RotOrdCo", workspace=self.repo_dir,
+                ceo_id="ceo-ro", project_id="", pin=False, json=True,
+            ))
+        core.update_state(
+            self.state_dir,
+            lambda st: st["companies"]["rot-ord"]["workers"].__setitem__("dev", {
+                "worker_id": "dev", "role": "dev", "display_role": "研发", "mode": "readonly",
+                "repo_dir": self.repo_dir, "work_dir": self.repo_dir,
+                "conversation_id": "old-ro-1", "generation": 1, "status": "idle",
+            }),
+        )
+
+        # 1) 正常流程：必须先落盘新员工，再归档旧对话
+        events_seq = []
+        orig_update_state = core.update_state
+
+        def _spy_update(sdir, mutator, *a, **kw):
+            res = orig_update_state(sdir, mutator, *a, **kw)
+            w_now = res[0]["companies"]["rot-ord"]["workers"]["dev"]
+            if w_now.get("conversation_id") == "new-ro-2":
+                events_seq.append("commit_new")
+            return res
+
+        def _spy_ann(cid, **kw):
+            if cid == "old-ro-1" and kw.get("archived") is True:
+                events_seq.append("archive_old")
+            return {"ok": True}
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "new-ro-2", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_state", side_effect=_spy_update), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=_spy_ann), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}):
+            rc = ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="rot-ord", worker_id="dev", task_title="接力",
+                handoff="交接单", handoff_file=None, model=None, archive_old=True, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        self.assertEqual(events_seq, ["commit_new", "archive_old"])
+
+        # 2) 落盘失败时绝不归档旧对话
+        arch_called = []
+        def _fail_commit(sdir, mutator, *a, **kw):
+            raise RuntimeError("disk full")
+
+        def _spy_ann_fail(cid, **kw):
+            arch_called.append((cid, kw))
+            return {"ok": True}
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "new-ro-3", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_state", side_effect=_fail_commit), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=_spy_ann_fail):
+            with self.assertRaises(RuntimeError):
+                ctl.cmd_rotate_worker(Namespace(
+                    state_dir="", company_id="rot-ord", worker_id="dev", task_title="接力2",
+                    handoff="交接单2", handoff_file=None, model=None, archive_old=True, json=True,
+                ))
+        old_arch_calls = [c for c in arch_called if c[0] == "new-ro-2"]
+        self.assertEqual(old_arch_calls, [])
+        orphan_arch_calls = [c for c in arch_called if c[0] == "new-ro-3"]
+        self.assertEqual(len(orphan_arch_calls), 1)
+        self.assertTrue(orphan_arch_calls[0][1].get("archived"))
+
+        # 3) 旧对话归档 RPC 失败仅记录警告，已落盘的新员工完好无损
+        buf_warn = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={"plan_execute": False}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "new-ro-4", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"error": "timeout"}), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr"):
+            fake_out.write.side_effect = buf_warn.append
+            rc_w = ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="rot-ord", worker_id="dev", task_title="接力3",
+                handoff="交接单3", handoff_file=None, model=None, archive_old=True, json=True,
+            ))
+        self.assertEqual(rc_w, 0)
+        res_w = json.loads("".join(buf_warn))
+        self.assertFalse(res_w["archived_old"])
+        self.assertTrue(res_w.get("archive_old_warning"))
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["rot-ord"]["workers"]["dev"]["conversation_id"], "new-ro-4")
+
+    def test_p2_1_daemon_skips_archived_workers_from_trajectory_summaries_rpc(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "arch-skip"
+        state["companies"]["arch-skip"] = {
+            "company_id": "arch-skip",
+            "name": "ArchSkip",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-as",
+            "workers": {
+                "w-a1": {"worker_id": "w-a1", "conversation_id": "c-a1", "status": "archived"},
+                "w-a2": {"worker_id": "w-a2", "conversation_id": "c-a2", "status": "archived"},
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        with mock.patch.object(core, "fetch_all_trajectory_summaries") as mock_traj, \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}):
+            res = daemon.run_poll_cycle(self.state_dir, "arch-skip", brain_root=self.brain_root, app_data_dir=self.app_data)
+        self.assertTrue(res["ok"])
+        mock_traj.assert_not_called()
+
+    def test_p2_2_normalize_repo_path_uses_realpath(self) -> None:
+        fake_real = os.path.join(self.tmp.name, "real_repo")
+        with mock.patch.object(os.path, "realpath", return_value=fake_real) as mock_rp:
+            out = core.normalize_repo_path(os.path.join(self.tmp.name, "short~1"))
+        mock_rp.assert_called_once()
+        self.assertEqual(out, os.path.normcase(fake_real))
+
+    def test_p2_3_hire_rolls_back_lock_and_worktree_on_midway_exception(self) -> None:
+        self._init_git_repo()
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(
+                state_dir="", company_id="hire-rb", name="HireRbCo", workspace=self.repo_dir,
+                ceo_id="ceo-hr", project_id="", pin=False, json=True,
+            ))
+
+        # 1) write-shared 在 create_conversation_and_send 抛异常时自动释放写锁
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                ctl.cmd_hire(Namespace(
+                    state_dir="", company_id="hire-rb", worker_id="wsdev", role="dev", display_role="共享开发",
+                    mode="write-shared", workspace=self.repo_dir, branch="", task_title="任务",
+                    prompt="干活", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+                ))
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["hire-rb"]["write_locks"], {})
+
+        # 2) worktree 在 create_conversation_and_send 抛异常时自动清理 worktree 与新建分支
+        wt_branch = "pc/hire-rb/wtfail"
+        wt_expected = os.path.join(core.get_company_dir(self.state_dir, "hire-rb"), "worktrees", "wtfail")
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", side_effect=RuntimeError("wt boom")):
+            with self.assertRaises(RuntimeError):
+                ctl.cmd_hire(Namespace(
+                    state_dir="", company_id="hire-rb", worker_id="wtfail", role="dev", display_role="分支开发",
+                    mode="worktree", workspace=self.repo_dir, branch=wt_branch, task_title="任务",
+                    prompt="干活", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+                ))
+        self.assertFalse(os.path.exists(wt_expected))
+        rc_b, out_b, _ = core._run_git(self.repo_dir, ["branch", "--list", wt_branch])
+        self.assertEqual(rc_b, 0)
+        self.assertEqual(out_b.strip(), "")
+
+    def test_p2_4_daemon_pid_cmdline_check_and_atomic_pid_write(self) -> None:
+        pid_path = core.get_daemon_pid_path(self.state_dir, "pid-co")
+        log_path = core.get_daemon_log_path(self.state_dir, "pid-co")
+        os.makedirs(os.path.dirname(pid_path), exist_ok=True)
+        with open(pid_path, "w", encoding="utf-8") as fh:
+            fh.write("99999")
+
+        # 1) _get_daemon_status 拒绝被无关进程复用的 PID
+        with mock.patch.object(core, "is_pid_alive", return_value=True), \
+             mock.patch.object(core, "get_process_command_line", return_value="python unrelated_server.py"):
+            st_reused = ctl._get_daemon_status(self.state_dir, "pid-co")
+        self.assertFalse(st_reused["running"])
+        self.assertTrue(st_reused.get("pid_reused"))
+
+        # 2) _get_daemon_status 正常识别真正的 console_daemon.py
+        with mock.patch.object(core, "is_pid_alive", return_value=True), \
+             mock.patch.object(core, "get_process_command_line", return_value="python console_daemon.py --company-id pid-co"):
+            st_ok = ctl._get_daemon_status(self.state_dir, "pid-co")
+        self.assertTrue(st_ok["running"])
+
+        # 3) _try_acquire_and_write_pid：旧 PID 被复用时允许新实例接管并原子写入自己 PID
+        with mock.patch.object(core, "is_pid_alive", return_value=True), \
+             mock.patch.object(core, "get_process_command_line", return_value="notepad.exe"):
+            acquired = daemon._try_acquire_and_write_pid(pid_path, log_path)
+        self.assertTrue(acquired)
+        with open(pid_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), str(os.getpid()))
+
+        # 4) _try_acquire_and_write_pid：旧 PID 确系存活守护时拒绝双实例启动
+        with open(pid_path, "w", encoding="utf-8") as fh:
+            fh.write("88888")
+        with mock.patch.object(core, "is_pid_alive", return_value=True), \
+             mock.patch.object(core, "get_process_command_line", return_value="python console_daemon.py --company-id pid-co"):
+            acquired_dup = daemon._try_acquire_and_write_pid(pid_path, log_path)
+        self.assertFalse(acquired_dup)
+
+    def test_p2_5_archive_race_rollback_rpc_and_narrowed_exceptions(self) -> None:
+        norm_repo = core.normalize_repo_path(self.repo_dir)
+        state = core.empty_state()
+        state["active_company_id"] = "rb-arch"
+        state["companies"]["rb-arch"] = {
+            "company_id": "rb-arch",
+            "name": "RbArchCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rb",
+            "workers": {
+                "w_cli": {"worker_id": "w_cli", "role": "dev", "title": "[员工·研发 #1] 任务A", "conversation_id": "c-cli", "status": "idle"},
+                "w_auto": {"worker_id": "w_auto", "role": "dev", "title": "[员工·研发 #1] 任务B", "conversation_id": "c-auto", "status": "idle", "last_context_usage_pct": 55.0},
+            },
+            "write_locks": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        # 1) cmd_archive_worker 竞态拒写后触发 archived=False 反向恢复 RPC
+        cli_calls = []
+        def _cli_upd(cid, **kw):
+            cli_calls.append((cid, dict(kw)))
+            if kw.get("archived") is True:
+                core.update_state(self.state_dir, lambda st: st["companies"]["rb-arch"]["workers"]["w_cli"].__setitem__("status", "working"))
+            return {"ok": True}
+
+        buf = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"annotations": {"title": "原标题A", "tags": ["t1"]}, "state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=_cli_upd), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out, \
+             mock.patch("sys.stderr"):
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="rb-arch", worker_id="w_cli", force=False, json=True))
+        self.assertEqual(rc, 1)
+        payload = json.loads("".join(buf))
+        self.assertTrue(payload["rollback_attempted"])
+        self.assertTrue(payload["rollback_ok"])
+        self.assertEqual(len(cli_calls), 2)
+        self.assertFalse(cli_calls[1][1]["archived"])
+        self.assertEqual(cli_calls[1][1]["title"], "原标题A")
+        self.assertEqual(cli_calls[1][1]["tags"], ["t1"])
+
+        # 2) execute_auto_archive_candidates 竞态拒写后触发 archived=False 反向恢复 RPC
+        auto_calls = []
+        def _auto_upd(cid, **kw):
+            auto_calls.append((cid, dict(kw)))
+            if kw.get("archived") is True:
+                core.update_state(self.state_dir, lambda st: st["companies"]["rb-arch"]["write_locks"].__setitem__(norm_repo, {"repo_path": self.repo_dir, "worker_id": "w_auto"}))
+            return {"ok": True}
+
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"annotations": {"title": "原标题B", "tags": ["t2"]}, "state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "update_conversation_annotations", side_effect=_auto_upd), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch("sys.stderr"):
+            res_auto = core.execute_auto_archive_candidates(
+                self.state_dir, "rb-arch",
+                [{"worker_id": "w_auto", "conversation_id": "c-auto", "title": "t", "reason": "high_water(55.0%)"}],
+                dry_run=False,
+            )
+        self.assertEqual(res_auto["archived_count"], 0)
+        self.assertTrue(res_auto["skipped"][0]["rollback_ok"])
+        self.assertEqual(len(auto_calls), 2)
+        self.assertFalse(auto_calls[1][1]["archived"])
+        self.assertEqual(auto_calls[1][1]["title"], "原标题B")
+        self.assertEqual(auto_calls[1][1]["tags"], ["t2"])
+
+        # 3) 收窄后的 except 不再吞掉 TypeError 编程级错误
+        core.update_state(
+            self.state_dir,
+            lambda st: st["companies"]["rb-arch"]["workers"].__setitem__("w_err", {
+                "worker_id": "w_err", "conversation_id": "c-err", "status": "idle", "last_context_usage_pct": None,
+            }),
+        )
+        with mock.patch.object(core, "find_transcript_path", return_value=os.path.join(self.tmp.name, "fake.jsonl")), \
+             mock.patch.object(core, "load_transcript", side_effect=TypeError("bug!")):
+            with self.assertRaises(TypeError):
+                core.auto_archive_company_workers(self.state_dir, "rb-arch", dry_run=True, read_missing_context_pct=True)
+
+    def test_docs_sync_cleanup_workers_and_no_reusable_label(self) -> None:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for doc_name in ("README.md", "CHANGELOG.md"):
+            doc_path = os.path.join(repo_root, doc_name)
+            with open(doc_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertNotIn("[可复用]", content, f"{doc_name} 不得再残留 [可复用]")
+            self.assertIn("cleanup-workers", content, f"{doc_name} 必须包含 cleanup-workers")
+        with open(os.path.join(repo_root, "README.md"), "r", encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertIn("21 个子命令", readme)
+        self.assertNotIn("20 个子命令", readme)
 
 
 if __name__ == "__main__":

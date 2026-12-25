@@ -246,7 +246,8 @@ def get_process_command_line(pid: int) -> Optional[str]:
 
 
 def normalize_repo_path(path: str) -> str:
-    cleaned = os.path.abspath(os.path.normpath((path or "").strip().strip('"')))
+    raw = (path or "").strip().strip('"')
+    cleaned = os.path.realpath(os.path.abspath(os.path.normpath(raw)))
     return os.path.normcase(cleaned)
 
 
@@ -303,9 +304,10 @@ def state_file_lock(
     os.makedirs(state_dir, exist_ok=True)
     lock_path = os.path.join(state_dir, STATE_LOCK_FILENAME)
     thread_lock = _get_thread_lock(state_dir)
-    deadline = time.monotonic() + max(0.5, float(timeout))
+    max_wait = max(0.5, float(timeout))
+    deadline: Optional[float] = None
 
-    if not thread_lock.acquire(timeout=max(0.5, float(timeout))):
+    if not thread_lock.acquire(timeout=max_wait):
         raise TimeoutError(f"获取账本线程锁超时: {lock_path}")
 
     fh = None
@@ -325,6 +327,8 @@ def state_file_lock(
                     locked_os = True
                     break
                 except OSError:
+                    if deadline is None:
+                        deadline = time.monotonic() + max_wait
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"获取账本文件锁超时: {lock_path}")
                     time.sleep(0.025)
@@ -351,6 +355,8 @@ def state_file_lock(
                             continue
                     except OSError:
                         pass
+                    if deadline is None:
+                        deadline = time.monotonic() + max_wait
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"获取账本独占锁超时: {lock_path}")
                     time.sleep(0.03)
@@ -419,10 +425,11 @@ def _atomic_write_json(target_path: str, data: Any, prefix: str = ".json_") -> s
     raise RuntimeError(f"原子写入 JSON 失败 ({target_path}): {last_exc}")
 
 
-def load_state(state_dir: str) -> Dict[str, Any]:
+def load_state(state_dir: str, strict: bool = False) -> Dict[str, Any]:
     fp = get_state_path(state_dir)
     if not os.path.isfile(fp):
         return empty_state()
+    last_exc: Optional[Exception] = None
     for attempt in range(5):
         try:
             with open(fp, "r", encoding="utf-8") as fh:
@@ -432,10 +439,23 @@ def load_state(state_dir: str) -> Dict[str, Any]:
                 data.setdefault("active_company_id", "")
                 data.setdefault("companies", {})
                 return data
+            if strict:
+                raise ValueError(f"账本根节点必须为 JSON 对象（dict），实际类型: {type(data).__name__} ({fp})")
             return empty_state()
-        except Exception:
+        except (json.JSONDecodeError, OSError) as exc:
+            last_exc = exc
             if attempt < 4:
                 time.sleep(0.04 * (attempt + 1))
+        except Exception as exc:
+            if strict:
+                raise
+            last_exc = exc
+            if attempt < 4:
+                time.sleep(0.04 * (attempt + 1))
+    if strict:
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"读取账本失败（已拒绝用空账本覆盖）: {fp}")
     return empty_state()
 
 
@@ -484,9 +504,9 @@ def update_state(
     mutator: Callable[[Dict[str, Any]], Any],
     timeout: float = 15.0,
 ) -> Tuple[Dict[str, Any], Any]:
-    """事务式更新账本：加锁 -> 重读磁盘最新状态 -> 执行 mutator 增量修改 -> 原子替换落盘 -> 解锁。"""
+    """事务式更新账本：加锁 -> 严格重读磁盘最新状态 -> 执行 mutator 增量修改 -> 原子替换落盘 -> 解锁。"""
     with state_file_lock(state_dir, timeout=timeout):
-        state = load_state(state_dir)
+        state = load_state(state_dir, strict=True)
         result = mutator(state)
         _save_state_unlocked(state_dir, state)
         return state, result

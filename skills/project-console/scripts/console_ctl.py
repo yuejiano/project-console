@@ -155,10 +155,19 @@ def _get_daemon_status(state_dir: str, company_id: str) -> Dict[str, Any]:
     try:
         with open(pid_path, "r", encoding="utf-8") as fh:
             pid = int((fh.read() or "0").strip() or 0)
-    except Exception:
+    except (OSError, ValueError):
         pid = 0
     alive = pid > 0 and core.is_pid_alive(pid)
-    return {"running": alive, "pid": pid if pid > 0 else None, "pid_path": pid_path, "log_path": log_path}
+    pid_reused = False
+    if alive:
+        cmdline = core.get_process_command_line(pid)
+        if cmdline is not None and "console_daemon.py" not in cmdline.lower():
+            alive = False
+            pid_reused = True
+    res: Dict[str, Any] = {"running": alive, "pid": pid if pid > 0 else None, "pid_path": pid_path, "log_path": log_path}
+    if pid_reused:
+        res["pid_reused"] = True
+    return res
 
 
 def _print_output(data: Dict[str, Any], as_json: bool, text_lines: Optional[List[str]] = None) -> None:
@@ -689,6 +698,38 @@ def cmd_hire(args: argparse.Namespace) -> int:
         return 1
 
     lock_acquired = False
+    created_branch = False
+
+    def _rollback_hire_resources() -> None:
+        if lock_acquired:
+            try:
+                def _rollback_lock(st: Dict[str, Any]) -> None:
+                    c_obj = (st.get("companies") or {}).get(cid)
+                    if isinstance(c_obj, dict):
+                        core.release_write_lock(c_obj, repo_dir, worker_id)
+                core.update_state(state_dir, _rollback_lock)
+            except Exception as rb_exc:
+                print(
+                    f"[project-console] 警告：回滚员工 `{worker_id}` 写锁失败（{type(rb_exc).__name__}: {rb_exc}）",
+                    file=sys.stderr,
+                )
+        if worktree_path:
+            try:
+                core.remove_git_worktree(repo_dir, worktree_path, force=True)
+            except Exception as rb_exc:
+                print(
+                    f"[project-console] 警告：回滚员工 `{worker_id}` worktree 失败（{type(rb_exc).__name__}: {rb_exc}）",
+                    file=sys.stderr,
+                )
+            if created_branch and branch_name:
+                try:
+                    core._run_git(repo_dir, ["branch", "-D", branch_name], timeout=15)
+                except Exception as rb_exc:
+                    print(
+                        f"[project-console] 警告：回滚员工 `{worker_id}` 分支 `{branch_name}` 失败（{type(rb_exc).__name__}: {rb_exc}）",
+                        file=sys.stderr,
+                    )
+
     if mode == "write-shared":
         def _reserve_lock(st: Dict[str, Any]) -> Tuple[bool, str]:
             c_obj = (st.get("companies") or {}).get(cid)
@@ -713,136 +754,149 @@ def cmd_hire(args: argparse.Namespace) -> int:
             return 1
         worktree_path = wt_res["worktree_path"]
         work_dir = worktree_path
+        created_branch = True
 
-    display_role = (args.display_role or args.role or worker_id).strip()
-    task_title = (args.task_title or f"{display_role} 任务").strip()
-    generation = 1
-    title = f"[员工·{display_role} #{generation}] {task_title}"
+    hire_committed = False
+    created_conv_id = ""
+    title = ""
+    try:
+        display_role = (args.display_role or args.role or worker_id).strip()
+        task_title = (args.task_title or f"{display_role} 任务").strip()
+        generation = 1
+        title = f"[员工·{display_role} #{generation}] {task_title}"
 
-    ticket = _build_worker_ticket(
-        company_id=cid,
-        company_name=str(comp.get("name") or cid),
-        worker_id=worker_id,
-        display_role=display_role,
-        mode=mode,
-        work_dir=work_dir,
-        task_title=task_title,
-        body=prompt_body,
-        constraints_path=str(comp.get("constraints_path") or ""),
-        is_followup=False,
-    )
-
-    ceo_id = str(comp.get("ceo_conversation_id") or "")
-    custom_agent_spec = None
-    cascade_config = None
-    plan_execute = False
-    fallback_model = core.DEFAULT_WORKER_MODEL
-    worker_model_id = ""
-    worker_model_enum = ""
-
-    if model_spec.get("mode") == "inherit":
-        worker_model_id = "inherit"
-        fallback_model = "pro"
-        if ceo_id:
-            ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
-            src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-            plan_execute = bool(src_cfg.get("plan_execute"))
-            fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
-            custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
-            worker_model_enum = str(src_cfg.get("plan_model") or "").strip()
-            if plan_execute and not cascade_config:
-                cascade_config = {
-                    "plannerConfig": {"planModel": fallback_model},
-                    "conversationHistoryConfig": {},
-                }
-    else:
-        worker_model_id = str(model_spec["model_id"])
-        worker_model_enum = str(model_spec["enum"])
-        fallback_model = worker_model_id
-        plan_execute = False
-        base_source_cfg = None
-        if ceo_id:
-            ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
-            base_source_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-        custom_agent_spec, cascade_config = core.build_single_model_cascade_config(
-            worker_model_enum,
-            base_source_cfg=base_source_cfg,
+        ticket = _build_worker_ticket(
+            company_id=cid,
+            company_name=str(comp.get("name") or cid),
+            worker_id=worker_id,
+            display_role=display_role,
+            mode=mode,
+            work_dir=work_dir,
+            task_title=task_title,
+            body=prompt_body,
+            constraints_path=str(comp.get("constraints_path") or ""),
+            is_followup=False,
         )
 
-    ws_uris = [core.path_to_file_uri(work_dir)] if mode == "worktree" else (comp.get("workspace_uris") or [core.path_to_file_uri(work_dir)])
-    create_res = core.create_conversation_and_send(
-        workspace_uris=ws_uris,
-        project_id=str(comp.get("project_id") or ""),
-        environment_id=str(comp.get("environment_id") or ""),
-        title=title,
-        tags=["project-console", "worker", f"project:{cid}", f"role:{args.role}"],
-        prompt_text=ticket,
-        plan_execute=plan_execute,
-        custom_agent_spec=custom_agent_spec,
-        cascade_config=cascade_config,
-        pinned=False,
-        fallback_model=fallback_model,
-    )
-    if not create_res.get("ok"):
-        orphan_id = str(create_res.get("new_conversation_id") or "").strip()
-        if orphan_id:
-            try:
-                core.update_conversation_annotations(
-                    orphan_id,
-                    title=f"[派单失败] {title}",
-                    archived=True,
-                )
-            except Exception:
-                pass
-        if lock_acquired:
-            def _rollback_lock(st: Dict[str, Any]) -> None:
-                c_obj = (st.get("companies") or {}).get(cid)
-                if isinstance(c_obj, dict):
-                    core.release_write_lock(c_obj, repo_dir, worker_id)
-            core.update_state(state_dir, _rollback_lock)
-        if worktree_path:
-            core.remove_git_worktree(repo_dir, worktree_path, force=True)
-        _print_output({"ok": False, "error": create_res.get("error", "创建员工对话失败"), "detail": create_res.get("detail", "")}, args.json)
-        return 1
+        ceo_id = str(comp.get("ceo_conversation_id") or "")
+        custom_agent_spec = None
+        cascade_config = None
+        plan_execute = False
+        fallback_model = core.DEFAULT_WORKER_MODEL
+        worker_model_id = ""
+        worker_model_enum = ""
 
-    new_conv_id = create_res["new_conversation_id"]
-    now_str = core.now_iso()
-    new_worker_entry = {
-        "worker_id": worker_id,
-        "role": args.role,
-        "display_role": display_role,
-        "mode": mode,
-        "repo_dir": repo_dir,
-        "work_dir": work_dir,
-        "worktree_path": worktree_path,
-        "branch": branch_name,
-        "conversation_id": new_conv_id,
-        "generation": generation,
-        "history": [],
-        "title": title,
-        "task_title": task_title,
-        "worker_model": worker_model_id,
-        "worker_model_enum": worker_model_enum,
-        "status": "working",
-        "baseline_step": -1,
-        "dispatched_at": now_str,
-        "dispatch_count": 1,
-        "rework_round": 0,
-        "last_notified_step": None,
-        "last_notified_state": "",
-        "watermark_warned_conv_id": "",
-        "created_at": now_str,
-        "updated_at": now_str,
-    }
+        if model_spec.get("mode") == "inherit":
+            worker_model_id = "inherit"
+            fallback_model = "pro"
+            if ceo_id:
+                ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+                src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+                plan_execute = bool(src_cfg.get("plan_execute"))
+                fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
+                custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+                worker_model_enum = str(src_cfg.get("plan_model") or "").strip()
+                if plan_execute and not cascade_config:
+                    cascade_config = {
+                        "plannerConfig": {"planModel": fallback_model},
+                        "conversationHistoryConfig": {},
+                    }
+        else:
+            worker_model_id = str(model_spec["model_id"])
+            worker_model_enum = str(model_spec["enum"])
+            fallback_model = worker_model_id
+            plan_execute = False
+            base_source_cfg = None
+            if ceo_id:
+                ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
+                base_source_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+            custom_agent_spec, cascade_config = core.build_single_model_cascade_config(
+                worker_model_enum,
+                base_source_cfg=base_source_cfg,
+            )
 
-    def _commit_hire(st: Dict[str, Any]) -> None:
-        c_obj = st.setdefault("companies", {}).get(cid)
-        if not isinstance(c_obj, dict):
-            raise core.CompanyNotFoundError(f"项目不存在: {cid}")
-        c_obj.setdefault("workers", {})[worker_id] = new_worker_entry
-        c_obj["updated_at"] = now_str
+        ws_uris = [core.path_to_file_uri(work_dir)] if mode == "worktree" else (comp.get("workspace_uris") or [core.path_to_file_uri(work_dir)])
+        create_res = core.create_conversation_and_send(
+            workspace_uris=ws_uris,
+            project_id=str(comp.get("project_id") or ""),
+            environment_id=str(comp.get("environment_id") or ""),
+            title=title,
+            tags=["project-console", "worker", f"project:{cid}", f"role:{args.role}"],
+            prompt_text=ticket,
+            plan_execute=plan_execute,
+            custom_agent_spec=custom_agent_spec,
+            cascade_config=cascade_config,
+            pinned=False,
+            fallback_model=fallback_model,
+        )
+        if not create_res.get("ok"):
+            orphan_id = str(create_res.get("new_conversation_id") or "").strip()
+            if orphan_id:
+                try:
+                    core.update_conversation_annotations(
+                        orphan_id,
+                        title=f"[派单失败] {title}",
+                        archived=True,
+                    )
+                except Exception:
+                    pass
+            _rollback_hire_resources()
+            _print_output({"ok": False, "error": create_res.get("error", "创建员工对话失败"), "detail": create_res.get("detail", "")}, args.json)
+            return 1
 
-    core.update_state(state_dir, _commit_hire)
+        new_conv_id = create_res["new_conversation_id"]
+        created_conv_id = new_conv_id
+        now_str = core.now_iso()
+        new_worker_entry = {
+            "worker_id": worker_id,
+            "role": args.role,
+            "display_role": display_role,
+            "mode": mode,
+            "repo_dir": repo_dir,
+            "work_dir": work_dir,
+            "worktree_path": worktree_path,
+            "branch": branch_name,
+            "conversation_id": new_conv_id,
+            "generation": generation,
+            "history": [],
+            "title": title,
+            "task_title": task_title,
+            "worker_model": worker_model_id,
+            "worker_model_enum": worker_model_enum,
+            "status": "working",
+            "baseline_step": -1,
+            "dispatched_at": now_str,
+            "dispatch_count": 1,
+            "rework_round": 0,
+            "last_notified_step": None,
+            "last_notified_state": "",
+            "watermark_warned_conv_id": "",
+            "created_at": now_str,
+            "updated_at": now_str,
+        }
+
+        def _commit_hire(st: Dict[str, Any]) -> None:
+            c_obj = st.setdefault("companies", {}).get(cid)
+            if not isinstance(c_obj, dict):
+                raise core.CompanyNotFoundError(f"项目不存在: {cid}")
+            c_obj.setdefault("workers", {})[worker_id] = new_worker_entry
+            c_obj["updated_at"] = now_str
+
+        core.update_state(state_dir, _commit_hire)
+        hire_committed = True
+    except Exception:
+        if not hire_committed:
+            if created_conv_id:
+                try:
+                    core.update_conversation_annotations(
+                        created_conv_id,
+                        title=f"[派单失败] {title or worker_id}",
+                        archived=True,
+                    )
+                except Exception:
+                    pass
+            _rollback_hire_resources()
+        raise
 
     replaced_old_conv_id = ""
     replaced_old_archived = False
@@ -1437,8 +1491,12 @@ def cmd_audit(args: argparse.Namespace) -> int:
                     if h_pct is not None and (float(h_pct) > 0.0 or int(h_tok) > 0):
                         eff_pct = float(h_pct)
                         eff_health_level = str(aud_health.get("health_level") or "")
-                except Exception:
+                except (OSError, ValueError, KeyError, RuntimeError) as exc:
                     eff_pct = None
+                    print(
+                        f"[project-console] 警告：验收计算员工 `{worker_id}` 水位失败（{type(exc).__name__}: {exc}）",
+                        file=sys.stderr,
+                    )
             if eff_pct is not None:
                 def _save_audit_health(st: Dict[str, Any]) -> None:
                     c_obj = (st.get("companies") or {}).get(cid)
@@ -1732,28 +1790,19 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         return 1
 
     new_conv_id = create_res["new_conversation_id"]
-    archived_old = False
-    old_marked_read = False
-    if args.archive_old and old_conv_id:
-        arch_res = core.update_conversation_annotations(
-            old_conv_id,
-            title=f"[已轮岗] {w.get('title') or worker_id}",
-            archived=True,
-            tags=["project-console", "worker-retired", f"project:{cid}"],
-        )
-        archived_old = "error" not in arch_res
-        mr = _try_mark_conversation_read(old_conv_id, w=w, check_blocking=True, allow_already_read_skip=False)
-        old_marked_read = bool(mr.get("ok") and not mr.get("skipped"))
-
     now_str = core.now_iso()
 
-    def _commit_rotate(st: Dict[str, Any]) -> None:
+    def _commit_rotate(st: Dict[str, Any]) -> Tuple[bool, str]:
         c_obj = (st.get("companies") or {}).get(cid)
         if not isinstance(c_obj, dict):
-            raise core.CompanyNotFoundError(f"项目不存在: {cid}")
+            return False, f"项目不存在: {cid}"
         cur_w = (c_obj.get("workers") or {}).get(worker_id)
         if not isinstance(cur_w, dict):
-            raise ValueError(f"员工 `{worker_id}` 不存在")
+            return False, f"员工 `{worker_id}` 不存在"
+        if str(cur_w.get("conversation_id") or "").strip() != old_conv_id:
+            return False, f"员工 `{worker_id}` 对话已并发变更（预期 `{old_conv_id}`，实际 `{cur_w.get('conversation_id')}`）"
+        if str(cur_w.get("status") or "").strip() == "archived":
+            return False, f"员工 `{worker_id}` 已被并发归档，已取消轮岗落盘"
         cur_w.setdefault("history", []).append({
             "generation": old_gen,
             "conversation_id": old_conv_id,
@@ -1770,15 +1819,88 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         cur_w["status"] = "working"
         cur_w["baseline_step"] = -1
         cur_w["dispatched_at"] = now_str
+        cur_w["dispatch_count"] = 1
+        cur_w["rework_round"] = 0
         cur_w["last_notified_step"] = None
         cur_w["last_notified_state"] = ""
         cur_w.pop("blocked_at_step", None)
         cur_w["watermark_warned_conv_id"] = ""
         cur_w.pop("last_report", None)
+        # 彻底清空上一任旧对话状态字段，防验收回退读到旧高水位或旧 accepted_at 被误自动归档
+        cur_w["last_context_usage_pct"] = None
+        cur_w["last_health_level"] = None
+        cur_w["last_seen_step"] = -1
+        cur_w["last_diagnosis"] = None
+        cur_w["accepted_at"] = None
+        cur_w["last_marked_read_modified_time"] = None
+        cur_w["last_marked_read_at"] = None
+        cur_w.pop("last_run_state", None)
+        cur_w.pop("last_startup_error", None)
+        cur_w.pop("last_stateful_tools", None)
+        cur_w.pop("last_accepted_rework_round", None)
+        cur_w.pop("last_accepted_rework_at", None)
         cur_w["updated_at"] = now_str
         c_obj["updated_at"] = now_str
+        return True, "ok"
 
-    core.update_state(state_dir, _commit_rotate)
+    # 先落盘新员工（锁内复核 old_conv_id 防并发冲突），落盘成功后再归档旧对话
+    try:
+        _, (rotate_committed, rotate_err) = core.update_state(state_dir, _commit_rotate)
+    except Exception:
+        if new_conv_id and new_conv_id != old_conv_id:
+            try:
+                core.update_conversation_annotations(
+                    new_conv_id,
+                    title=f"[轮岗失败] {new_title}",
+                    archived=True,
+                )
+            except Exception:
+                pass
+        raise
+    if not rotate_committed:
+        if new_conv_id and new_conv_id != old_conv_id:
+            try:
+                core.update_conversation_annotations(
+                    new_conv_id,
+                    title=f"[轮岗冲突] {new_title}",
+                    archived=True,
+                )
+            except Exception:
+                pass
+        _print_output(
+            {"ok": False, "worker_id": worker_id, "conflict": True, "error": rotate_err},
+            args.json,
+            [f"轮岗已中止：{rotate_err}"],
+        )
+        return 1
+
+    archived_old = False
+    old_marked_read = False
+    archive_old_warning = ""
+    if args.archive_old and old_conv_id and old_conv_id != new_conv_id:
+        try:
+            arch_res = core.update_conversation_annotations(
+                old_conv_id,
+                title=f"[已轮岗] {w.get('title') or worker_id}",
+                archived=True,
+                tags=["project-console", "worker-retired", f"project:{cid}"],
+            )
+            if isinstance(arch_res, dict) and "error" not in arch_res:
+                archived_old = True
+            else:
+                err_txt = str(arch_res.get("error") or "rpc_failed") if isinstance(arch_res, dict) else "unexpected_response"
+                archive_old_warning = f"旧对话 `{old_conv_id}` 归档失败（新员工已成功落盘，不受影响）: {err_txt}"
+        except Exception as exc:
+            archive_old_warning = f"旧对话 `{old_conv_id}` 归档失败（新员工已成功落盘，不受影响）: {type(exc).__name__}: {exc}"
+        if archive_old_warning:
+            print(f"[project-console] 警告：{archive_old_warning}", file=sys.stderr)
+        if archived_old:
+            try:
+                mr = _try_mark_conversation_read(old_conv_id, w=w, check_blocking=True, allow_already_read_skip=False)
+                old_marked_read = bool(mr.get("ok") and not mr.get("skipped"))
+            except Exception:
+                old_marked_read = False
+
     core.sync_console_activity_badge(state_dir, cid)
 
     out: Dict[str, Any] = {
@@ -1792,6 +1914,8 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         "title": new_title,
         "work_dir": work_dir,
     }
+    if archive_old_warning:
+        out["archive_old_warning"] = archive_old_warning
     if stateful_tools:
         out["stateful_tools_warning"] = f"上一任员工涉及外部活状态: {', '.join(stateful_tools)}，已在交接单中提醒衔接。"
     if model_fallback_reason:
@@ -1800,8 +1924,10 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
     lines = [
         f"员工 `{worker_id}` 已透明轮岗至 #{new_gen}（保留原角色、权限模式与写锁/分支）",
         f"- 新对话：{new_title} (`{new_conv_id}`)",
-        f"- 老对话归档：{'成功' if archived_old else '跳过/失败'}",
+        f"- 老对话归档：{'成功' if archived_old else ('失败（已警告，新员工不受影响）' if archive_old_warning else '跳过')}",
     ]
+    if archive_old_warning:
+        lines.append(f"- 警告：{archive_old_warning}")
     if stateful_tools:
         lines.append(f"- 活状态提示：已提醒接班员工衔接 {', '.join(stateful_tools)}")
     if model_fallback_reason:
@@ -2600,7 +2726,9 @@ def cmd_watch_stop(args: argparse.Namespace) -> int:
     stopped = False
     warning = ""
     remove_pid_file = True
-    if st["running"] and pid:
+    if st.get("pid_reused") and pid:
+        warning = f"进程 pid={pid} 的命令行不包含 console_daemon.py（PID 可能已被系统复用），已跳过终止并清理过期 PID 文件。"
+    elif st["running"] and pid:
         cmdline = core.get_process_command_line(int(pid))
         if cmdline and "console_daemon.py" in cmdline.lower():
             if os.name == "nt":
@@ -3327,8 +3455,22 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
     marked_read = False
     mark_ts = ""
     mark_mod = ""
+    orig_title = str(w.get("title") or worker_id)
+    orig_conv_title = orig_title
+    orig_tags = ["project-console", "worker", f"project:{cid}", f"role:{w.get('role') or 'worker'}"]
     if conv_id:
-        orig_title = str(w.get("title") or worker_id)
+        try:
+            pre_rpc = core.fetch_conversation_state(conv_id)
+            pre_conv = core.extract_conversation_obj(pre_rpc)
+            if isinstance(pre_conv, dict):
+                pre_ann = pre_conv.get("annotations")
+                if isinstance(pre_ann, dict):
+                    if str(pre_ann.get("title") or "").strip():
+                        orig_conv_title = str(pre_ann["title"])
+                    if isinstance(pre_ann.get("tags"), list):
+                        orig_tags = [str(t) for t in pre_ann["tags"]]
+        except (OSError, ValueError, KeyError, RuntimeError):
+            pass
         arch_title = orig_title if orig_title.startswith("[已归档]") else f"[已归档] {orig_title}"
         try:
             arch_res = core.update_conversation_annotations(
@@ -3390,25 +3532,50 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
 
     _, (committed, commit_reason, commit_blockers) = core.update_state(state_dir, _commit_archive)
     if not committed:
+        rollback_attempted = False
+        rollback_ok = False
+        rollback_err = ""
+        if archived_conv and conv_id:
+            rollback_attempted = True
+            try:
+                rb_res = core.update_conversation_annotations(
+                    conv_id,
+                    title=orig_conv_title,
+                    archived=False,
+                    tags=orig_tags,
+                )
+                if isinstance(rb_res, dict) and "error" not in rb_res:
+                    rollback_ok = True
+                else:
+                    rollback_err = str(rb_res.get("error") or "rpc_failed") if isinstance(rb_res, dict) else "unexpected_response"
+            except Exception as exc:
+                rollback_err = f"{type(exc).__name__}: {exc}"
+        rb_note = ""
+        if rollback_attempted:
+            rb_note = "已反向恢复原对话状态。" if rollback_ok else f"反向恢复原对话失败: {rollback_err}"
+            print(f"[project-console] 归档竞态冲突：{worker_id}（{conv_id}）{rb_note}", file=sys.stderr)
         if commit_reason == "conversation_changed":
             err_msg = f"归档员工 `{worker_id}` 已中止：归档期间该员工已切换为新对话，账本保持未归档且未释放写锁。"
         elif commit_blockers:
             err_msg = f"归档员工 `{worker_id}` 已中止（状态变化命中门禁）：{commit_reason}。账本保持未归档且未释放写锁。"
         else:
             err_msg = f"归档员工 `{worker_id}` 已中止：{commit_reason}。"
-        _print_output(
-            {
-                "ok": False,
-                "worker_id": worker_id,
-                "conflict": True,
-                "reason": commit_reason,
-                "blockers": commit_blockers,
-                "archived_conversation": archived_conv,
-                "error": err_msg,
-            },
-            args.json,
-            [err_msg],
-        )
+        if rb_note:
+            err_msg += rb_note
+        fail_out: Dict[str, Any] = {
+            "ok": False,
+            "worker_id": worker_id,
+            "conflict": True,
+            "reason": commit_reason,
+            "blockers": commit_blockers,
+            "archived_conversation": archived_conv,
+            "rollback_attempted": rollback_attempted,
+            "rollback_ok": rollback_ok,
+            "error": err_msg,
+        }
+        if rollback_err:
+            fail_out["rollback_error"] = rollback_err
+        _print_output(fail_out, args.json, [err_msg])
         return 1
     core.sync_console_activity_badge(state_dir, cid)
 

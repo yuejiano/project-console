@@ -52,15 +52,15 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 > 低频维护命令（`calibrate`、`evolve`、`cleanup-worktree`、`cleanup-handoffs`、`cleanup-workers`、`clear-unread`、`archive-worker`、`watch-status`、`watch-stop`、`watch-start`、`model-advice` 及 `console_daemon.py` 细参）见 `<skill_dir>/references/cli-reference.md`（按需读取）。
 
 - `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（默认项目名取工作区根名；`--pin` 置顶并命名为 `[项目控制台] 项目名 #N`）
-- `board [--include-idle] [--include-archived] [--json]`（首行已含守护存活态；默认将已验收正常 `idle` 员工折叠为 1 行并直接展示真实闲置时长与水位，加 `--include-idle` 展开；达门控时提示 `自动切模就绪=<upgrade/downgrade>`）
+- `board [--include-idle] [--include-archived] [--json]`（首行含守护存活态；已验收 `idle` 默认折叠 1 行并展示闲置时长与水位；达门控提示 `自动切模就绪`；守护每 15m 低频自动归档清扫并主动推送切模就绪）
 - `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（默认 `Gemini Helium (High)`，若账号动态列表未命中则自动安全降级为 `inherit`；传 `--model inherit` 显式继承控制台）
 - `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派延续员工模型；`--rework` 上限 3 轮）
 - `check [--worker-id <id> | --all] [--include-idle] [--full-reply] [--max-chars <N>] [--json]`（`--all` 文本模式默认将已验收正常 `idle` 员工折叠为末尾 1 行摘要；单 `--worker-id` 或 `--include-idle` 全展开；回复默认末尾 `1,200` 字）
-- `audit --worker-id <id> [--accept] [--release-lock] [--full-diff] [--json]`（只读白名单放行任务摘要/临时目录，红线写入仍高危拦截；`--accept` 自动消空闲蓝点）
+- `audit --worker-id <id> [--accept] [--release-lock] [--full-diff] [--json]`（只读白名单放行回报/临时目录；`--accept` 消空闲蓝点，水位 `>=40%` 且过门禁自动归档）
 - `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（员工高水位透明接力）
 - `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认硬锁 `[项目控制台] 项目名 #N`，旧窗改名 `[已交班] 项目名 #N` 取消置顶归档并消蓝点）
 - `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--allow-custom-title] [--json]`（自检 `auto_eligible`：达标自动置顶切模，未达标 0 副作用静默返回）
-- `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（推荐 UTF-8 `--summary-file` 防引号裂解）
+- `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（推荐 `--summary-file`；`idle` 自动拉回，`archived` 告警留痕）
 
 ### Step 2：自主拆角色并派单
 - 新招员工：

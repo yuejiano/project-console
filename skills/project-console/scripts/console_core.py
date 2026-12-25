@@ -9,6 +9,7 @@
 """
 
 import os
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from console_state import (  # noqa: F401
@@ -471,7 +472,21 @@ def execute_auto_archive_candidates(
             continue
 
         archived_conv = False
+        orig_conv_title = orig_title
+        orig_tags = ["project-console", "worker", f"project:{company_id}", f"role:{cur_w.get('role') or 'worker'}"]
         if conv_id:
+            try:
+                pre_rpc = fetch_conversation_state(conv_id)
+                pre_conv = extract_conversation_obj(pre_rpc)
+                if isinstance(pre_conv, dict):
+                    pre_ann = pre_conv.get("annotations")
+                    if isinstance(pre_ann, dict):
+                        if str(pre_ann.get("title") or "").strip():
+                            orig_conv_title = str(pre_ann["title"])
+                        if isinstance(pre_ann.get("tags"), list):
+                            orig_tags = [str(t) for t in pre_ann["tags"]]
+            except (OSError, ValueError, KeyError, RuntimeError):
+                pass
             arch_title = orig_title if orig_title.startswith("[已归档]") else f"[已归档] {orig_title}"
             try:
                 arch_res = update_conversation_annotations(
@@ -550,7 +565,34 @@ def execute_auto_archive_candidates(
 
         _, (committed, commit_reason) = update_state(state_dir, _commit_one)
         if not committed:
-            skipped.append({"company_id": company_id, "worker_id": wid, "reason": commit_reason})
+            skip_entry: Dict[str, Any] = {"company_id": company_id, "worker_id": wid, "reason": commit_reason}
+            if archived_conv and conv_id:
+                rollback_ok = False
+                rollback_err = ""
+                try:
+                    rb_res = update_conversation_annotations(
+                        conv_id,
+                        title=orig_conv_title,
+                        archived=False,
+                        tags=orig_tags,
+                    )
+                    if isinstance(rb_res, dict) and "error" not in rb_res:
+                        rollback_ok = True
+                    else:
+                        rollback_err = str(rb_res.get("error") or "rpc_failed") if isinstance(rb_res, dict) else "unexpected_response"
+                except Exception as exc:
+                    rollback_err = f"{type(exc).__name__}: {exc}"
+                skip_entry["conflict"] = True
+                skip_entry["rollback_attempted"] = True
+                skip_entry["rollback_ok"] = rollback_ok
+                if rollback_err:
+                    skip_entry["rollback_error"] = rollback_err
+                print(
+                    f"[project-console] 归档竞态冲突：员工 `{wid}`（{conv_id}）拒写落盘（{commit_reason}），"
+                    + ("已反向恢复原对话状态。" if rollback_ok else f"反向恢复失败: {rollback_err}"),
+                    file=sys.stderr,
+                )
+            skipped.append(skip_entry)
             continue
 
         archived.append({
@@ -645,7 +687,11 @@ def auto_archive_company_workers(
                 pct_val = health.get("context_usage_pct")
                 if pct_val is not None:
                     pct_map[wid] = float(pct_val)
-            except Exception:
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                print(
+                    f"[project-console] 警告：计算员工 `{wid}` 缺失水位失败（{type(exc).__name__}: {exc}）",
+                    file=sys.stderr,
+                )
                 continue
 
     plan = plan_auto_archive_workers(
