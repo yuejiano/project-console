@@ -6,6 +6,7 @@
 """
 
 import argparse
+from datetime import datetime, timezone
 import os
 import sys
 import time
@@ -21,6 +22,12 @@ import console_core as core  # noqa: E402
 MAX_CONSECUTIVE_RPC_FAILURES = 5
 DEFAULT_DEBOUNCE_SECONDS = 45
 IDLE_REPORT_FRESH_SECONDS = 1800
+IDLE_REPORT_FUTURE_SKEW_SECONDS = 300
+MODEL_ADVICE_EVENT_TYPE = "MODEL_ADVICE_READY"
+MODEL_ADVICE_EVAL_MIN_INTERVAL_SECONDS = 90
+MODEL_ADVICE_EVAL_MIN_CYCLES = 6
+MODEL_ADVICE_NOTIFY_COOLDOWN_SECONDS = 900
+MODEL_ADVICE_RENOTIFY_MIN_NEW_TURNS = 3
 BLOCKING_DIAGNOSES = ("STALLED_OR_BLOCKED", "STARTUP_ERROR", "IDLE_NOT_AWAKENED")
 FATAL_RPC_ERROR_MARKERS = (
     "http 401",
@@ -104,7 +111,72 @@ def is_fresh_unnotified_idle_report(
         IDLE_REPORT_FRESH_SECONDS if fresh_window_seconds is None else fresh_window_seconds
     )
     eff_now = float(now_ts) if now_ts is not None else core.now_epoch()
-    return (eff_now - rep_dt.timestamp()) <= window
+    age = eff_now - rep_dt.timestamp()
+    return -IDLE_REPORT_FUTURE_SKEW_SECONDS <= age <= window
+
+
+def _epoch_to_iso(epoch_ts: float) -> str:
+    return datetime.fromtimestamp(float(epoch_ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _should_notify_model_advice(
+    last_notified: Any,
+    ceo_conv_id: str,
+    direction: str,
+    total_turns: int,
+    now_ts: float,
+    cooldown_seconds: int = MODEL_ADVICE_NOTIFY_COOLDOWN_SECONDS,
+    min_new_turns: int = MODEL_ADVICE_RENOTIFY_MIN_NEW_TURNS,
+) -> bool:
+    """判定守护是否应推送切模就绪提醒（同班次+同向冷却期内且轮次无显著新增时严格去重）。"""
+    if not ceo_conv_id or direction not in ("upgrade", "downgrade"):
+        return False
+    if not isinstance(last_notified, dict):
+        return True
+    prev_conv = str(last_notified.get("ceo_conversation_id") or "").strip()
+    prev_dir = str(last_notified.get("direction") or "").strip()
+    if prev_conv != ceo_conv_id or prev_dir != direction:
+        return True
+    try:
+        prev_turns = int(last_notified.get("total_turns") or 0)
+    except (TypeError, ValueError):
+        prev_turns = 0
+    if total_turns - prev_turns >= max(1, int(min_new_turns)):
+        return True
+    notified_dt = core.parse_iso_datetime(str(last_notified.get("notified_at") or "").strip())
+    if notified_dt is None:
+        return True
+    elapsed = float(now_ts) - notified_dt.timestamp()
+    # 仅在有效非负冷却期内抑制，防异常未来脏时间戳永久锁死提醒
+    if 0.0 <= elapsed < float(cooldown_seconds):
+        return False
+    return True
+
+
+def _build_company_snapshot_for_model_advice(
+    company: Dict[str, Any],
+    company_id: str,
+    worker_updates: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """合并本轮尚未落盘的员工状态补丁，生成纯内存评估快照。"""
+    snap = dict(company)
+    snap["company_id"] = company_id
+    src_workers = company.get("workers") if isinstance(company.get("workers"), dict) else {}
+    cloned_workers: Dict[str, Any] = {}
+    for wid, w_raw in src_workers.items():
+        if not isinstance(w_raw, dict):
+            continue
+        w_copy = dict(w_raw)
+        upd = worker_updates.get(wid)
+        if isinstance(upd, dict) and isinstance(upd.get("patch"), dict):
+            for pk, pv in upd["patch"].items():
+                if pv is None and pk == "blocked_at_step":
+                    w_copy.pop("blocked_at_step", None)
+                else:
+                    w_copy[pk] = pv
+        cloned_workers[wid] = w_copy
+    snap["workers"] = cloned_workers
+    return snap
 
 
 _NON_WORK_TOOLS = frozenset({"update_steps", "update_focus"})
@@ -176,14 +248,19 @@ def format_digest_message(company_name: str, company_id: str, events: List[Dict[
             lines.append(f"{idx}. [员工水位预警] 员工 `{wid}`（{role}）建议准备轮岗：{summary}")
         elif ev_type == "CEO_HIGH_WATERMARK":
             lines.append(f"{idx}. [控制台水位预警] 当前项目控制台上下文已偏高，建议择机自动置顶交班：{summary}")
+        elif ev_type == MODEL_ADVICE_EVENT_TYPE:
+            lines.append(f"{idx}. [自动切模就绪] {summary}")
         else:
             lines.append(f"{idx}. [{ev_type}] {wid}: {summary}")
 
     lines.append("")
-    lines.append(
+    footer_parts = [
         "请项目控制台按 `project-console` SOP 处理：完工项先运行 `audit`/`check` 验收（不合格直接打回，上限 3 轮），"
-        "启动报错项请核查报错原因并修复重派，阻塞项用通俗大白话提醒老板点对应对话处理，高水位项按需轮岗或向老板申请置顶交班。"
-    )
+        "启动报错项请核查报错原因并修复重派，阻塞项用通俗大白话提醒老板点对应对话处理，高水位项按需轮岗或向老板申请置顶交班"
+    ]
+    if any(str(ev.get("type") or "") == MODEL_ADVICE_EVENT_TYPE for ev in events):
+        footer_parts.append("，切模就绪项请立即运行 `auto-switch` 完成自动置顶切模")
+    lines.append("".join(footer_parts) + "。")
     return "\n".join(lines)
 
 
@@ -600,9 +677,11 @@ def run_poll_cycle(
                     }
 
     ceo_patch: Dict[str, Any] = {}
+    ceo_events_cached: Optional[List[Dict[str, Any]]] = None
+    ceo_t_path_cached: Optional[str] = core.find_transcript_path(eff_brain, ceo_conv_snapshot) if ceo_conv_snapshot else None
     if check_ceo_health and ceo_conv_snapshot:
-        ceo_t_path = core.find_transcript_path(eff_brain, ceo_conv_snapshot)
-        ceo_events, ceo_max_step = core.load_transcript(ceo_t_path)
+        ceo_events, ceo_max_step = core.load_transcript(ceo_t_path_cached)
+        ceo_events_cached = ceo_events
         ceo_health = core.analyze_context_health(
             events=ceo_events,
             conv_dir=os.path.join(eff_brain, ceo_conv_snapshot),
@@ -627,6 +706,117 @@ def run_poll_cycle(
                 ),
                 "created_at": core.now_iso(),
             })
+
+    # 0-Token 本地切模评估：克制触发 + 严格去重防刷屏；仅推送提醒，严禁守护擅自切模
+    model_advice_evaluated = False
+    model_advice_action = "none"
+    model_advice_notified_record: Optional[Dict[str, Any]] = None
+    is_company_archived = bool(company.get("archived")) or str(company.get("status") or "").strip().lower() == "archived"
+    if ceo_conv_snapshot and not is_company_archived:
+        try:
+            prev_working_count = int(company.get("daemon_last_working_count") or 0)
+        except (TypeError, ValueError):
+            prev_working_count = 0
+        try:
+            cycles_since_eval = int(company.get("daemon_cycles_since_model_eval") or 0) + 1
+        except (TypeError, ValueError):
+            cycles_since_eval = 1
+        last_eval_dt = core.parse_iso_datetime(str(company.get("daemon_last_model_eval_at") or "").strip())
+        eval_elapsed: Optional[float] = (now_epoch_val - last_eval_dt.timestamp()) if last_eval_dt is not None else None
+        has_worker_events = any(
+            str(ev.get("type") or "").startswith("WORKER_")
+            for ev in new_events_to_add
+        )
+        has_non_archived_workers = any(
+            isinstance(w_raw, dict) and str(w_raw.get("status") or "") != "archived"
+            for w_raw in workers_snapshot.values()
+        )
+        last_eval_ceo_id = str(company.get("daemon_last_model_eval_ceo_id") or "").strip()
+        ceo_switched = bool(last_eval_ceo_id and last_eval_ceo_id != ceo_conv_snapshot)
+        has_activity_trace = bool(
+            has_non_archived_workers
+            or working_count > 0
+            or (ceo_t_path_cached is not None and os.path.isfile(ceo_t_path_cached))
+        )
+        concurrency_trigger = working_count >= 3 or (working_count > prev_working_count and working_count > 0)
+        periodic_trigger = bool(
+            has_activity_trace
+            and (
+                cycles_since_eval >= MODEL_ADVICE_EVAL_MIN_CYCLES
+                or eval_elapsed is None
+                or eval_elapsed < 0.0
+                or eval_elapsed >= MODEL_ADVICE_EVAL_MIN_INTERVAL_SECONDS
+            )
+        )
+        ceo_patch["daemon_last_working_count"] = working_count
+        if ceo_switched or has_worker_events or concurrency_trigger or periodic_trigger:
+            ceo_patch["daemon_cycles_since_model_eval"] = 0
+            ceo_patch["daemon_last_model_eval_at"] = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
+            ceo_patch["daemon_last_model_eval_ceo_id"] = ceo_conv_snapshot
+            try:
+                comp_for_advice = _build_company_snapshot_for_model_advice(company, cid, worker_updates)
+                if ceo_events_cached is None and ceo_t_path_cached:
+                    ceo_events_cached, _ = core.load_transcript(ceo_t_path_cached)
+                advice = core.recommend_console_model(
+                    comp_for_advice,
+                    events=ceo_events_cached,
+                    brain_root=eff_brain,
+                    app_data_dir=eff_app_data,
+                    now_ts=now_epoch_val,
+                )
+                model_advice_evaluated = True
+                if isinstance(advice, dict):
+                    action = str(advice.get("auto_action") or "none").strip()
+                    model_advice_action = action
+                    if advice.get("auto_eligible") is True and action in ("upgrade", "downgrade"):
+                        metrics = advice.get("metrics") if isinstance(advice.get("metrics"), dict) else {}
+                        try:
+                            total_turns_val = int(metrics.get("total_turns") or 0)
+                        except (TypeError, ValueError):
+                            total_turns_val = 0
+                        if _should_notify_model_advice(
+                            company.get("last_model_advice_notified"),
+                            ceo_conv_snapshot,
+                            action,
+                            total_turns_val,
+                            now_epoch_val,
+                        ):
+                            target_label = str(
+                                advice.get("recommended_model_label")
+                                or advice.get("recommended_model")
+                                or ("Gemini Neon (High)" if action == "upgrade" else "Gemini Helium (High)")
+                            ).strip()
+                            reason_txt = str(advice.get("auto_reason") or "").strip()
+                            if not reason_txt:
+                                reason_list = advice.get("reasons") or []
+                                reason_txt = "、".join(str(x) for x in reason_list[:2] if x) or "命中自动切模条件"
+                            ev_ts = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
+                            summary_txt = (
+                                f"自动切模就绪={action} | 目标模型={target_label} | 原因：{reason_txt}。"
+                                "请立即运行 `auto-switch` 完成自动置顶切模。"
+                            )
+                            new_events_to_add.append({
+                                "type": MODEL_ADVICE_EVENT_TYPE,
+                                "worker_id": "控制台",
+                                "display_role": "项目控制台",
+                                "conversation_id": ceo_conv_snapshot,
+                                "step": f"model_advice:{action}:{total_turns_val}",
+                                "direction": action,
+                                "target_model": str(advice.get("recommended_model") or ""),
+                                "total_turns": total_turns_val,
+                                "summary": summary_txt,
+                                "created_at": ev_ts,
+                            })
+                            model_advice_notified_record = {
+                                "ceo_conversation_id": ceo_conv_snapshot,
+                                "direction": action,
+                                "total_turns": total_turns_val,
+                                "notified_at": ev_ts,
+                            }
+            except Exception as exc:
+                _append_log(log_path, f"守护切模评估异常（已忽略不影响主巡检）: {type(exc).__name__}: {exc}")
+        else:
+            ceo_patch["daemon_cycles_since_model_eval"] = cycles_since_eval
 
     # 锁内事务 1：仅合并当前公司的巡检增量变更，并读取最新待投递事件快照
     def _merge_poll(st: Dict[str, Any]) -> Dict[str, Any]:
@@ -658,9 +848,29 @@ def run_poll_cycle(
 
         cur_pending: List[Dict[str, Any]] = list(comp.get("pending_events") or [])
         cur_keys = {_event_dedup_key(e) for e in cur_pending}
+        pending_advice_dirs = {
+            (str(e.get("conversation_id") or "").strip(), str(e.get("direction") or "").strip())
+            for e in cur_pending
+            if str(e.get("type") or "") == MODEL_ADVICE_EVENT_TYPE
+        }
         added = 0
+        model_advice_enqueued = False
         enqueue_ts = core.now_iso()
         for ev in new_events_to_add:
+            if str(ev.get("type") or "") == MODEL_ADVICE_EVENT_TYPE:
+                adv_key = (str(ev.get("conversation_id") or "").strip(), str(ev.get("direction") or "").strip())
+                if adv_key in pending_advice_dirs:
+                    continue
+                if not _should_notify_model_advice(
+                    comp.get("last_model_advice_notified"),
+                    adv_key[0],
+                    adv_key[1],
+                    int(ev.get("total_turns") or 0),
+                    now_epoch_val,
+                ):
+                    continue
+                pending_advice_dirs.add(adv_key)
+                model_advice_enqueued = True
             key = _event_dedup_key(ev)
             if key in cur_keys:
                 continue
@@ -668,6 +878,8 @@ def run_poll_cycle(
             ev.setdefault("enqueued_at", enqueue_ts)
             cur_pending.append(ev)
             added += 1
+        if model_advice_enqueued and isinstance(model_advice_notified_record, dict):
+            comp["last_model_advice_notified"] = dict(model_advice_notified_record)
         comp["pending_events"] = cur_pending
         comp["daemon_last_heartbeat_at"] = core.now_iso()
         unnotified_review_count = 0
@@ -687,6 +899,7 @@ def run_poll_cycle(
             "company_name": str(comp.get("name") or cid),
             "unnotified_review_count": unnotified_review_count,
             "activity_counts": core.count_console_activity_workers(comp),
+            "model_advice_enqueued": model_advice_enqueued,
         }
 
     _, merge_res = core.update_state(state_dir, _merge_poll)
@@ -804,6 +1017,9 @@ def run_poll_cycle(
         "rpc_fatal_error": rpc_fatal_error,
         "marked_read_count": marked_read_count,
         "unnotified_review_count": int(merge_res.get("unnotified_review_count", 0)),
+        "model_advice_evaluated": model_advice_evaluated,
+        "model_advice_action": model_advice_action,
+        "model_advice_notified": bool(merge_res.get("model_advice_enqueued", False)),
     }
 
 

@@ -1335,6 +1335,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 return False
             cur_w = (c_obj.get("workers") or {}).get(worker_id)
             if isinstance(cur_w, dict) and args.accept:
+                prev_rework = int(cur_w.get("rework_round") or 0)
+                if prev_rework > 0:
+                    cur_w["last_accepted_rework_round"] = prev_rework
+                    cur_w["last_accepted_rework_at"] = now_str
                 cur_w["status"] = "idle"
                 cur_w["rework_round"] = 0
                 cur_w.pop("blocked_at_step", None)
@@ -2616,7 +2620,10 @@ def cmd_report_done(args: argparse.Namespace) -> int:
             acc_dt = core.parse_iso_datetime(acc_raw) if acc_raw else None
             rep_dt = core.parse_iso_datetime(str(rep_obj.get("reported_at") or ""))
             if acc_dt is not None and (rep_dt is None or rep_dt <= acc_dt):
-                rep_obj["reported_at"] = (acc_dt + timedelta(seconds=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                try:
+                    rep_obj["reported_at"] = (acc_dt + timedelta(seconds=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                except (OverflowError, OSError, ValueError):
+                    rep_obj["reported_at"] = core.now_iso()
             new_worker_status = "blocked" if args.status == "blocked" else "review"
             cur_w["status"] = new_worker_status
             cur_w["last_report"] = rep_obj

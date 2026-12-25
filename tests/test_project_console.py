@@ -6616,6 +6616,427 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertIn("dispatch", skill_txt)
         self.assertIn("账本状态机", skill_txt)
 
+    def test_daemon_proactive_model_advice_upgrade_downgrade_and_dedup(self) -> None:
+        base_dt = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        base_ts = base_dt.timestamp()
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _make_ceo_events(model_name: str, turns: int, complex_mode: bool = False, tokens: int = 200_000):
+            evs = []
+            step = 0
+            for i in range(turns):
+                ts_u = fmt(base_dt + timedelta(seconds=i * 10))
+                evs.append({
+                    "step_index": step,
+                    "type": "USER_INPUT",
+                    "content": (
+                        ("请按计划推进项目任务" if i == 0 else f"【项目控制台战报】第 {i + 1} 轮常规巡检")
+                        if not complex_mode
+                        else f"排查并发冲突 {i + 1}"
+                    ),
+                    "created_at": ts_u,
+                })
+                step += 1
+                tool_calls = (
+                    [{"name": "send_message", "args": {"Recipient": "w1", "Message": "仲裁"}}]
+                    if complex_mode
+                    else [{"name": "run_command", "args": {"CommandLine": "python -B console_ctl.py check --all"}}]
+                )
+                evs.append({
+                    "step_index": step,
+                    "type": "PLANNER_RESPONSE",
+                    "model": model_name,
+                    "input_tokens": tokens,
+                    "cache_read_tokens": 0,
+                    "tool_calls": tool_calls,
+                    "created_at": ts_u,
+                })
+                step += 1
+            return evs
+
+        # 场景 1：Helium + 6 轮复杂调度 -> 守护无其他员工事件也能主动生成并推送 [自动切模就绪] upgrade 战报
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-up", ".system_generated", "logs", "transcript.jsonl"),
+            _make_ceo_events("Gemini Helium (High)", 6, complex_mode=True, tokens=120_000),
+        )
+        state = core.empty_state()
+        state["active_company_id"] = "ma-co"
+        state["companies"]["ma-co"] = {
+            "company_id": "ma-co",
+            "name": "ModelAdviceCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-up",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "conversation_id": "conv-w1",
+                    "status": "idle",
+                    "accepted_at": fmt(base_dt - timedelta(minutes=2)),
+                    "dispatched_at": fmt(base_dt - timedelta(minutes=5)),
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        sent_messages: list = []
+
+        def _fake_send(cid: str, text: str, **kwargs):
+            sent_messages.append((cid, text))
+            return {"ok": True}
+
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "send_message_to_conversation", side_effect=_fake_send), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r1 = daemon.run_poll_cycle(
+                self.state_dir, "ma-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts,
+            )
+
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r1["model_advice_evaluated"])
+        self.assertEqual(r1["model_advice_action"], "upgrade")
+        self.assertTrue(r1["model_advice_notified"])
+        self.assertTrue(r1["delivered"])
+        self.assertEqual(len(sent_messages), 1)
+        self.assertIn("[自动切模就绪]", sent_messages[0][1])
+        self.assertIn("自动切模就绪=upgrade", sent_messages[0][1])
+        self.assertIn("Gemini Neon (High)", sent_messages[0][1])
+        self.assertIn("auto-switch", sent_messages[0][1])
+
+        st1 = core.load_state(self.state_dir)["companies"]["ma-co"]
+        self.assertEqual(st1["last_model_advice_notified"]["ceo_conversation_id"], "ceo-up")
+        self.assertEqual(st1["last_model_advice_notified"]["direction"], "upgrade")
+        self.assertEqual(st1["last_model_advice_notified"]["total_turns"], 6)
+
+        # 场景 2：同一班次 + 同向 + 冷却期内（120s 后，虽已超评估间隔 90s 但 < 900s 通知冷却）严禁重复推送
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "send_message_to_conversation", side_effect=_fake_send), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r2 = daemon.run_poll_cycle(
+                self.state_dir, "ma-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 120,
+            )
+        self.assertTrue(r2["model_advice_evaluated"])
+        self.assertFalse(r2["model_advice_notified"])
+        self.assertFalse(r2["delivered"])
+        self.assertEqual(len(sent_messages), 1)
+
+        # 场景 3：未到 90s 且未满 6 周期、无新事件无并发跃升 -> 不重复调用 recommend_console_model
+        with mock.patch.object(core, "recommend_console_model") as m_rec, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_skip = daemon.run_poll_cycle(
+                self.state_dir, "ma-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 135,
+            )
+        self.assertFalse(r_skip["model_advice_evaluated"])
+        m_rec.assert_not_called()
+
+        # 场景 4：换新班次（ceo_conversation_id 改变）+ Neon 高水位常规轮 -> 方向切为 downgrade，立即可再次推送
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-down", ".system_generated", "logs", "transcript.jsonl"),
+            _make_ceo_events("Gemini Neon (High)", 6, complex_mode=False, tokens=220_000),
+        )
+        st_switch = core.load_state(self.state_dir)
+        st_switch["companies"]["ma-co"]["ceo_conversation_id"] = "ceo-down"
+        core.save_state(self.state_dir, st_switch)
+
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "send_message_to_conversation", side_effect=_fake_send), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r3 = daemon.run_poll_cycle(
+                self.state_dir, "ma-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 150,
+            )
+        self.assertTrue(r3["model_advice_evaluated"])
+        self.assertEqual(r3["model_advice_action"], "downgrade")
+        self.assertTrue(r3["model_advice_notified"])
+        self.assertEqual(len(sent_messages), 2)
+        self.assertIn("自动切模就绪=downgrade", sent_messages[1][1])
+        self.assertIn("Gemini Helium (High)", sent_messages[1][1])
+
+        # 场景 5：冷却到期（+950s）后同班次同向允许再次推送
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "send_message_to_conversation", side_effect=_fake_send), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r4 = daemon.run_poll_cycle(
+                self.state_dir, "ma-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 1100,
+            )
+        self.assertTrue(r4["model_advice_notified"])
+        self.assertEqual(len(sent_messages), 3)
+
+        # 场景 6：recommend_console_model 抛异常绝不打断主巡检链路
+        with mock.patch.object(core, "recommend_console_model", side_effect=RuntimeError("boom")), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_err = daemon.run_poll_cycle(
+                self.state_dir, "ma-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 2200,
+            )
+        self.assertTrue(r_err["ok"])
+        self.assertFalse(r_err["model_advice_evaluated"])
+
+        # 场景 7：并发跃升（working_count 0 -> 1）即使刚评估不久也立即触发评估
+        st_conc = core.load_state(self.state_dir)
+        st_conc["companies"]["ma-co"]["workers"]["w-run"] = {
+            "worker_id": "w-run",
+            "display_role": "研发",
+            "conversation_id": "conv-wrun",
+            "status": "working",
+            "baseline_step": 0,
+            "dispatched_at": fmt(base_dt + timedelta(seconds=2200)),
+        }
+        core.save_state(self.state_dir, st_conc)
+        with mock.patch.object(core, "recommend_console_model", return_value={"auto_eligible": False, "auto_action": "none"}) as m_rec_c, \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_conc = daemon.run_poll_cycle(
+                self.state_dir, "ma-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 2210,
+            )
+        self.assertTrue(r_conc["model_advice_evaluated"])
+        self.assertEqual(r_conc["working_count"], 1)
+        m_rec_c.assert_called_once()
+
+    def test_routine_console_turn_blocks_send_message_and_exempts_handoff_summaries(self) -> None:
+        is_routine = __import__("console_analytics")._is_routine_console_turn
+
+        # send_message 一律判为非例行复杂轮
+        self.assertFalse(
+            is_routine(
+                "【项目控制台战报】继续处理",
+                [{"name": "send_message", "args": {"Recipient": "w1", "Message": "不要动主仓"}}],
+            )
+        )
+
+        # 控制台写交班摘要（根级 handoff*.md/txt 及 handoffs/*）予以豁免，不再拦死降级
+        for safe_path in (
+            r"C:\Users\Admin\.gemini\antigravity\project-console\companies\proj-1\handoff_ceo_3.md",
+            "/home/user/.gemini/antigravity/project-console/companies/proj-1/handoffs/s3.md",
+            r"C:\x\project-console\companies\proj-2\handoff_summary.txt",
+        ):
+            self.assertTrue(
+                is_routine("【项目控制台战报】收口", [{"name": "write_file", "args": {"Path": safe_path, "Content": "sum"}}]),
+                msg=f"应豁免合法交班摘要路径: {safe_path}",
+            )
+
+        # 业务代码、非法扩展名、路径穿越及工作区目录均严禁豁免
+        for unsafe_path in (
+            r"C:\repo\src\main.py",
+            r"C:\repo\handoff_ceo_3.md",
+            r"C:\x\project-console\companies\proj-1\handoff_evil.py",
+            r"C:\x\project-console\companies\proj-1\handoffs\..\..\evil.py",
+            r"C:\x\project-console\companies\proj-1\worktrees\w1\src\app.py",
+        ):
+            self.assertFalse(
+                is_routine("【项目控制台战报】收口", [{"name": "write_file", "args": {"Path": unsafe_path, "Content": "x"}}]),
+                msg=f"绝不能豁免非元数据路径: {unsafe_path}",
+            )
+
+        # 集成验证：Neon 6 轮里最后一轮写 handoff_ceo_3.md 仍能判为可降级 Helium
+        evs = []
+        base_dt = datetime(2026, 6, 1, 10, 0, 0, tzinfo=timezone.utc)
+        for i in range(6):
+            ts_s = (base_dt + timedelta(seconds=i * 10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            evs.append({
+                "step_index": i * 2,
+                "type": "USER_INPUT",
+                "content": "继续推进当前任务" if i == 0 else "【项目控制台战报】例行验收",
+                "created_at": ts_s,
+            })
+            tcs = (
+                [{"name": "write_file", "args": {"Path": "/tmp/project-console/companies/p1/handoff_ceo_3.md", "Content": "handoff"}}]
+                if i == 5
+                else [{"name": "run_command", "args": {"CommandLine": "python -B console_ctl.py check --all"}}]
+            )
+            evs.append({
+                "step_index": i * 2 + 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "Gemini Neon (High)",
+                "input_tokens": 220_000,
+                "cache_read_tokens": 0,
+                "tool_calls": tcs,
+                "created_at": ts_s,
+            })
+        comp = {"company_id": "p1", "name": "HandoffCo", "workers": {}, "write_locks": {}}
+        adv = core.recommend_console_model(comp, events=evs, brain_root=self.brain_root, app_data_dir=self.app_data)
+        self.assertEqual(adv["verdict"], core.MODEL_ADVICE_DOWNGRADE_HELIUM)
+        self.assertTrue(adv["auto_eligible"])
+        self.assertEqual(adv["auto_action"], "downgrade")
+
+    def test_audit_accept_preserves_recent_rework_with_2h_decay(self) -> None:
+        acc_dt = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        acc_iso = acc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        state = core.empty_state()
+        state["active_company_id"] = "rw-co"
+        state["companies"]["rw-co"] = {
+            "company_id": "rw-co",
+            "name": "ReworkCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rw",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "conversation_id": "conv-rw-1",
+                    "status": "review",
+                    "rework_round": 2,
+                    "baseline_step": 0,
+                    "dispatched_at": (acc_dt - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+            },
+            "write_locks": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        with mock.patch.object(core, "now_iso", return_value=acc_iso), \
+             mock.patch.object(core, "run_git_audit", return_value={"worker_touched_changes": []}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}), \
+             mock.patch.object(ctl, "_try_mark_conversation_read", return_value={"ok": True, "skipped": True}):
+            rc = ctl.cmd_audit(Namespace(
+                state_dir="", company_id="rw-co", worker_id="w1",
+                accept=True, release_lock=False, full_diff=False, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        comp_after = core.load_state(self.state_dir)["companies"]["rw-co"]
+        w_after = comp_after["workers"]["w1"]
+        self.assertEqual(w_after["status"], "idle")
+        self.assertEqual(w_after["rework_round"], 0)
+        self.assertEqual(w_after["last_accepted_rework_round"], 2)
+        self.assertEqual(w_after["last_accepted_rework_at"], acc_iso)
+
+        # 构造窗口起始晚于 accepted_at 的 6 轮 Helium 对话，验证仍能跨窗口拾取 2 小时内的返工峰值
+        evs_late = []
+        for i in range(6):
+            ts_s = (acc_dt + timedelta(minutes=30, seconds=i * 5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            evs_late.append({
+                "step_index": i * 2,
+                "type": "USER_INPUT",
+                "content": "继续推进" if i == 0 else "【项目控制台战报】继续",
+                "created_at": ts_s,
+            })
+            evs_late.append({
+                "step_index": i * 2 + 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "Gemini Helium (High)",
+                "input_tokens": 50_000,
+                "tool_calls": [],
+                "created_at": ts_s,
+            })
+
+        # 1 小时后（3600s <= 7200s）：rework_max 仍为 2，触发硬升级
+        adv_in_win = core.recommend_console_model(
+            comp_after, events=evs_late, brain_root=self.brain_root, app_data_dir=self.app_data,
+            now_ts=acc_dt.timestamp() + 3600,
+        )
+        self.assertEqual(adv_in_win["metrics"]["rework_max"], 2)
+        self.assertEqual(adv_in_win["verdict"], core.MODEL_ADVICE_UPGRADE_NEON)
+
+        # 2 小时后（7201s > 7200s）：返工信号自动衰减为 0，不再永久锁死高模型
+        adv_expired = core.recommend_console_model(
+            comp_after, events=evs_late, brain_root=self.brain_root, app_data_dir=self.app_data,
+            now_ts=acc_dt.timestamp() + 7201,
+        )
+        self.assertEqual(adv_expired["metrics"]["rework_max"], 0)
+        self.assertEqual(adv_expired["verdict"], core.MODEL_ADVICE_KEEP)
+
+        # 异常未来时间戳（now 早于 last_accepted_rework_at）：同样不锁死
+        adv_future = core.recommend_console_model(
+            comp_after, events=evs_late, brain_root=self.brain_root, app_data_dir=self.app_data,
+            now_ts=acc_dt.timestamp() - 600,
+        )
+        self.assertEqual(adv_future["metrics"]["rework_max"], 0)
+
+    def test_evolve_correction_pattern_expanded_without_false_positives(self) -> None:
+        pat = core.EVOLVE_CORRECTION_PATTERN
+        positives = [
+            "而你又在等什么？东西呢？我没有看到有员工在工作",
+            "东西呢？发我看看",
+            "没看到员工干活啊",
+            "怎么还没动",
+            "怎么还没出来结果",
+            "怎么还没给我",
+            "怎么还没完",
+        ]
+        for msg in positives:
+            self.assertIsNotNone(pat.search(msg), msg=f"应命中老板追责纠偏: {msg}")
+
+        negatives = [
+            "帮我看看登录模块怎么优化",
+            "请把这些东西整理到 README 里",
+            "目前有哪些员工在工作？",
+            "如果还没完成就先继续跑测试",
+            "没有看到报错日志，按计划推进",
+            "帮我设计一个缓存方案",
+        ]
+        for msg in negatives:
+            self.assertIsNone(pat.search(msg), msg=f"不应误报正常指令/提问: {msg}")
+
+    def test_p3_future_timestamp_guard_and_report_done_overflow_safety(self) -> None:
+        base_dt = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        now_ts = base_dt.timestamp()
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 允许 300s 内轻微时钟偏差
+        self.assertTrue(daemon.is_fresh_unnotified_idle_report(
+            {"last_report": {"notified": False, "reported_at": fmt(base_dt + timedelta(seconds=299))}},
+            now_ts=now_ts,
+        ))
+        # 超出 now + 300s 的未来脏时间戳一律拒绝，防永久挂住
+        self.assertFalse(daemon.is_fresh_unnotified_idle_report(
+            {"last_report": {"notified": False, "reported_at": fmt(base_dt + timedelta(seconds=301))}},
+            now_ts=now_ts,
+        ))
+        self.assertFalse(daemon.is_fresh_unnotified_idle_report(
+            {"last_report": {"notified": False, "reported_at": "2099-01-01T00:00:00Z"}},
+            now_ts=now_ts,
+        ))
+
+        # report-done 同秒 +1s 推进遇到极大年份 OverflowError 时平滑回退为 core.now_iso()
+        fallback_iso = "2026-06-01T12:00:00Z"
+        state = core.empty_state()
+        state["active_company_id"] = "ovf-co"
+        state["companies"]["ovf-co"] = {
+            "company_id": "ovf-co",
+            "name": "OverflowCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ovf",
+            "workers": {
+                "w-ovf": {
+                    "worker_id": "w-ovf",
+                    "display_role": "测试",
+                    "conversation_id": "conv-ovf",
+                    "status": "idle",
+                    "baseline_step": 0,
+                    "last_seen_step": 5,
+                    "accepted_at": "9999-12-31T23:59:59Z",
+                    "dispatched_at": "2026-06-01T11:00:00Z",
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-ovf"}), \
+             mock.patch.object(core, "now_iso", return_value=fallback_iso), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            rc = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="ovf-co", worker_id="w-ovf",
+                status="done", summary="边界测试", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        w_ovf = core.load_state(self.state_dir)["companies"]["ovf-co"]["workers"]["w-ovf"]
+        self.assertEqual(w_ovf["status"], "review")
+        self.assertEqual(w_ovf["last_report"]["reported_at"], fallback_iso)
+
 
 if __name__ == "__main__":
     unittest.main()

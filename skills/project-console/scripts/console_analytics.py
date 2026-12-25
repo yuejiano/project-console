@@ -99,7 +99,8 @@ CONSOLE_SESSION_MARKERS: Tuple[str, ...] = (
 
 EVOLVE_CORRECTION_PATTERN = re.compile(
     r"(?:不对|搞错了|弄错了|做错了|说错了|改错了|漏改了|回错了|发错了|回错|发错|误报了|误报|没改对"
-    r"|不是让你|我没让你|别(?:自己|乱)(?:改|动|写|删|做|跑|派|发|报)|不要(?:自己|乱)(?:改|动|写|删|做|跑|派|发|报)|按我说的(?:做|改|来|办))"
+    r"|不是让你|我没让你|别(?:自己|乱)(?:改|动|写|删|做|跑|派|发|报)|不要(?:自己|乱)(?:改|动|写|删|做|跑|派|发|报)|按我说的(?:做|改|来|办)"
+    r"|在等什么|东西呢|没(?:有)?看到.{0,8}(?:员工|在工作|干活)|怎么还没.{0,6}(?:动|出|给|完))"
 )
 EVOLVE_ALERT_HEADERS: Tuple[str, ...] = ("[未唤醒告警]", "[阻塞/需人工]", "[启动报错]")
 EVOLVE_STATE_FAULT_DIAGNOSES: Tuple[str, ...] = ("IDLE_NOT_AWAKENED", "STARTUP_ERROR", "STALLED_OR_BLOCKED")
@@ -117,6 +118,7 @@ AUTO_SWITCH_UPGRADE_COOLDOWN_MINUTES = 30
 AUTO_SWITCH_DOWNGRADE_MIN_CONTEXT_PCT = 35.0
 AUTO_SWITCH_DOWNGRADE_LONG_STABLE_TURNS = 10
 AUTO_SWITCH_DOWNGRADE_LONG_STABLE_ROUTINE_RATIO = 0.80
+RECENT_REWORK_WINDOW_SECONDS = 7200
 
 PROD_STATEFUL_TOOL_TAGS: Tuple[str, ...] = (
     "ssh",
@@ -568,13 +570,13 @@ def _estimate_peak_concurrency(workers: Dict[str, Any]) -> int:
 
 
 _CONSOLE_TICKET_PATH_PATTERN = re.compile(
-    r"(?:^|/)project-console/companies/[^/]+/(?:tasks|tickets)/[^/]+$",
+    r"(?:^|/)project-console/companies/[^/]+/(?:(?:tasks|tickets|handoffs)/[^/]+|handoff[^/]*\.(?:md|txt))$",
     flags=re.IGNORECASE,
 )
 
 
 def _is_console_ticket_write_path(raw_path: Any) -> bool:
-    """仅豁免明确位于项目控制台 tasks/ 或 tickets/ 工单目录下的 write_file，严禁放宽任何业务路径。"""
+    """仅豁免明确位于项目控制台 tasks/、tickets/、handoffs/ 目录或根级 handoff*.(md|txt) 交班摘要的 write_file，严禁放宽任何业务路径。"""
     p = str(raw_path or "").strip().replace("\\", "/")
     if not p:
         return False
@@ -595,7 +597,7 @@ def _is_routine_console_turn(user_text: str, tool_calls: List[Dict[str, Any]]) -
         if not isinstance(tc, dict):
             continue
         tname = str(tc.get("name") or "").strip()
-        if tname in ("edit_file", "invoke_subagent", "swarm", "ask_question"):
+        if tname in ("edit_file", "invoke_subagent", "swarm", "ask_question", "send_message"):
             return False
         if tname == "write_file":
             args = parse_tool_args(tc.get("args"))
@@ -652,9 +654,11 @@ def recommend_console_model(
     brain_root: Optional[str] = None,
     app_data_dir: Optional[str] = None,
     profile: Optional[Dict[str, Any]] = None,
+    now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
     """纯本地 0 Token 评估控制台大脑模型升降级建议与全自动 ROI 防横跳切模判定。"""
     comp = company if isinstance(company, dict) else {}
+    eff_now = float(now_ts) if now_ts is not None else now_epoch()
     eff_app_data = app_data_dir or get_app_data_dir()
     eff_profile = profile if isinstance(profile, dict) else load_profile(eff_app_data)
     eff_brain = brain_root or get_brain_root()
@@ -792,11 +796,28 @@ def recommend_console_model(
     rework_total = 0
     rework_max = 0
 
-    for _, w in relevant_workers.items():
+    def _recent_accepted_rework(w_obj: Dict[str, Any]) -> int:
+        try:
+            rec_round = int(w_obj.get("last_accepted_rework_round") or 0)
+        except (TypeError, ValueError):
+            return 0
+        if rec_round <= 0:
+            return 0
+        rec_at_dt = parse_iso_datetime(str(w_obj.get("last_accepted_rework_at") or "").strip())
+        if rec_at_dt is None:
+            return 0
+        age = eff_now - rec_at_dt.timestamp()
+        if 0.0 <= age <= float(RECENT_REWORK_WINDOW_SECONDS):
+            return rec_round
+        return 0
+
+    for wid, w in relevant_workers.items():
         w_rework = int(w.get("rework_round") or 0)
-        rework_total += w_rework
-        if w_rework > rework_max:
-            rework_max = w_rework
+        rec_rework = _recent_accepted_rework(w)
+        eff_rework = max(w_rework, rec_rework)
+        rework_total += eff_rework
+        if eff_rework > rework_max:
+            rework_max = eff_rework
 
         wcid = str(w.get("conversation_id") or "").strip()
         w_tags: List[str] = []
@@ -825,6 +846,17 @@ def recommend_console_model(
             if t not in real_stateful_seen:
                 real_stateful_seen.add(t)
                 real_stateful_tags.append(t)
+
+    for wid, w in workers.items():
+        if not isinstance(w, dict):
+            continue
+        if wid in relevant_workers:
+            continue
+        rec_rework = _recent_accepted_rework(w)
+        if rec_rework > 0:
+            rework_total += rec_rework
+            if rec_rework > rework_max:
+                rework_max = rec_rework
 
     has_real_prod_stateful = any(t in PROD_STATEFUL_TOOL_TAGS for t in real_stateful_tags)
     peak_concurrency = _estimate_peak_concurrency(relevant_workers)
@@ -858,7 +890,7 @@ def recommend_console_model(
     switch_elapsed_minutes: Optional[float] = None
     last_switch_dt = parse_iso_datetime(last_switch_at)
     if last_switch_dt is not None:
-        switch_elapsed_minutes = round(max(0.0, (now_epoch() - last_switch_dt.timestamp()) / 60.0), 1)
+        switch_elapsed_minutes = round(max(0.0, (eff_now - last_switch_dt.timestamp()) / 60.0), 1)
 
     in_same_or_recent_switch_gen = last_switch_gen is None or last_switch_gen == current_gen
     upgrade_cooldown_active = False
