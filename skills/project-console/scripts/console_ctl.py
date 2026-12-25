@@ -7,6 +7,7 @@ evolve 只读增量自迭代体检与零轮询守护协同。
 """
 
 import argparse
+from datetime import timedelta, timezone
 import json
 import os
 import signal
@@ -2600,34 +2601,80 @@ def cmd_report_done(args: argparse.Namespace) -> int:
         "notified": False,
     }
 
-    def _commit_report(st: Dict[str, Any]) -> str:
+    def _commit_report(st: Dict[str, Any]) -> Tuple[str, str, str]:
         t_cid, t_comp, t_err = _resolve_report_target(st.get("companies") or {}, cid, worker_id, curr_conv)
         if t_err or not t_comp:
             raise ValueError(t_err or f"员工 `{worker_id}` 不存在")
         cur_w = (t_comp.get("workers") or {}).get(worker_id)
         if not isinstance(cur_w, dict):
             raise ValueError(f"员工 `{worker_id}` 不存在")
-        cur_w["last_report"] = report_payload
-        if rep_max_step >= 0:
-            cur_w["last_seen_step"] = rep_max_step
-        if args.status == "blocked":
-            cur_w["blocked_at_step"] = rep_max_step
+        prev_status = str(cur_w.get("status") or "").strip()
+        rep_obj = dict(report_payload)
+        if prev_status == "idle":
+            # 若同一秒内先 accept 后 report-done，安全推进 reported_at +1s 确保严格晚于 accepted_at
+            acc_raw = str(cur_w.get("accepted_at") or "").strip()
+            acc_dt = core.parse_iso_datetime(acc_raw) if acc_raw else None
+            rep_dt = core.parse_iso_datetime(str(rep_obj.get("reported_at") or ""))
+            if acc_dt is not None and (rep_dt is None or rep_dt <= acc_dt):
+                rep_obj["reported_at"] = (acc_dt + timedelta(seconds=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            new_worker_status = "blocked" if args.status == "blocked" else "review"
+            cur_w["status"] = new_worker_status
+            cur_w["last_report"] = rep_obj
+            if rep_max_step >= 0:
+                cur_w["last_seen_step"] = rep_max_step
+            if args.status == "blocked":
+                cur_w["blocked_at_step"] = rep_max_step
+            else:
+                cur_w.pop("blocked_at_step", None)
+        elif prev_status == "archived":
+            # 已归档员工不强行复活，仅留痕 last_report，由控制台人工核查或重新派单
+            new_worker_status = "archived"
+            cur_w["last_report"] = rep_obj
+            if rep_max_step >= 0:
+                cur_w["last_seen_step"] = rep_max_step
         else:
-            cur_w.pop("blocked_at_step", None)
+            new_worker_status = prev_status
+            cur_w["last_report"] = rep_obj
+            if rep_max_step >= 0:
+                cur_w["last_seen_step"] = rep_max_step
+            if args.status == "blocked":
+                cur_w["blocked_at_step"] = rep_max_step
+            else:
+                cur_w.pop("blocked_at_step", None)
         cur_w["updated_at"] = now_str
         t_comp["updated_at"] = now_str
-        return t_cid
+        return t_cid, prev_status, new_worker_status
 
-    _, final_cid = core.update_state(state_dir, _commit_report)
+    _, (final_cid, prev_status, new_worker_status) = core.update_state(state_dir, _commit_report)
 
     out: Dict[str, Any] = {"ok": True, "company_id": final_cid, "worker_id": worker_id, "status": args.status}
     if explicit_cid and explicit_cid != final_cid:
         out["rerouted_from_company_id"] = explicit_cid
-    _print_output(
-        out,
-        args.json,
-        [f"已记录员工 `{worker_id}` 回报（{args.status}，项目={final_cid}），等待后台守护进程推送给项目控制台。"],
-    )
+
+    if prev_status == "idle":
+        core.sync_console_activity_badge(state_dir, final_cid)
+        out["restored_from_idle"] = True
+        out["worker_status"] = new_worker_status
+        msg_lines = [
+            f"已记录员工 `{worker_id}` 回报（{args.status}，项目={final_cid}），"
+            f"已将员工状态从 idle 自动拉回 {new_worker_status}，等待后台守护进程推送给项目控制台。"
+        ]
+    elif prev_status == "archived":
+        archived_warning = (
+            f"员工 `{worker_id}` 当前状态为 archived（已归档），后台守护不会自动推送该回报，"
+            "请由控制台人工核查或重新派单。"
+        )
+        out["archived"] = True
+        out["worker_status"] = "archived"
+        out["daemon_will_notify"] = False
+        out["archived_warning"] = archived_warning
+        msg_lines = [
+            f"[归档告警] 已留痕员工 `{worker_id}` 回报（{args.status}，项目={final_cid}）；{archived_warning}"
+        ]
+    else:
+        msg_lines = [f"已记录员工 `{worker_id}` 回报（{args.status}，项目={final_cid}），等待后台守护进程推送给项目控制台。"]
+
+    _print_output(out, args.json, msg_lines)
     return 0
 
 

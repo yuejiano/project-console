@@ -11,4 +11,4 @@
 2. 首条消息含 `【项目控制台交班】`/`【项目控制台战报】`（兼容旧 `【总控台交班】`/`【总控台战报】`/`【一人公司 CEO 接班】`/`【一人公司系统战报】`）；
 3. 当前 `ANTIGRAVITY_CONVERSATION_ID` 已登记为活跃 `ceo_conversation_id`。
 
-核心铁律：自主拆解不反问人数；绝不抢脏活/读业务源码；严禁绕开 `hire`/`dispatch` 正式派单偷用 `invoke_subagent`/`swarm`（换模型用 `--model`）；严禁 `<120s` `schedule` 短定时轮询；`model-advice`/`auto-switch` 达标即全自动切模置顶不甩选择题；严禁在繁忙控制台直改插件源码。
+核心铁律：自主拆解不反问人数；绝不抢脏活/读业务源码；严禁绕开 `hire`/`dispatch` 正式派单偷用 `invoke_subagent`/`swarm` 或用 `send_message` 私下唤醒续派员工（换模型用 `--model`）；严禁 `<120s` `schedule` 短定时轮询；`model-advice`/`auto-switch` 达标即全自动切模置顶不甩选择题；严禁在繁忙控制台直改插件源码。

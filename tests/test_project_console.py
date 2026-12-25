@@ -6250,6 +6250,372 @@ class TestProjectConsolePlugin(unittest.TestCase):
         for low_cmd in ("calibrate", "evolve", "cleanup-worktree", "cleanup-handoffs", "clear-unread", "watch-start", "watch-stop", "watch-status", "model-advice", "console_daemon.py"):
             self.assertIn(low_cmd, ref_txt)
 
+    def test_report_done_restores_idle_warns_archived_and_keeps_working_compat(self) -> None:
+        same_sec = core.now_iso()
+        state = core.empty_state()
+        state["active_company_id"] = "rd-co"
+        state["companies"]["rd-co"] = {
+            "company_id": "rd-co",
+            "name": "ReportDoneCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rd",
+            "workers": {
+                "w-idle-done": {
+                    "worker_id": "w-idle-done",
+                    "display_role": "研发",
+                    "conversation_id": "conv-idle-done",
+                    "status": "idle",
+                    "baseline_step": 10,
+                    "last_seen_step": 20,
+                    "accepted_at": same_sec,
+                    "dispatched_at": same_sec,
+                },
+                "w-idle-blk": {
+                    "worker_id": "w-idle-blk",
+                    "display_role": "测试",
+                    "conversation_id": "conv-idle-blk",
+                    "status": "idle",
+                    "baseline_step": 10,
+                    "last_seen_step": 25,
+                    "accepted_at": same_sec,
+                    "dispatched_at": same_sec,
+                },
+                "w-arch": {
+                    "worker_id": "w-arch",
+                    "display_role": "已归档",
+                    "conversation_id": "conv-arch",
+                    "status": "archived",
+                    "baseline_step": 10,
+                    "last_seen_step": 30,
+                    "accepted_at": same_sec,
+                    "dispatched_at": same_sec,
+                },
+                "w-work": {
+                    "worker_id": "w-work",
+                    "display_role": "在途",
+                    "conversation_id": "conv-work",
+                    "status": "working",
+                    "baseline_step": 10,
+                    "last_seen_step": 15,
+                    "dispatched_at": same_sec,
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        # 1) idle + done -> 自动拉回 review，notified=False，且同秒内保证 reported_at > accepted_at
+        buf_d: list = []
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-idle-done"}), \
+             mock.patch.object(core, "now_iso", return_value=same_sec), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}) as m_badge_d, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_d.append
+            rc_d = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="rd-co", worker_id="w-idle-done",
+                status="done", summary="被绕单唤醒完成", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc_d, 0)
+        res_d = json.loads("".join(buf_d))
+        self.assertTrue(res_d["ok"])
+        self.assertTrue(res_d["restored_from_idle"])
+        self.assertEqual(res_d["worker_status"], "review")
+        m_badge_d.assert_called_once_with(self.state_dir, "rd-co")
+        w_d = core.load_state(self.state_dir)["companies"]["rd-co"]["workers"]["w-idle-done"]
+        self.assertEqual(w_d["status"], "review")
+        self.assertFalse(w_d["last_report"]["notified"])
+        self.assertEqual(w_d["accepted_at"], same_sec)
+        self.assertGreater(
+            core.parse_iso_datetime(w_d["last_report"]["reported_at"]),
+            core.parse_iso_datetime(w_d["accepted_at"]),
+        )
+
+        # 2) idle + blocked -> 自动拉回 blocked，notified=False，写入 blocked_at_step 并触发微标同步
+        buf_b: list = []
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-idle-blk"}), \
+             mock.patch.object(core, "now_iso", return_value=same_sec), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": True}) as m_badge_b, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_b.append
+            rc_b = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="rd-co", worker_id="w-idle-blk",
+                status="blocked", summary="遇阻需人工确认", summary_file=None, json=False,
+            ))
+        self.assertEqual(rc_b, 0)
+        txt_b = "".join(buf_b)
+        self.assertIn("idle 自动拉回 blocked", txt_b)
+        self.assertIn("等待后台守护进程推送给项目控制台", txt_b)
+        m_badge_b.assert_called_once_with(self.state_dir, "rd-co")
+        w_b = core.load_state(self.state_dir)["companies"]["rd-co"]["workers"]["w-idle-blk"]
+        self.assertEqual(w_b["status"], "blocked")
+        self.assertFalse(w_b["last_report"]["notified"])
+        self.assertEqual(w_b["blocked_at_step"], 25)
+
+        # 3) archived -> 不复活、不打印“等待后台守护进程推送”，且输出明确 archived_warning
+        buf_a_json: list = []
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-arch"}), \
+             mock.patch.object(core, "sync_console_activity_badge") as m_badge_a, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_a_json.append
+            rc_aj = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="rd-co", worker_id="w-arch",
+                status="done", summary="归档员工误回报", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc_aj, 0)
+        res_a = json.loads("".join(buf_a_json))
+        self.assertTrue(res_a["ok"])
+        self.assertTrue(res_a["archived"])
+        self.assertFalse(res_a["daemon_will_notify"])
+        self.assertEqual(res_a["worker_status"], "archived")
+        self.assertIn("archived", res_a["archived_warning"])
+        self.assertNotIn("等待后台守护进程推送", res_a["archived_warning"])
+        m_badge_a.assert_not_called()
+
+        buf_a_txt: list = []
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-arch"}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_a_txt.append
+            rc_at = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="rd-co", worker_id="w-arch",
+                status="blocked", summary="归档员工报错", summary_file=None, json=False,
+            ))
+        self.assertEqual(rc_at, 0)
+        txt_a = "".join(buf_a_txt)
+        self.assertIn("归档", txt_a)
+        self.assertIn("不会自动推送", txt_a)
+        self.assertNotIn("等待后台守护进程推送", txt_a)
+        w_a = core.load_state(self.state_dir)["companies"]["rd-co"]["workers"]["w-arch"]
+        self.assertEqual(w_a["status"], "archived")
+        self.assertNotIn("blocked_at_step", w_a)
+
+        # 4) working 正常员工 -> 100% 向后兼容
+        buf_w: list = []
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-work"}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_w.append
+            rc_w = ctl.cmd_report_done(Namespace(
+                state_dir="", company_id="rd-co", worker_id="w-work",
+                status="done", summary="正常完工", summary_file=None, json=True,
+            ))
+        self.assertEqual(rc_w, 0)
+        res_w = json.loads("".join(buf_w))
+        self.assertEqual(set(res_w.keys()), {"ok", "company_id", "worker_id", "status"})
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["rd-co"]["workers"]["w-work"]["status"], "working")
+
+    def test_daemon_fresh_idle_report_recovers_without_clearing_unread(self) -> None:
+        base_dt = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
+        now_ts = base_dt.timestamp()
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 纯函数判据单测
+        self.assertTrue(daemon.is_fresh_unnotified_idle_report(
+            {
+                "accepted_at": fmt(base_dt - timedelta(minutes=10)),
+                "last_report": {"notified": False, "reported_at": fmt(base_dt - timedelta(minutes=2))},
+            },
+            now_ts=now_ts,
+        ))
+        # 无 accepted_at 视为晚于
+        self.assertTrue(daemon.is_fresh_unnotified_idle_report(
+            {"last_report": {"notified": False, "reported_at": fmt(base_dt - timedelta(seconds=30))}},
+            now_ts=now_ts,
+        ))
+        # reported_at <= accepted_at -> False
+        self.assertFalse(daemon.is_fresh_unnotified_idle_report(
+            {
+                "accepted_at": fmt(base_dt - timedelta(minutes=2)),
+                "last_report": {"notified": False, "reported_at": fmt(base_dt - timedelta(minutes=2))},
+            },
+            now_ts=now_ts,
+        ))
+        # 超过新鲜时间窗 -> False（支持模块常量覆盖）
+        with mock.patch.object(daemon, "IDLE_REPORT_FRESH_SECONDS", 60):
+            self.assertFalse(daemon.is_fresh_unnotified_idle_report(
+                {
+                    "accepted_at": fmt(base_dt - timedelta(minutes=10)),
+                    "last_report": {"notified": False, "reported_at": fmt(base_dt - timedelta(seconds=61))},
+                },
+                now_ts=now_ts,
+            ))
+
+        # 端到端巡检：fresh done + fresh blocked + stale 2h + stale 24h + normal accepted + reported<=accepted + archived
+        state = core.empty_state()
+        state["active_company_id"] = "idle-guard"
+        state["companies"]["idle-guard"] = {
+            "company_id": "idle-guard",
+            "name": "IdleGuard",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ig",
+            "workers": {
+                "fresh-done": {
+                    "worker_id": "fresh-done",
+                    "display_role": "研发",
+                    "conversation_id": "c-fresh-done",
+                    "status": "idle",
+                    "baseline_step": 1,
+                    "last_seen_step": 10,
+                    "dispatched_at": fmt(base_dt - timedelta(minutes=20)),
+                    "accepted_at": fmt(base_dt - timedelta(minutes=10)),
+                    "last_report": {
+                        "status": "done",
+                        "summary": "绕单唤醒后新鲜完工",
+                        "reported_at": fmt(base_dt - timedelta(minutes=3)),
+                        "reported_at_step": 15,
+                        "notified": False,
+                    },
+                },
+                "fresh-blk": {
+                    "worker_id": "fresh-blk",
+                    "display_role": "测试",
+                    "conversation_id": "c-fresh-blk",
+                    "status": "idle",
+                    "baseline_step": 1,
+                    "last_seen_step": 12,
+                    "dispatched_at": fmt(base_dt - timedelta(minutes=20)),
+                    "accepted_at": fmt(base_dt - timedelta(minutes=10)),
+                    "last_report": {
+                        "status": "blocked",
+                        "summary": "绕单唤醒后新鲜遇阻",
+                        "reported_at": fmt(base_dt - timedelta(minutes=1)),
+                        "reported_at_step": 18,
+                        "notified": False,
+                    },
+                },
+                "stale-2h": {
+                    "worker_id": "stale-2h",
+                    "display_role": "历史2h",
+                    "conversation_id": "c-stale-2h",
+                    "status": "idle",
+                    "baseline_step": 1,
+                    "dispatched_at": fmt(base_dt - timedelta(hours=3)),
+                    "accepted_at": fmt(base_dt - timedelta(hours=2, minutes=30)),
+                    "last_report": {
+                        "status": "done",
+                        "summary": "2小时前残留未推",
+                        "reported_at": fmt(base_dt - timedelta(hours=2)),
+                        "reported_at_step": 20,
+                        "notified": False,
+                    },
+                },
+                "stale-24h": {
+                    "worker_id": "stale-24h",
+                    "display_role": "历史24h",
+                    "conversation_id": "c-stale-24h",
+                    "status": "idle",
+                    "baseline_step": 1,
+                    "dispatched_at": fmt(base_dt - timedelta(hours=26)),
+                    "accepted_at": fmt(base_dt - timedelta(hours=25)),
+                    "last_report": {
+                        "status": "done",
+                        "summary": "昨天残留未推",
+                        "reported_at": fmt(base_dt - timedelta(hours=24)),
+                        "reported_at_step": 22,
+                        "notified": False,
+                    },
+                },
+                "normal-idle": {
+                    "worker_id": "normal-idle",
+                    "display_role": "常规空闲",
+                    "conversation_id": "c-normal-idle",
+                    "status": "idle",
+                    "baseline_step": 1,
+                    "dispatched_at": fmt(base_dt - timedelta(minutes=40)),
+                    "accepted_at": fmt(base_dt - timedelta(minutes=5)),
+                    "last_report": {
+                        "status": "done",
+                        "summary": "已验收旧回报",
+                        "reported_at": fmt(base_dt - timedelta(minutes=6)),
+                        "reported_at_step": 8,
+                        "notified": False,
+                    },
+                },
+                "arch-fresh": {
+                    "worker_id": "arch-fresh",
+                    "display_role": "归档",
+                    "conversation_id": "c-arch-fresh",
+                    "status": "archived",
+                    "baseline_step": 1,
+                    "dispatched_at": fmt(base_dt - timedelta(minutes=20)),
+                    "accepted_at": fmt(base_dt - timedelta(minutes=10)),
+                    "last_report": {
+                        "status": "done",
+                        "summary": "归档后新回报",
+                        "reported_at": fmt(base_dt - timedelta(minutes=1)),
+                        "reported_at_step": 30,
+                        "notified": False,
+                    },
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        summaries = {
+            cid: {
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "lastModifiedTime": fmt(base_dt - timedelta(minutes=1)),
+                "annotations": {"markedAsUnread": True},
+            }
+            for cid in ("c-fresh-done", "c-fresh-blk", "c-stale-2h", "c-stale-24h", "c-normal-idle", "c-arch-fresh")
+        }
+        marked_cids: list = []
+
+        def _fake_mark_read(cid: str, last_modified_time: str = ""):
+            marked_cids.append(cid)
+            return {"ok": True}
+
+        with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read", side_effect=_fake_mark_read), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}) as m_fetch, \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": True}) as m_badge:
+            r = daemon.run_poll_cycle(
+                self.state_dir,
+                "idle-guard",
+                brain_root=self.brain_root,
+                app_data_dir=self.app_data,
+                now_ts=now_ts,
+            )
+
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["new_events"], 2)
+        self.assertEqual(r["blocked_count"], 1)
+        # fresh-done / fresh-blk 绝不抹蓝点；stale/normal/archived 保持原有静默消蓝点行为
+        self.assertNotIn("c-fresh-done", marked_cids)
+        self.assertNotIn("c-fresh-blk", marked_cids)
+        self.assertIn("c-normal-idle", marked_cids)
+        self.assertIn("c-stale-2h", marked_cids)
+        self.assertIn("c-stale-24h", marked_cids)
+        self.assertIn("c-arch-fresh", marked_cids)
+        # 仅对控制台测一次运行态，不对 fresh idle 员工发多余 fetch_conversation_state
+        self.assertEqual(m_fetch.call_count, 1)
+        self.assertEqual(m_fetch.call_args[0][0], "ceo-ig")
+        m_badge.assert_called_once_with(self.state_dir, "idle-guard")
+
+        st_after = core.load_state(self.state_dir)["companies"]["idle-guard"]
+        self.assertEqual(st_after["workers"]["fresh-done"]["status"], "review")
+        self.assertTrue(st_after["workers"]["fresh-done"]["last_report"]["notified"])
+        self.assertEqual(st_after["workers"]["fresh-blk"]["status"], "blocked")
+        self.assertTrue(st_after["workers"]["fresh-blk"]["last_report"]["notified"])
+        self.assertEqual(st_after["workers"]["stale-2h"]["status"], "idle")
+        self.assertEqual(st_after["workers"]["stale-24h"]["status"], "idle")
+        self.assertEqual(st_after["workers"]["normal-idle"]["status"], "idle")
+        self.assertEqual(st_after["workers"]["arch-fresh"]["status"], "archived")
+        ev_by_wid = {e["worker_id"]: e["type"] for e in st_after["pending_events"]}
+        self.assertEqual(ev_by_wid, {"fresh-done": "WORKER_DONE", "fresh-blk": "WORKER_BLOCKED"})
+
+    def test_rules_and_skill_forbid_send_message_bypass(self) -> None:
+        agents_path = os.path.join(PLUGIN_ROOT, "rules", "AGENTS.md")
+        skill_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "SKILL.md")
+        with open(agents_path, "r", encoding="utf-8") as fh:
+            agents_txt = fh.read()
+        with open(skill_path, "r", encoding="utf-8") as fh:
+            skill_txt = fh.read()
+        self.assertIn("send_message", agents_txt)
+        self.assertLess(len(agents_txt), 1200)
+        self.assertIn("send_message", skill_txt)
+        self.assertIn("dispatch", skill_txt)
+        self.assertIn("账本状态机", skill_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

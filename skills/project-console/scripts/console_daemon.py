@@ -9,7 +9,7 @@ import argparse
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -20,6 +20,7 @@ import console_core as core  # noqa: E402
 
 MAX_CONSECUTIVE_RPC_FAILURES = 5
 DEFAULT_DEBOUNCE_SECONDS = 45
+IDLE_REPORT_FRESH_SECONDS = 1800
 BLOCKING_DIAGNOSES = ("STALLED_OR_BLOCKED", "STARTUP_ERROR", "IDLE_NOT_AWAKENED")
 FATAL_RPC_ERROR_MARKERS = (
     "http 401",
@@ -68,6 +69,42 @@ def _is_report_stale(last_report: Dict[str, Any], w_raw: Dict[str, Any]) -> bool
         and rep_dt < disp_dt
         and not step_advanced
     )
+
+
+def is_fresh_unnotified_idle_report(
+    w_raw: Dict[str, Any],
+    now_ts: Optional[float] = None,
+    fresh_window_seconds: Optional[float] = None,
+) -> bool:
+    """判定 idle 员工是否存在需要兜底拉回并推送的新鲜未推回报（纯函数）。
+
+    判据：
+    1. last_report 为字典且 notified is False；
+    2. reported_at 可解析为有效时间戳；
+    3. 若存在有效 accepted_at，reported_at 须严格晚于 accepted_at（无 accepted_at 则视为晚于）；
+    4. reported_at 距离当前时间须在新鲜时间窗内（默认 1800s），防历史遗留记录误弹战报。
+    """
+    if not isinstance(w_raw, dict):
+        return False
+    last_report = w_raw.get("last_report")
+    if not isinstance(last_report, dict) or last_report.get("notified") is not False:
+        return False
+    rep_ts_raw = str(last_report.get("reported_at") or "").strip()
+    rep_dt = core.parse_iso_datetime(rep_ts_raw) if rep_ts_raw else None
+    if rep_dt is None:
+        return False
+
+    acc_ts_raw = str(w_raw.get("accepted_at") or "").strip()
+    if acc_ts_raw:
+        acc_dt = core.parse_iso_datetime(acc_ts_raw)
+        if acc_dt is not None and rep_dt <= acc_dt:
+            return False
+
+    window = float(
+        IDLE_REPORT_FRESH_SECONDS if fresh_window_seconds is None else fresh_window_seconds
+    )
+    eff_now = float(now_ts) if now_ts is not None else core.now_epoch()
+    return (eff_now - rep_dt.timestamp()) <= window
 
 
 _NON_WORK_TOOLS = frozenset({"update_steps", "update_focus"})
@@ -190,7 +227,11 @@ def run_poll_cycle(
         if not isinstance(w_raw, dict):
             continue
         orig_status = str(w_raw.get("status") or "")
-        if orig_status in ("idle", "archived"):
+        is_fresh_idle_report = (
+            orig_status == "idle"
+            and is_fresh_unnotified_idle_report(w_raw, now_ts=now_epoch_val)
+        )
+        if orig_status == "archived" or (orig_status == "idle" and not is_fresh_idle_report):
             conv_id_idle = str(w_raw.get("conversation_id") or "").strip()
             last_diag = str(w_raw.get("last_diagnosis") or "").strip()
             last_rep = w_raw.get("last_report")
@@ -203,7 +244,7 @@ def run_poll_cycle(
             ):
                 idle_unread_candidates.append((wid, w_raw))
             continue
-        if orig_status not in ("working", "blocked", "review"):
+        if orig_status not in ("working", "blocked", "review") and not is_fresh_idle_report:
             continue
         conv_id = str(w_raw.get("conversation_id") or "").strip()
         if not conv_id:
@@ -270,6 +311,11 @@ def run_poll_cycle(
                     "report_ts_check": report_ts_check,
                 }
                 continue
+            if is_fresh_idle_report:
+                # 极端异常（如时钟回拨或 dispatched_at 晚于 reported_at）时绝不误落入 idle 看门狗 RPC
+                continue
+        elif is_fresh_idle_report:
+            continue
 
         rpc_data = core.fetch_conversation_state(conv_id)
         rpc_calls_made += 1
