@@ -731,20 +731,23 @@ def cmd_hire(args: argparse.Namespace) -> int:
                     )
 
     if mode == "write-shared":
-        def _reserve_lock(st: Dict[str, Any]) -> Tuple[bool, str]:
+        def _reserve_lock(st: Dict[str, Any]) -> Tuple[bool, str, bool]:
             c_obj = (st.get("companies") or {}).get(cid)
             if not isinstance(c_obj, dict):
-                return False, f"项目不存在: {cid}"
+                return False, f"项目不存在: {cid}", False
             ex = (c_obj.get("workers") or {}).get(worker_id)
             if isinstance(ex, dict) and ex.get("status") != "archived" and not args.replace:
-                return False, f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker"
-            return core.acquire_write_lock(c_obj, repo_dir, worker_id, state=st, current_company_id=cid)
+                return False, f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker", False
+            norm_repo = core.normalize_repo_path(repo_dir)
+            prev_lock = (c_obj.get("write_locks") or {}).get(norm_repo)
+            already_held_by_self = isinstance(prev_lock, dict) and str(prev_lock.get("worker_id") or "") == worker_id
+            ok_l, msg_l = core.acquire_write_lock(c_obj, repo_dir, worker_id, state=st, current_company_id=cid)
+            return ok_l, msg_l, bool(ok_l and not already_held_by_self)
 
-        _, (ok_lock, lock_msg) = core.update_state(state_dir, _reserve_lock)
+        _, (ok_lock, lock_msg, lock_acquired) = core.update_state(state_dir, _reserve_lock)
         if not ok_lock:
             _print_output({"ok": False, "error": lock_msg}, args.json)
             return 1
-        lock_acquired = True
     elif mode == "worktree":
         branch_name = args.branch or f"pc/{cid}/{worker_id}"
         wt_base = os.path.join(core.get_company_dir(state_dir, cid), "worktrees", worker_id)

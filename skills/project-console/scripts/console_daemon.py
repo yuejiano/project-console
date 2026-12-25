@@ -1051,14 +1051,17 @@ def run_poll_cycle(
 
 
 def _is_daemon_pid_running(pid: int) -> bool:
-    """确认 PID 存活且确实为 console_daemon.py 进程（防崩溃后 PID 被无关进程复用误判存活）。"""
+    """确认 PID 存活且确实为 console_daemon.py 进程（防崩溃后 PID 被无关进程复用误判存活）。
+
+    当无法获取命令行（返回 None，如偶发超时或权限受限）时保守判定为存活，避免放行双守护并跑。
+    """
     if not isinstance(pid, int) or pid <= 0:
         return False
     if not core.is_pid_alive(pid):
         return False
     cmdline = core.get_process_command_line(pid)
     if cmdline is None:
-        return False
+        return True
     return "console_daemon.py" in cmdline.lower()
 
 

@@ -8205,6 +8205,44 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(rc_b, 0)
         self.assertEqual(out_b.strip(), "")
 
+        # 3) --replace 替换原本已持有写锁的同名员工，中途抛异常回滚时不得误释放原有写锁
+        norm_repo = core.normalize_repo_path(self.repo_dir)
+        core.update_state(
+            self.state_dir,
+            lambda st: (
+                st["companies"]["hire-rb"]["workers"].__setitem__(
+                    "helddev",
+                    {
+                        "worker_id": "helddev",
+                        "role": "dev",
+                        "display_role": "持锁开发",
+                        "mode": "write-shared",
+                        "repo_dir": self.repo_dir,
+                        "work_dir": self.repo_dir,
+                        "conversation_id": "old-held-1",
+                        "generation": 1,
+                        "status": "idle",
+                    },
+                ),
+                st["companies"]["hire-rb"]["write_locks"].__setitem__(
+                    norm_repo,
+                    {"repo_path": self.repo_dir, "worker_id": "helddev", "acquired_at": "2026-12-25T00:00:00Z"},
+                ),
+            ),
+        )
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", side_effect=RuntimeError("replace boom")):
+            with self.assertRaises(RuntimeError):
+                ctl.cmd_hire(Namespace(
+                    state_dir="", company_id="hire-rb", worker_id="helddev", role="dev", display_role="持锁开发",
+                    mode="write-shared", workspace=self.repo_dir, branch="", task_title="替换任务",
+                    prompt="干活", prompt_file=None, model=None, model_from_ceo=False, replace=True, json=True,
+                ))
+        locks_after = core.load_state(self.state_dir)["companies"]["hire-rb"]["write_locks"]
+        self.assertIn(norm_repo, locks_after)
+        self.assertEqual(locks_after[norm_repo]["worker_id"], "helddev")
+
     def test_p2_4_daemon_pid_cmdline_check_and_atomic_pid_write(self) -> None:
         pid_path = core.get_daemon_pid_path(self.state_dir, "pid-co")
         log_path = core.get_daemon_log_path(self.state_dir, "pid-co")
@@ -8240,6 +8278,15 @@ class TestProjectConsolePlugin(unittest.TestCase):
              mock.patch.object(core, "get_process_command_line", return_value="python console_daemon.py --company-id pid-co"):
             acquired_dup = daemon._try_acquire_and_write_pid(pid_path, log_path)
         self.assertFalse(acquired_dup)
+
+        # 5) _is_daemon_pid_running / _try_acquire_and_write_pid：PID 存活但 cmdline 为 None 时保守判定存活，阻止双守护启动
+        with mock.patch.object(core, "is_pid_alive", return_value=True), \
+             mock.patch.object(core, "get_process_command_line", return_value=None):
+            self.assertTrue(daemon._is_daemon_pid_running(88888))
+            acquired_unknown = daemon._try_acquire_and_write_pid(pid_path, log_path)
+        self.assertFalse(acquired_unknown)
+        with open(pid_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "88888")
 
     def test_p2_5_archive_race_rollback_rpc_and_narrowed_exceptions(self) -> None:
         norm_repo = core.normalize_repo_path(self.repo_dir)
