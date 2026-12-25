@@ -21,8 +21,9 @@ import console_core as core  # noqa: E402
 
 MAX_CONSECUTIVE_RPC_FAILURES = 5
 DEFAULT_DEBOUNCE_SECONDS = 45
-IDLE_REPORT_FRESH_SECONDS = 1800
-IDLE_REPORT_FUTURE_SKEW_SECONDS = 300
+IDLE_REPORT_FRESH_SECONDS = core.IDLE_REPORT_FRESH_SECONDS
+IDLE_REPORT_FUTURE_SKEW_SECONDS = core.IDLE_REPORT_FUTURE_SKEW_SECONDS
+AUTO_ARCHIVE_SWEEP_INTERVAL_SECONDS = 900
 MODEL_ADVICE_EVENT_TYPE = "MODEL_ADVICE_READY"
 MODEL_ADVICE_EVAL_MIN_INTERVAL_SECONDS = 90
 MODEL_ADVICE_EVAL_MIN_CYCLES = 6
@@ -83,36 +84,49 @@ def is_fresh_unnotified_idle_report(
     now_ts: Optional[float] = None,
     fresh_window_seconds: Optional[float] = None,
 ) -> bool:
-    """判定 idle 员工是否存在需要兜底拉回并推送的新鲜未推回报（纯函数）。
-
-    判据：
-    1. last_report 为字典且 notified is False；
-    2. reported_at 可解析为有效时间戳；
-    3. 若存在有效 accepted_at，reported_at 须严格晚于 accepted_at（无 accepted_at 则视为晚于）；
-    4. reported_at 距离当前时间须在新鲜时间窗内（默认 1800s），防历史遗留记录误弹战报。
-    """
-    if not isinstance(w_raw, dict):
-        return False
-    last_report = w_raw.get("last_report")
-    if not isinstance(last_report, dict) or last_report.get("notified") is not False:
-        return False
-    rep_ts_raw = str(last_report.get("reported_at") or "").strip()
-    rep_dt = core.parse_iso_datetime(rep_ts_raw) if rep_ts_raw else None
-    if rep_dt is None:
-        return False
-
-    acc_ts_raw = str(w_raw.get("accepted_at") or "").strip()
-    if acc_ts_raw:
-        acc_dt = core.parse_iso_datetime(acc_ts_raw)
-        if acc_dt is not None and rep_dt <= acc_dt:
-            return False
-
-    window = float(
+    """复用核心判据：判定 idle 员工是否存在需要兜底拉回并推送的新鲜未推回报（纯函数）。"""
+    window = (
         IDLE_REPORT_FRESH_SECONDS if fresh_window_seconds is None else fresh_window_seconds
     )
-    eff_now = float(now_ts) if now_ts is not None else core.now_epoch()
-    age = eff_now - rep_dt.timestamp()
-    return -IDLE_REPORT_FUTURE_SKEW_SECONDS <= age <= window
+    return core.is_fresh_unnotified_idle_report(
+        w_raw,
+        now_ts=now_ts,
+        fresh_window_seconds=window,
+        future_skew_seconds=IDLE_REPORT_FUTURE_SKEW_SECONDS,
+    )
+
+
+def _run_auto_archive_sweep_safe(
+    state_dir: str,
+    company_id: str,
+    log_path: str,
+    reason: str = "periodic",
+) -> Optional[Dict[str, Any]]:
+    """守护进程安全低频自动归档清扫（异常隔离，不发打扰战报，绝不重置 idle_since）。"""
+    try:
+        res = core.auto_archive_company_workers(
+            state_dir=state_dir,
+            company_id=company_id,
+            idle_hours=core.DEFAULT_IDLE_ARCHIVE_HOURS,
+            high_water_pct=core.DEFAULT_HIGH_WATER_ARCHIVE_PCT,
+            max_idle_keep=core.DEFAULT_MAX_IDLE_KEEP,
+            dry_run=False,
+        )
+        if isinstance(res, dict):
+            arch_cnt = int(res.get("archived_count") or 0)
+            err_cnt = int(res.get("error_count") or 0)
+            if arch_cnt > 0 or err_cnt > 0:
+                arch_ids = ",".join(str(x.get("worker_id") or "") for x in (res.get("archived") or [])[:10])
+                _append_log(
+                    log_path,
+                    f"自动归档清扫[{reason}]：归档={arch_cnt}"
+                    + (f" ({arch_ids})" if arch_ids else "")
+                    + f" 跳过={res.get('skipped_count', 0)} 失败={err_cnt}",
+                )
+        return res
+    except Exception as exc:
+        _append_log(log_path, f"自动归档清扫[{reason}]异常（已忽略不影响主巡检）: {type(exc).__name__}: {exc}")
+        return None
 
 
 def _epoch_to_iso(epoch_ts: float) -> str:
@@ -1092,6 +1106,7 @@ def main() -> int:
     _append_log(log_path, f"守护进程启动 pid={os.getpid()} project={company_id} interval={args.interval}s")
 
     idle_since: Optional[float] = None
+    last_auto_archive_at: float = time.monotonic()
     cycle = 0
     consecutive_rpc_failures = 0
     interval = max(5, int(args.interval))
@@ -1143,15 +1158,24 @@ def main() -> int:
                         f"badge_changed={res.get('title_badge_changed', False)} "
                         f"err={res.get('delivery_error')}",
                     )
-                if (
+                # 低频自动归档兜底清扫（每 AUTO_ARCHIVE_SWEEP_INTERVAL_SECONDS 秒执行一次，绝不重置 idle_since）
+                now_mono = time.monotonic()
+                all_idle_now = (
                     res.get("working_count", 0) == 0
                     and res.get("blocked_count", 0) == 0
                     and res.get("pending_count", 0) == 0
                     and res.get("unnotified_review_count", 0) == 0
-                ):
+                )
+                will_idle_exit = bool(all_idle_now and idle_since is not None and now_mono - idle_since >= idle_exit_sec)
+                if not will_idle_exit and now_mono - last_auto_archive_at >= AUTO_ARCHIVE_SWEEP_INTERVAL_SECONDS:
+                    last_auto_archive_at = now_mono
+                    _run_auto_archive_sweep_safe(state_dir, company_id, log_path, reason="periodic")
+
+                if all_idle_now:
                     if idle_since is None:
-                        idle_since = time.monotonic()
-                    elif time.monotonic() - idle_since >= idle_exit_sec:
+                        idle_since = now_mono
+                    elif will_idle_exit:
+                        _run_auto_archive_sweep_safe(state_dir, company_id, log_path, reason="idle_exit")
                         core.sync_console_activity_badge(state_dir, company_id)
                         _append_log(log_path, f"连续空闲超过 {args.idle_exit_minutes} 分钟，自动优雅退出。")
                         break

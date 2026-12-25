@@ -23,8 +23,15 @@
   - `--all-companies`：扫描全部已登记项目；`--dry-run`：仅预览不落盘。
 - `cleanup-worktree --worker-id <id> [--force] [--delete-branch]`
   - 安全移除员工关联的 `git worktree`；加 `--force` 强制移除脏工作区，加 `--delete-branch` 同步删除关联 Git 分支。
-- `archive-worker --worker-id <id>`
-  - 归档不再需要的员工并释放其持有的写锁。
+- `archive-worker --worker-id <id> [--force]`
+  - 安全归档不再需要的员工（改名 `[已归档]`、RPC 归档、标已读并保留 `archived_at` 历史记录）；
+  - 默认开启 4 道防误杀门禁：① 拦截 `working`/`review`/`blocked` 在途态；② 拦截磁盘仍存在的 `worktree_path`（提示先跑 `cleanup-worktree`）；③ 拦截仍持有 `write_locks` 写锁；④ 拦截存在新鲜未推回报（防吞战报）；
+  - `--force`：显式越过 4 道安全门禁并同步释放写锁；若归档 RPC 失败则拒绝写入账本 `archived` 以防状态分裂。
+- `cleanup-workers [--company-id <id> | --all-companies] [--idle-hours 4.0] [--high-water-pct 40.0] [--max-idle-keep 15] [--dry-run] [--json]`
+  - 批量安全清理满足全部 4 道门禁且命中任一条件的 `idle` 员工：① 水位 `>= high-water-pct`；② 闲置 `>= idle-hours`；③ 超出单项目 `max-idle-keep` 安全空闲上限（按闲置最久优先归档）；
+  - `--all-companies`：一次扫描并安全归档所有已登记项目（不可与 `--company-id` 同时指定）；
+  - `--dry-run`：仅预览拟归档名单与原因（`high_water(...)`、`idle_timeout(...)`、`cap_overflow`），不写盘不调 RPC；
+  - 单个员工归档 RPC 失败时自动记录错误并跳过，绝不误标账本状态，其余员工继续容错处理。
 
 ## 3. 本地历史校准与只读自迭代体检
 

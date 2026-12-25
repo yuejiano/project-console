@@ -3085,11 +3085,20 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(w_a["status"], "archived")
         self.assertEqual(w_a.get("last_marked_read_modified_time"), "2026-12-24T11:00:00.000Z")
 
-        # 2) archive-worker blocked 员工绝不误消蓝点
+        # 2) archive-worker blocked 员工默认被状态门禁拦截；加 force=True 可强制归档但绝不误消蓝点
+        with mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as mock_upd_blk, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
+             mock.patch.object(core, "mark_conversation_read") as mock_mr_ab:
+            rc_ab_blocked = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="ar", worker_id="w-arch-blk", force=False, json=True))
+        self.assertEqual(rc_ab_blocked, 1)
+        mock_upd_blk.assert_not_called()
+        mock_mr_ab.assert_not_called()
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["ar"]["workers"]["w-arch-blk"]["status"], "blocked")
+
         with mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
              mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": summaries}), \
              mock.patch.object(core, "mark_conversation_read") as mock_mr_ab:
-            rc_ab = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="ar", worker_id="w-arch-blk", json=True))
+            rc_ab = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="ar", worker_id="w-arch-blk", force=True, json=True))
         self.assertEqual(rc_ab, 0)
         mock_mr_ab.assert_not_called()
 
@@ -5612,7 +5621,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
             self.assertEqual(rc_sync_first["title"], "[自定义] LifeCo #2 · 👥1")
             m_arch_upd.reset_mock()
             rc_arch = ctl.cmd_archive_worker(Namespace(
-                state_dir="", company_id="lc-co", worker_id="dev1", json=True,
+                state_dir="", company_id="lc-co", worker_id="dev1", force=True, json=True,
             ))
         self.assertEqual(rc_arch, 0)
         self.assertEqual(m_arch_upd.call_args_list[-1].args, ("ceo-lc-2",))
@@ -6066,12 +6075,16 @@ class TestProjectConsolePlugin(unittest.TestCase):
         with mock.patch.object(core, "extract_source_execution_config", return_value={}):
             ctl.cmd_init(Namespace(state_dir="", company_id="fold-co", name="FoldCo", workspace=self.repo_dir, ceo_id="ceo-fold", project_id="", pin=False, json=True))
 
+        now_dt = datetime.now(timezone.utc)
+        acc_18m = (now_dt - timedelta(minutes=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        acc_2h3 = (now_dt - timedelta(hours=2, minutes=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        acc_26h = (now_dt - timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ")
         w_specs = [
             ("w_active", "working", "", 50000, "正在执行复杂研发任务", "处理中详情"),
             ("w_unacc", "idle", "", 40000, "未验收空闲任务", "未验收最新回复内容"),
-            ("w_idle_low", "idle", "2026-12-25T00:00:00Z", 60000, "低水位已验收任务", "低水位超长最新回复" * 12),
-            ("w_idle_mid", "idle", "2026-12-25T00:00:00Z", 193000, "中水位已验收任务", "中水位超长最新回复" * 12),
-            ("w_idle_blk", "idle", "2026-12-25T00:00:00Z", 60000, "阻塞已验收任务", "请人工扫码确认验证码"),
+            ("w_idle_low", "idle", acc_18m, 60000, "低水位已验收任务", "低水位超长最新回复" * 12),
+            ("w_idle_mid", "idle", acc_2h3, 193000, "中水位已验收任务", "中水位超长最新回复" * 12),
+            ("w_idle_blk", "idle", acc_26h, 60000, "阻塞已验收任务", "请人工扫码确认验证码"),
         ]
         with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
              mock.patch.object(core, "extract_source_execution_config", return_value={}), \
@@ -6109,7 +6122,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 self.assertEqual(ctl.cmd_board(Namespace(state_dir="", company_id="fold-co", include_archived=False, json=False)), 0)
             txt_b_def = "".join(buf_b_def)
             self.assertIn("`w_idle_low`", txt_b_def)
-            self.assertIn("[可复用]", txt_b_def)
+            self.assertNotIn("[可复用]", txt_b_def)
             self.assertIn("`w_idle_mid`", txt_b_def)
             self.assertNotIn("低水位已验收任务", txt_b_def)
             self.assertNotIn("低水位超长最新回复", txt_b_def)
@@ -6118,10 +6131,12 @@ class TestProjectConsolePlugin(unittest.TestCase):
             self.assertIn("正在执行复杂研发任务", txt_b_def)
             self.assertIn("未验收空闲任务", txt_b_def)
             self.assertIn("阻塞已验收任务", txt_b_def)
-            # 仅 w_idle_low 行带 [可复用]
+            # 折叠行直接展示真实闲置时长（m / h）
             low_line = next(ln for ln in txt_b_def.splitlines() if "`w_idle_low`" in ln)
             mid_line = next(ln for ln in txt_b_def.splitlines() if "`w_idle_mid`" in ln)
-            self.assertIn("[可复用]", low_line)
+            self.assertRegex(low_line, r"idle \d+m")
+            self.assertRegex(mid_line, r"idle \d+\.\dh")
+            self.assertNotIn("[可复用]", low_line)
             self.assertNotIn("[可复用]", mid_line)
 
             # 2) board --include-idle 恢复完整展示
@@ -6153,7 +6168,9 @@ class TestProjectConsolePlugin(unittest.TestCase):
             self.assertNotIn("=== 检查：`w_idle_low`", txt_c_def)
             self.assertNotIn("=== 检查：`w_idle_mid`", txt_c_def)
             self.assertIn("已折叠 2 名已验收空闲员工", txt_c_def)
-            self.assertIn("w_idle_low[可复用", txt_c_def)
+            self.assertNotIn("[可复用]", txt_c_def)
+            self.assertRegex(txt_c_def, r"w_idle_low\[idle \d+m ")
+            self.assertRegex(txt_c_def, r"w_idle_mid\[idle \d+\.\dh ")
             self.assertIn("--include-idle", txt_c_def)
 
             # 5) check --all --include-idle 恢复全展开
@@ -6245,10 +6262,13 @@ class TestProjectConsolePlugin(unittest.TestCase):
             ref_txt = fh.read()
         self.assertIn("references/cli-reference.md", skill_txt)
         self.assertIn("watch-status", skill_txt)
-        self.assertIn("[可复用]", skill_txt)
+        self.assertNotIn("[可复用]", skill_txt)
+        self.assertIn("1~2 小时", skill_txt)
+        self.assertIn("cleanup-workers", skill_txt)
         self.assertIn("--include-idle", skill_txt)
-        for low_cmd in ("calibrate", "evolve", "cleanup-worktree", "cleanup-handoffs", "clear-unread", "watch-start", "watch-stop", "watch-status", "model-advice", "console_daemon.py"):
+        for low_cmd in ("calibrate", "evolve", "cleanup-worktree", "cleanup-handoffs", "cleanup-workers", "clear-unread", "watch-start", "watch-stop", "watch-status", "model-advice", "console_daemon.py"):
             self.assertIn(low_cmd, ref_txt)
+        self.assertIn("--force", ref_txt)
 
     def test_report_done_restores_idle_warns_archived_and_keeps_working_compat(self) -> None:
         same_sec = core.now_iso()
@@ -7262,6 +7282,464 @@ class TestProjectConsolePlugin(unittest.TestCase):
         w1 = core.load_state(self.state_dir)["companies"]["bad-rw"]["workers"]["w1"]
         self.assertEqual(w1["rework_round"], 0)
         self.assertNotIn("last_accepted_rework_round", w1)
+
+    def test_format_idle_duration_and_compute_worker_idle_hours(self) -> None:
+        base_dt = datetime(2026, 6, 10, 12, 0, 0, tzinfo=timezone.utc)
+        base_ts = base_dt.timestamp()
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        self.assertEqual(core.format_idle_duration(None), "")
+        self.assertEqual(core.format_idle_duration(-1.0), "0m")
+        self.assertEqual(core.format_idle_duration(0.3), "18m")
+        self.assertEqual(core.format_idle_duration(0.999), "1.0h")
+        self.assertEqual(core.format_idle_duration(2.34), "2.3h")
+        self.assertEqual(core.format_idle_duration(26.4), "1.1d")
+
+        # 优先级：accepted_at -> last_report.reported_at -> dispatched_at -> created_at
+        w_acc = {
+            "accepted_at": fmt(base_dt - timedelta(minutes=30)),
+            "last_report": {"reported_at": fmt(base_dt - timedelta(hours=3))},
+            "dispatched_at": fmt(base_dt - timedelta(hours=5)),
+            "created_at": fmt(base_dt - timedelta(hours=10)),
+        }
+        self.assertAlmostEqual(core.compute_worker_idle_hours(w_acc, now_ts=base_ts), 0.5, places=3)
+
+        w_rep = {
+            "accepted_at": "invalid-ts",
+            "last_report": {"reported_at": fmt(base_dt - timedelta(hours=2))},
+            "dispatched_at": fmt(base_dt - timedelta(hours=5)),
+        }
+        self.assertAlmostEqual(core.compute_worker_idle_hours(w_rep, now_ts=base_ts), 2.0, places=3)
+
+        w_disp = {"dispatched_at": fmt(base_dt - timedelta(hours=4))}
+        self.assertAlmostEqual(core.compute_worker_idle_hours(w_disp, now_ts=base_ts), 4.0, places=3)
+
+        w_created = {"created_at": fmt(base_dt - timedelta(hours=24))}
+        self.assertAlmostEqual(core.compute_worker_idle_hours(w_created, now_ts=base_ts), 24.0, places=3)
+
+        # 未来脏时间戳夹紧为 0.0
+        w_future = {"accepted_at": fmt(base_dt + timedelta(hours=5))}
+        self.assertEqual(core.compute_worker_idle_hours(w_future, now_ts=base_ts), 0.0)
+        self.assertIsNone(core.compute_worker_idle_hours({}, now_ts=base_ts))
+
+    def test_archive_worker_four_safety_gates_force_and_rpc_failure(self) -> None:
+        now_dt = datetime.now(timezone.utc)
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        wt_dir = os.path.join(self.tmp.name, "existing-wt")
+        os.makedirs(wt_dir, exist_ok=True)
+        norm_repo = core.normalize_repo_path(self.repo_dir)
+
+        state = core.empty_state()
+        state["active_company_id"] = "gate-co"
+        state["companies"]["gate-co"] = {
+            "company_id": "gate-co",
+            "name": "GateCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-gate",
+            "write_locks": {
+                norm_repo: {"repo_path": self.repo_dir, "worker_id": "w-lock", "acquired_at": fmt(now_dt)},
+            },
+            "workers": {
+                "w-working": {"worker_id": "w-working", "conversation_id": "c-w", "status": "working"},
+                "w-review": {"worker_id": "w-review", "conversation_id": "c-r", "status": "review"},
+                "w-blocked": {"worker_id": "w-blocked", "conversation_id": "c-b", "status": "blocked"},
+                "w-wt": {"worker_id": "w-wt", "conversation_id": "c-wt", "status": "idle", "worktree_path": wt_dir},
+                "w-lock": {"worker_id": "w-lock", "conversation_id": "c-l", "status": "idle"},
+                "w-fresh": {
+                    "worker_id": "w-fresh",
+                    "conversation_id": "c-f",
+                    "status": "idle",
+                    "accepted_at": fmt(now_dt - timedelta(minutes=10)),
+                    "last_report": {"notified": False, "status": "done", "reported_at": fmt(now_dt - timedelta(minutes=1))},
+                },
+                "w-safe": {"worker_id": "w-safe", "conversation_id": "c-s", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=5))},
+            },
+        }
+        core.save_state(self.state_dir, state)
+
+        # 1) 默认模式拦下全部 4 类风险员工，且不调 RPC、不改账本
+        for wid, expected_code in (
+            ("w-working", "status_active"),
+            ("w-review", "status_active"),
+            ("w-blocked", "status_active"),
+            ("w-wt", "worktree_exists"),
+            ("w-lock", "write_lock_held"),
+            ("w-fresh", "fresh_unnotified_report"),
+        ):
+            buf = []
+            with mock.patch.object(core, "update_conversation_annotations") as m_upd, \
+                 mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf.append
+                rc = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="gate-co", worker_id=wid, force=False, json=True))
+            self.assertEqual(rc, 1, f"{wid} should be blocked")
+            m_upd.assert_not_called()
+            payload = json.loads("".join(buf))
+            self.assertTrue(payload["blocked"])
+            self.assertIn(expected_code, [b["code"] for b in payload["blockers"]])
+
+        # 2) --force 可越过门禁并同步释放写锁
+        with mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            rc_force = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="gate-co", worker_id="w-lock", force=True, json=True))
+        self.assertEqual(rc_force, 0)
+        st_after_force = core.load_state(self.state_dir)["companies"]["gate-co"]
+        self.assertEqual(st_after_force["workers"]["w-lock"]["status"], "archived")
+        self.assertTrue(st_after_force["workers"]["w-lock"].get("archived_at"))
+        self.assertEqual(st_after_force["write_locks"], {})
+
+        # 3) RPC 失败（返回 error 或抛异常）时绝不把账本误标 archived
+        with mock.patch.object(core, "update_conversation_annotations", return_value={"error": "rpc down"}):
+            rc_err = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="gate-co", worker_id="w-safe", force=False, json=True))
+        self.assertEqual(rc_err, 1)
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["gate-co"]["workers"]["w-safe"]["status"], "idle")
+
+        with mock.patch.object(core, "update_conversation_annotations", side_effect=RuntimeError("boom")):
+            rc_exc = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="gate-co", worker_id="w-safe", force=False, json=True))
+        self.assertEqual(rc_exc, 1)
+        self.assertEqual(core.load_state(self.state_dir)["companies"]["gate-co"]["workers"]["w-safe"]["status"], "idle")
+
+        # 4) 正常归档成功落账 archived_at
+        with mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_ok, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            rc_ok = ctl.cmd_archive_worker(Namespace(state_dir="", company_id="gate-co", worker_id="w-safe", force=False, json=True))
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(m_ok.call_args.kwargs.get("archived"))
+        self.assertIn("worker-retired", m_ok.call_args.kwargs.get("tags") or [])
+        self.assertTrue(m_ok.call_args.kwargs.get("title", "").startswith("[已归档]"))
+        w_safe = core.load_state(self.state_dir)["companies"]["gate-co"]["workers"]["w-safe"]
+        self.assertEqual(w_safe["status"], "archived")
+        self.assertTrue(w_safe.get("archived_at"))
+
+    def test_cleanup_workers_dry_run_all_companies_thresholds_cap_and_rpc_fault_isolation(self) -> None:
+        parser = ctl.build_parser()
+        ns_cw = parser.parse_args(["cleanup-workers", "--all-companies", "--idle-hours", "3", "--high-water-pct", "40", "--max-idle-keep", "2", "--dry-run", "--json"])
+        self.assertTrue(ns_cw.all_companies)
+        self.assertEqual(ns_cw.idle_hours, 3.0)
+        self.assertEqual(ns_cw.max_idle_keep, 2)
+        self.assertTrue(ns_cw.dry_run)
+
+        now_dt = datetime.now(timezone.utc)
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        wt_dir = os.path.join(self.tmp.name, "cw-wt")
+        os.makedirs(wt_dir, exist_ok=True)
+        norm_repo = core.normalize_repo_path(self.repo_dir)
+
+        state = core.empty_state()
+        state["active_company_id"] = "c1"
+        state["companies"]["c1"] = {
+            "company_id": "c1",
+            "name": "C1",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-c1",
+            "write_locks": {norm_repo: {"repo_path": self.repo_dir, "worker_id": "w_lock"}},
+            "workers": {
+                "w_hw": {"worker_id": "w_hw", "conversation_id": "cv-hw", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=20)), "last_context_usage_pct": 45.2},
+                "w_old": {"worker_id": "w_old", "conversation_id": "cv-old", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=21, minutes=6)), "last_context_usage_pct": 12.0},
+                "w_cap_old": {"worker_id": "w_cap_old", "conversation_id": "cv-co", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=2)), "last_context_usage_pct": 10.0},
+                "w_keep_1": {"worker_id": "w_keep_1", "conversation_id": "cv-k1", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=50)), "last_context_usage_pct": 10.0},
+                "w_keep_2": {"worker_id": "w_keep_2", "conversation_id": "cv-k2", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=10)), "last_context_usage_pct": 10.0},
+                "w_wt": {"worker_id": "w_wt", "conversation_id": "cv-wt", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=30)), "worktree_path": wt_dir, "last_context_usage_pct": 80.0},
+                "w_lock": {"worker_id": "w_lock", "conversation_id": "cv-lk", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=30)), "last_context_usage_pct": 80.0},
+                "w_working": {"worker_id": "w_working", "conversation_id": "cv-wk", "status": "working", "last_context_usage_pct": 90.0},
+            },
+        }
+        state["companies"]["c2"] = {
+            "company_id": "c2",
+            "name": "C2",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-c2",
+            "workers": {
+                "w_c2_fail": {"worker_id": "w_c2_fail", "conversation_id": "cv-c2f", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=8)), "last_context_usage_pct": 15.0},
+                "w_c2_ok": {"worker_id": "w_c2_ok", "conversation_id": "cv-c2o", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=7)), "last_context_usage_pct": 15.0},
+            },
+        }
+        core.save_state(self.state_dir, state)
+
+        # 互斥校验：--all-companies 与 --company-id 不能同时传
+        rc_bad = ctl.cmd_cleanup_workers(Namespace(state_dir="", company_id="c1", all_companies=True, idle_hours=4.0, high_water_pct=40.0, max_idle_keep=2, dry_run=True, json=True))
+        self.assertEqual(rc_bad, 1)
+
+        # 1) --dry-run 不写盘不调 RPC
+        buf_dry = []
+        with mock.patch.object(core, "update_conversation_annotations") as m_upd, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_dry.append
+            rc_dry = ctl.cmd_cleanup_workers(Namespace(
+                state_dir="", company_id="", all_companies=True,
+                idle_hours=4.0, high_water_pct=40.0, max_idle_keep=2, dry_run=True, json=True,
+            ))
+        self.assertEqual(rc_dry, 0)
+        m_upd.assert_not_called()
+        dry_res = json.loads("".join(buf_dry))
+        self.assertEqual(dry_res["archived_count"], 0)
+        self.assertEqual(dry_res["planned_count"], 5)
+        reasons_map = {x["worker_id"]: x["reason"] for x in dry_res["planned"]}
+        self.assertIn("high_water(45.2%)", reasons_map["w_hw"])
+        self.assertIn("idle_timeout(", reasons_map["w_old"])
+        self.assertEqual(reasons_map["w_cap_old"], "cap_overflow")
+        self.assertNotIn("w_keep_1", reasons_map)
+        self.assertNotIn("w_keep_2", reasons_map)
+        self.assertNotIn("w_wt", reasons_map)
+        self.assertNotIn("w_lock", reasons_map)
+        self.assertNotIn("w_working", reasons_map)
+
+        # 2) 真实执行：cv-c2f RPC 失败时不误标账本，其余 4 个全部成功归档
+        def _fake_ann(cid: str, **kwargs):
+            if cid == "cv-c2f":
+                return {"error": "simulated failure"}
+            return {"ok": True}
+
+        buf_run = []
+        with mock.patch.object(core, "update_conversation_annotations", side_effect=_fake_ann), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_run.append
+            rc_run = ctl.cmd_cleanup_workers(Namespace(
+                state_dir="", company_id="", all_companies=True,
+                idle_hours=4.0, high_water_pct=40.0, max_idle_keep=2, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_run, 0)
+        run_res = json.loads("".join(buf_run))
+        self.assertEqual(run_res["archived_count"], 4)
+        self.assertEqual(run_res["error_count"], 1)
+        self.assertEqual(run_res["errors"][0]["worker_id"], "w_c2_fail")
+
+        st_after = core.load_state(self.state_dir)["companies"]
+        self.assertEqual(st_after["c1"]["workers"]["w_hw"]["status"], "archived")
+        self.assertEqual(st_after["c1"]["workers"]["w_old"]["status"], "archived")
+        self.assertEqual(st_after["c1"]["workers"]["w_cap_old"]["status"], "archived")
+        self.assertEqual(st_after["c1"]["workers"]["w_keep_1"]["status"], "idle")
+        self.assertEqual(st_after["c1"]["workers"]["w_keep_2"]["status"], "idle")
+        self.assertEqual(st_after["c1"]["workers"]["w_wt"]["status"], "idle")
+        self.assertEqual(st_after["c1"]["workers"]["w_lock"]["status"], "idle")
+        self.assertEqual(st_after["c1"]["workers"]["w_working"]["status"], "working")
+        self.assertEqual(st_after["c2"]["workers"]["w_c2_fail"]["status"], "idle")
+        self.assertEqual(st_after["c2"]["workers"]["w_c2_ok"]["status"], "archived")
+
+    def test_audit_accept_high_water_auto_archive_and_safety(self) -> None:
+        wt_dir = os.path.join(self.tmp.name, "aud-wt")
+        os.makedirs(wt_dir, exist_ok=True)
+        state = core.empty_state()
+        state["active_company_id"] = "aud-hw"
+        state["companies"]["aud-hw"] = {
+            "company_id": "aud-hw",
+            "name": "AudHwCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ahw",
+            "workers": {
+                "w-high": {"worker_id": "w-high", "mode": "readonly", "conversation_id": "conv-high", "status": "review", "baseline_step": 0},
+                "w-low": {"worker_id": "w-low", "mode": "readonly", "conversation_id": "conv-low", "status": "review", "baseline_step": 0},
+                "w-wt-high": {"worker_id": "w-wt-high", "mode": "worktree", "worktree_path": wt_dir, "conversation_id": "conv-wth", "status": "review", "baseline_step": 0},
+                "w-rpc-fail": {"worker_id": "w-rpc-fail", "mode": "readonly", "conversation_id": "conv-rf", "status": "review", "baseline_step": 0},
+            },
+            "write_locks": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        # 默认阈值 500k：210k=42.0%，100k=20.0%
+        for conv, tok in (("conv-high", 210000), ("conv-low", 100000), ("conv-wth", 250000), ("conv-rf", 220000)):
+            _write_jsonl(
+                os.path.join(self.brain_root, conv, ".system_generated", "logs", "transcript_full.jsonl"),
+                [{"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": tok, "content": "done"}],
+            )
+
+        with mock.patch.object(core, "run_git_audit", return_value={"worker_touched_changes": []}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}), \
+             mock.patch.object(ctl, "_try_mark_conversation_read", return_value={"ok": True, "skipped": False, "last_modified_time": "2026-12-25T00:00:00Z"}):
+            # 1) >=40% 且安全 -> 自动归档
+            buf_h = []
+            with mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_upd_h, \
+                 mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_h.append
+                rc_h = ctl.cmd_audit(Namespace(state_dir="", company_id="aud-hw", worker_id="w-high", accept=True, release_lock=False, full_diff=False, json=True))
+            self.assertEqual(rc_h, 0)
+            res_h = json.loads("".join(buf_h))
+            self.assertTrue(res_h["auto_archived"])
+            self.assertIn("high_water(", res_h["auto_archive_reason"])
+            m_upd_h.assert_called_once()
+
+            # 2) <40% -> 保持 idle
+            buf_l = []
+            with mock.patch.object(core, "update_conversation_annotations") as m_upd_l, \
+                 mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_l.append
+                rc_l = ctl.cmd_audit(Namespace(state_dir="", company_id="aud-hw", worker_id="w-low", accept=True, release_lock=False, full_diff=False, json=True))
+            self.assertEqual(rc_l, 0)
+            self.assertFalse(json.loads("".join(buf_l))["auto_archived"])
+            m_upd_l.assert_not_called()
+
+            # 3) >=40% 但 worktree 仍存在 -> 不自动归档
+            buf_w = []
+            with mock.patch.object(core, "update_conversation_annotations") as m_upd_w, \
+                 mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_w.append
+                rc_w = ctl.cmd_audit(Namespace(state_dir="", company_id="aud-hw", worker_id="w-wt-high", accept=True, release_lock=False, full_diff=False, json=True))
+            self.assertEqual(rc_w, 0)
+            self.assertFalse(json.loads("".join(buf_w))["auto_archived"])
+            m_upd_w.assert_not_called()
+
+            # 4) >=40% 但归档 RPC 失败 -> 安全降级保留 idle，不影响验收成功
+            buf_f = []
+            with mock.patch.object(core, "update_conversation_annotations", return_value={"error": "offline"}), \
+                 mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_f.append
+                rc_f = ctl.cmd_audit(Namespace(state_dir="", company_id="aud-hw", worker_id="w-rpc-fail", accept=True, release_lock=False, full_diff=False, json=True))
+            self.assertEqual(rc_f, 0)
+            res_f = json.loads("".join(buf_f))
+            self.assertFalse(res_f["auto_archived"])
+            self.assertTrue(res_f.get("auto_archive_warning"))
+
+        ws = core.load_state(self.state_dir)["companies"]["aud-hw"]["workers"]
+        self.assertEqual(ws["w-high"]["status"], "archived")
+        self.assertEqual(ws["w-low"]["status"], "idle")
+        self.assertEqual(ws["w-wt-high"]["status"], "idle")
+        self.assertEqual(ws["w-rpc-fail"]["status"], "idle")
+
+    def test_handoff_ceo_auto_archives_stale_or_warm_high_workers_only(self) -> None:
+        now_dt = datetime.now(timezone.utc)
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        state = core.empty_state()
+        state["active_company_id"] = "ho-co"
+        state["companies"]["ho-co"] = {
+            "company_id": "ho-co",
+            "name": "HandoffCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ho-1",
+            "ceo_generation": 1,
+            "workers": {
+                "w_stale": {"worker_id": "w_stale", "conversation_id": "c-stale", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=1, minutes=10)), "last_context_usage_pct": 10.0},
+                "w_pct25": {"worker_id": "w_pct25", "conversation_id": "c-pct25", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=15)), "last_context_usage_pct": 26.0},
+                "w_hot": {"worker_id": "w_hot", "conversation_id": "c-hot", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=20)), "last_context_usage_pct": 18.0},
+                "w_working": {"worker_id": "w_working", "conversation_id": "c-work", "status": "working", "last_context_usage_pct": 50.0},
+            },
+            "write_locks": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        buf = []
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-ho-2", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="ho-co", summary="交班", summary_file=None,
+                title="", allow_custom_title=False, model=None, apply_advice=False,
+                archive_old=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        res = json.loads("".join(buf))
+        self.assertEqual(res["auto_archived_workers_count"], 2)
+        archived_ids = {x["worker_id"] for x in res["auto_archived_workers"]}
+        self.assertEqual(archived_ids, {"w_stale", "w_pct25"})
+        ws = core.load_state(self.state_dir)["companies"]["ho-co"]["workers"]
+        self.assertEqual(ws["w_stale"]["status"], "archived")
+        self.assertEqual(ws["w_pct25"]["status"], "archived")
+        self.assertEqual(ws["w_hot"]["status"], "idle")
+        self.assertEqual(ws["w_working"]["status"], "working")
+
+    def test_hire_replace_auto_archives_old_worker_conversation(self) -> None:
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="rep-co", name="RepCo", workspace=self.repo_dir, ceo_id="ceo-rep", project_id="", pin=False, json=True))
+
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "conv-old-1", "via": "StartCascade"}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rep-co", worker_id="w1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="任务1", prompt="p1", prompt_file=None,
+                model=None, model_from_ceo=False, replace=False, json=True,
+            )), 0)
+
+        # 1) 创建新员工失败时绝不误归档旧员工
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": False, "error": "rpc fail"}), \
+             mock.patch.object(core, "update_conversation_annotations") as m_upd_fail:
+            rc_fail = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rep-co", worker_id="w1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="任务2", prompt="p2", prompt_file=None,
+                model=None, model_from_ceo=False, replace=True, json=True,
+            ))
+        self.assertEqual(rc_fail, 1)
+        m_upd_fail.assert_not_called()
+
+        # 2) 成功替换后自动归档旧对话并消蓝点
+        buf_rep = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "conv-new-2", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_upd_ok, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_rep.append
+            rc_rep = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rep-co", worker_id="w1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="任务2", prompt="p2", prompt_file=None,
+                model=None, model_from_ceo=False, replace=True, json=True,
+            ))
+        self.assertEqual(rc_rep, 0)
+        res_rep = json.loads("".join(buf_rep))
+        self.assertTrue(res_rep["replaced_old_archived"])
+        self.assertEqual(res_rep["replaced_old_conversation_id"], "conv-old-1")
+        self.assertEqual(m_upd_ok.call_args.args, ("conv-old-1",))
+        self.assertTrue(m_upd_ok.call_args.kwargs.get("archived"))
+        self.assertIn("worker-retired", m_upd_ok.call_args.kwargs.get("tags") or [])
+
+    def test_daemon_auto_archive_periodic_and_idle_exit_without_resetting_idle_since(self) -> None:
+        self.assertEqual(daemon.AUTO_ARCHIVE_SWEEP_INTERVAL_SECONDS, 900)
+        state = core.empty_state()
+        state["active_company_id"] = "dm-arch"
+        state["companies"]["dm-arch"] = {
+            "company_id": "dm-arch",
+            "name": "DmArchCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-dm",
+            "workers": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        # 模拟时间线：0(启动) -> 100(设 idle_since=100) -> 950(触发 900s periodic 清扫，不重置 idle_since) -> 1950(距 idle_since 1850>=1800 合并仅触发一次 idle_exit 清扫并退出)
+        mono_seq = iter([0.0, 100.0, 950.0, 1950.0])
+        sweep_reasons = []
+
+        idle_poll = {"ok": True, "working_count": 0, "blocked_count": 0, "pending_count": 0, "unnotified_review_count": 0}
+        with mock.patch.object(sys, "argv", ["console_daemon.py", "--company-id", "dm-arch", "--state-dir", self.state_dir, "--interval", "5", "--idle-exit-minutes", "30"]), \
+             mock.patch.object(daemon.time, "monotonic", side_effect=lambda: next(mono_seq)), \
+             mock.patch.object(daemon.time, "sleep"), \
+             mock.patch.object(daemon, "run_poll_cycle", return_value=idle_poll), \
+             mock.patch.object(daemon, "_run_auto_archive_sweep_safe", side_effect=lambda sd, cid, lp, reason="periodic": sweep_reasons.append(reason)) as m_sweep, \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            rc = daemon.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(sweep_reasons, ["periodic", "idle_exit"])
+        self.assertEqual(m_sweep.call_count, 2)
+
+        # 异常隔离验证：auto_archive_company_workers 抛异常时绝不外泄
+        log_path = core.get_daemon_log_path(self.state_dir, "dm-arch")
+        with mock.patch.object(core, "auto_archive_company_workers", side_effect=RuntimeError("sweep boom")):
+            res_err = daemon._run_auto_archive_sweep_safe(self.state_dir, "dm-arch", log_path, reason="periodic")
+        self.assertIsNone(res_err)
 
 
 if __name__ == "__main__":

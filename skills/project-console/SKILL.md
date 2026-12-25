@@ -47,10 +47,10 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 
 ### 精确命令参数速查（直接套用，勿反复 `--help` 消耗步数）
 > 全局参数 `[--company-id <id>] [--state-dir <目录>] [--json]` 放在子命令**之前或之后**均可；显式传入不存在的 `--company-id` 会直接报错，不再静默回退。
-> 低频维护命令（`calibrate`、`evolve`、`cleanup-worktree`、`cleanup-handoffs`、`clear-unread`、`archive-worker`、`watch-status`、`watch-stop`、`watch-start`、`model-advice` 及 `console_daemon.py` 细参）见 `<skill_dir>/references/cli-reference.md`（按需读取）。
+> 低频维护命令（`calibrate`、`evolve`、`cleanup-worktree`、`cleanup-handoffs`、`cleanup-workers`、`clear-unread`、`archive-worker`、`watch-status`、`watch-stop`、`watch-start`、`model-advice` 及 `console_daemon.py` 细参）见 `<skill_dir>/references/cli-reference.md`（按需读取）。
 
 - `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（默认项目名取工作区根名；`--pin` 置顶并命名为 `[项目控制台] 项目名 #N`）
-- `board [--include-idle] [--include-archived] [--json]`（首行已含守护存活态；默认将已验收正常 `idle` 员工折叠为 1 行并标 `[可复用]`，加 `--include-idle` 展开；达门控时提示 `自动切模就绪=<upgrade/downgrade>`）
+- `board [--include-idle] [--include-archived] [--json]`（首行已含守护存活态；默认将已验收正常 `idle` 员工折叠为 1 行并直接展示真实闲置时长与水位，加 `--include-idle` 展开；达门控时提示 `自动切模就绪=<upgrade/downgrade>`）
 - `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（默认 `Gemini Helium (High)`，若账号动态列表未命中则自动安全降级为 `inherit`；传 `--model inherit` 显式继承控制台）
 - `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派延续员工模型；`--rework` 上限 3 轮）
 - `check [--worker-id <id> | --all] [--include-idle] [--full-reply] [--max-chars <N>] [--json]`（`--all` 文本模式默认将已验收正常 `idle` 员工折叠为末尾 1 行摘要；单 `--worker-id` 或 `--include-idle` 全展开；回复默认末尾 `1,200` 字）
@@ -82,7 +82,7 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 
 ### 省额操作守则（零降体验，杜绝白烧额度）
 - **勿重复查守护**：`board` 首行已内置守护存活态，**勿在跑完 `board` 后重复调用 `watch-status`**。
-- **优先复用低水位空闲员工**：派新活前优先复用 `board` 标注 `[可复用]`（水位 `< 25%`）的同角色空闲员工，省去冷启动开销；`25%~40%` 仅在强依赖大文件/外部活状态时复用；`>= 40%` 直接新开。
+- **仅优先续派热手低水位空闲员工**：派新活前仅优先续派**刚完工（近 1~2 小时内、同任务上下文仍热）且低水位（`< 25%`）**的同角色空闲员工，省去冷启动开销；`25%~40%` 仅在强依赖大文件/外部活状态时复用；`>= 40%` 直接新开。
 - **禁止无脑 `check --full-reply` 与全量 `read_file`**：先看 `check` 默认摘要 + 末尾 `1,200` 字及精简 `audit`，确有异常再切片精读。
 - **里程碑清爽交班**：大阶段全员收口且控制台占用 `>= 45%` 时，温和提醒老板可考虑置顶交班。
 - **全自动无脑切模铁律**：严禁把“要不要换模型”的选择题甩给老板。`board` / `model-advice` 已内置 ROI 稳赚门控与防横跳冷却；只要判定 `自动切模就绪`，直接执行 `auto-switch` 或 `handoff-ceo --model recommended` 并一句话大白话告知。如需关闭可在 `project-console-profile.json` 设 `"auto_model_switch": false`（手动拒切用 `model-advice --dismiss` 冷却 6 轮）。
@@ -110,5 +110,5 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 
 ### Step 5：收尾、避坑沉淀与自迭代体检
 - **避坑沉淀（默认克制）**：若本轮确实踩过有复用价值的坑，仅在汇报「建议做法」里用一句人话问老板是否让员工顺手记到项目文档，不主动刷屏。
-- **清理**：按需执行 `cleanup-worktree`、`archive-worker`、`watch-stop`（全员空闲 30 分钟守护也会自动优雅退出）。
+- **清理**：按需执行 `cleanup-worktree`、`cleanup-workers`、`archive-worker`、`watch-stop`（全员空闲 30 分钟守护也会自动优雅退出）。
 - **只读自迭代体检与独立分支安全迭代**：随时按口令执行 `evolve`（默认只读扫描增量控制台/员工记录并补采账本真实故障，输出分层改进提案；**严禁在繁忙业务控制台直改插件源码**，源码改动须经老板拍板后在独立普通对话 + 独立 `git worktree` 分支施工、独立审查并跑通全量单测，再显式 `evolve --mark-reviewed` 推进游标）。

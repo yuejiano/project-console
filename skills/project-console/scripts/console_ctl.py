@@ -472,20 +472,9 @@ def _is_accepted_normal_idle(
     )
 
 
-def _is_reusable_idle_worker(
-    status: Any,
-    accepted_at: Any,
-    blocking_signals: Any,
-    startup_error: Any,
-    context_usage_pct: Any,
-    diagnosis: Any = "",
-) -> bool:
-    if not _is_accepted_normal_idle(status, accepted_at, blocking_signals, startup_error, diagnosis=diagnosis):
-        return False
-    try:
-        return float(context_usage_pct) < 25.0
-    except (TypeError, ValueError):
-        return False
+def _format_idle_duration(idle_hours: Optional[float]) -> str:
+    """格式化员工真实闲置时长（复用核心纯函数，如 18m / 2.3h / 1.1d）。"""
+    return core.format_idle_duration(idle_hours)
 
 
 def cmd_board(args: argparse.Namespace) -> int:
@@ -498,6 +487,7 @@ def cmd_board(args: argparse.Namespace) -> int:
     brain_root = core.get_brain_root()
     app_data = core.get_app_data_dir()
     profile = core.load_profile(app_data)
+    now_ts = core.now_epoch()
     ceo_id = str(comp.get("ceo_conversation_id") or "")
     ceo_rpc = core.fetch_conversation_state(ceo_id) if ceo_id else {}
     ceo_run_state = core.extract_run_state(ceo_rpc) if ceo_id else "UNKNOWN"
@@ -517,6 +507,8 @@ def cmd_board(args: argparse.Namespace) -> int:
         if w.get("status") == "archived" and not args.include_archived:
             continue
         accepted_at_by_wid[wid] = str(w.get("accepted_at") or "").strip()
+        w_idle_hours = core.compute_worker_idle_hours(w, now_ts=now_ts)
+        w_idle_duration = _format_idle_duration(w_idle_hours)
         w_cid = str(w.get("conversation_id") or "")
         w_rpc = core.fetch_conversation_state(w_cid) if w_cid else {}
         w_run_state = core.extract_run_state(w_rpc) if w_cid else "UNKNOWN"
@@ -554,6 +546,8 @@ def cmd_board(args: argparse.Namespace) -> int:
             "pollution_level": wh["pollution_level"],
             "recent_stateful_tools": wh["recent_stateful_tools"],
             "should_rotate": wh["should_rotate"],
+            "idle_hours": round(w_idle_hours, 3) if w_idle_hours is not None else None,
+            "idle_duration": w_idle_duration,
             "latest_reply_preview": core.truncate_text(wd["latest_reply_preview"].replace("\n", " "), 160, compact=True),
         })
 
@@ -633,24 +627,17 @@ def cmd_board(args: argparse.Namespace) -> int:
                 ws.get("startup_error", ""),
                 diagnosis=ws.get("diagnosis", ""),
             )
-            is_reusable = _is_reusable_idle_worker(
-                ws["status"],
-                acc_at,
-                ws["blocking_signals"],
-                ws.get("startup_error", ""),
-                ws["context_usage_pct"],
-                diagnosis=ws.get("diagnosis", ""),
-            )
-            reuse_flag = " [可复用]" if is_reusable else ""
+            idle_label = f"idle {ws['idle_duration']}" if ws.get("idle_duration") else "idle"
             if is_accepted_idle and not include_idle:
                 lines.append(
                     f"  - `{ws['worker_id']}` ({ws['display_role']}, {ws['mode']}, #{ws['generation']}) | "
-                    f"idle | 水位={ws['context_usage_pct']}%/{ws['health_level']}{reuse_flag}{rot_flag}{sf_flag}"
+                    f"{idle_label} | 水位={ws['context_usage_pct']}%/{ws['health_level']}{rot_flag}{sf_flag}"
                 )
                 continue
+            status_disp = f"{ws['status']} ({ws['idle_duration']})" if (ws["status"] == "idle" and ws.get("idle_duration")) else ws["status"]
             lines.append(
                 f"  - `{ws['worker_id']}` ({ws['display_role']}, {ws['mode']}, #{ws['generation']}) | "
-                f"状态={ws['status']} | 诊断={ws['diagnosis']} | 水位={ws['context_usage_pct']}%/{ws['health_level']}{reuse_flag}{rot_flag}{blk_flag}{sf_flag}"
+                f"状态={status_disp} | 诊断={ws['diagnosis']} | 水位={ws['context_usage_pct']}%/{ws['health_level']}{rot_flag}{blk_flag}{sf_flag}"
             )
             if ws.get("startup_error"):
                 lines.append(f"    启动报错：{ws['startup_error']}")
@@ -675,6 +662,9 @@ def cmd_hire(args: argparse.Namespace) -> int:
     if isinstance(existing, dict) and existing.get("status") != "archived" and not args.replace:
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker"}, args.json)
         return 1
+    replaced_old_worker: Optional[Dict[str, Any]] = (
+        dict(existing) if (isinstance(existing, dict) and existing.get("status") != "archived" and args.replace) else None
+    )
 
     mode = args.mode
     repo_dir = os.path.abspath(args.workspace or comp.get("workspace_dir") or os.getcwd())
@@ -853,6 +843,41 @@ def cmd_hire(args: argparse.Namespace) -> int:
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_hire)
+
+    replaced_old_conv_id = ""
+    replaced_old_archived = False
+    replaced_old_marked_read = False
+    replace_archive_warning = ""
+    if isinstance(replaced_old_worker, dict):
+        replaced_old_conv_id = str(replaced_old_worker.get("conversation_id") or "").strip()
+        if replaced_old_conv_id and replaced_old_conv_id != new_conv_id:
+            old_title = str(replaced_old_worker.get("title") or worker_id)
+            old_arch_title = old_title if old_title.startswith("[已归档]") else f"[已归档] {old_title}"
+            try:
+                old_arch_res = core.update_conversation_annotations(
+                    replaced_old_conv_id,
+                    title=old_arch_title,
+                    archived=True,
+                    tags=["project-console", "worker-retired", f"project:{cid}"],
+                )
+                if isinstance(old_arch_res, dict) and "error" not in old_arch_res:
+                    replaced_old_archived = True
+                    try:
+                        mr_old = _try_mark_conversation_read(
+                            replaced_old_conv_id,
+                            w=replaced_old_worker,
+                            check_blocking=True,
+                            allow_already_read_skip=False,
+                        )
+                        replaced_old_marked_read = bool(mr_old.get("ok") and not mr_old.get("skipped"))
+                    except Exception:
+                        replaced_old_marked_read = False
+                else:
+                    err_txt = str(old_arch_res.get("error") or "rpc_failed") if isinstance(old_arch_res, dict) else "unexpected_response"
+                    replace_archive_warning = f"被替换旧员工对话 `{replaced_old_conv_id}` 自动归档失败（不阻断新员工创建）: {err_txt}"
+            except Exception as exc:
+                replace_archive_warning = f"被替换旧员工对话 `{replaced_old_conv_id}` 自动归档失败（不阻断新员工创建）: {type(exc).__name__}: {exc}"
+
     core.sync_console_activity_badge(state_dir, cid)
 
     model_fallback_reason = str(model_spec.get("fallback_reason") or "").strip()
@@ -868,13 +893,23 @@ def cmd_hire(args: argparse.Namespace) -> int:
         "worker_model": worker_model_id,
         "worker_model_enum": worker_model_enum,
         "via": create_res.get("via"),
-        "warnings": create_res.get("warnings", []),
+        "warnings": list(create_res.get("warnings", [])),
     }
     lines = [
         f"已招聘并派单给员工 `{worker_id}`（{display_role}，模式={mode}）",
         f"- 对话标题：{title}",
         f"- 工作目录：{work_dir}" + (f"（分支 {branch_name}）" if branch_name else ""),
     ]
+    if replaced_old_conv_id and replaced_old_conv_id != new_conv_id:
+        out["replaced_old_conversation_id"] = replaced_old_conv_id
+        out["replaced_old_archived"] = replaced_old_archived
+        out["replaced_old_marked_read"] = replaced_old_marked_read
+        if replace_archive_warning:
+            out["warnings"].append(replace_archive_warning)
+            lines.append(f"- 旧员工归档提示：{replace_archive_warning}")
+        elif replaced_old_archived:
+            read_note = "并已消蓝点" if replaced_old_marked_read else ""
+            lines.append(f"- 已自动归档被替换旧员工对话 `{replaced_old_conv_id}`{read_note}")
     if model_fallback_reason:
         out["model_fallback_reason"] = model_fallback_reason
         lines.append(f"- 模型提示：{model_fallback_reason}")
@@ -1212,6 +1247,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     include_idle = bool(getattr(args, "include_idle", False))
 
     if check_all:
+        now_ts = core.now_epoch()
         items: List[Dict[str, Any]] = []
         all_lines: List[str] = []
         folded_idle_labels: List[str] = []
@@ -1231,17 +1267,11 @@ def cmd_check(args: argparse.Namespace) -> int:
             )
             if is_accepted_idle and not include_idle:
                 pct = health_obj.get("context_usage_pct", 0.0)
-                if _is_reusable_idle_worker(
-                    item.get("status"),
-                    w.get("accepted_at"),
-                    wd_obj.get("blocking_signals"),
-                    wd_obj.get("startup_error", ""),
-                    pct,
-                    diagnosis=wd_obj.get("diagnosis", ""),
-                ):
-                    folded_idle_labels.append(f"{wid}[可复用 {pct}%]")
+                idle_dur = _format_idle_duration(core.compute_worker_idle_hours(w, now_ts=now_ts))
+                if idle_dur:
+                    folded_idle_labels.append(f"{wid}[idle {idle_dur} {pct}%]")
                 else:
-                    folded_idle_labels.append(f"{wid} {pct}%")
+                    folded_idle_labels.append(f"{wid}[idle {pct}%]")
                 continue
             if all_lines:
                 all_lines.append("")
@@ -1324,6 +1354,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
     lock_released = False
     mark_read_res: Optional[Dict[str, Any]] = None
     marked_read = False
+    auto_archived = False
+    auto_archive_reason = ""
+    auto_archive_warning = ""
     if args.accept or args.release_lock:
         repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
         now_str = core.now_iso()
@@ -1386,6 +1419,77 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
         if args.accept:
             core.sync_console_activity_badge(state_dir, cid)
+            # 验收通过后回填最新水位，若满足 4 道安全门禁且水位 >= 40.0%，顺手自动归档
+            eff_pct: Optional[float] = None
+            eff_health_level = ""
+            if events:
+                try:
+                    aud_health = core.analyze_context_health(
+                        events,
+                        os.path.join(core.get_brain_root(), conv_id) if conv_id else "",
+                        core.get_app_data_dir(),
+                    )
+                    h_pct = aud_health.get("context_usage_pct")
+                    h_tok = aud_health.get("current_tokens") or 0
+                    if h_pct is not None and (float(h_pct) > 0.0 or int(h_tok) > 0):
+                        eff_pct = float(h_pct)
+                        eff_health_level = str(aud_health.get("health_level") or "")
+                except Exception:
+                    eff_pct = None
+            if eff_pct is not None:
+                def _save_audit_health(st: Dict[str, Any]) -> None:
+                    c_obj = (st.get("companies") or {}).get(cid)
+                    if not isinstance(c_obj, dict):
+                        return
+                    cur_w = (c_obj.get("workers") or {}).get(worker_id)
+                    if not isinstance(cur_w, dict):
+                        return
+                    if str(cur_w.get("conversation_id") or "").strip() != conv_id:
+                        return
+                    cur_w["last_context_usage_pct"] = eff_pct
+                    if eff_health_level:
+                        cur_w["last_health_level"] = eff_health_level
+
+                core.update_state(state_dir, _save_audit_health)
+
+            fresh_state = core.load_state(state_dir)
+            fresh_comp = (fresh_state.get("companies") or {}).get(cid)
+            fresh_w = (fresh_comp.get("workers") or {}).get(worker_id) if isinstance(fresh_comp, dict) else None
+            if isinstance(fresh_comp, dict) and isinstance(fresh_w, dict) and str(fresh_w.get("status") or "") == "idle":
+                check_pct = eff_pct
+                if check_pct is None and fresh_w.get("last_context_usage_pct") is not None:
+                    try:
+                        check_pct = float(fresh_w.get("last_context_usage_pct"))
+                    except (TypeError, ValueError):
+                        check_pct = None
+                if check_pct is not None and check_pct >= float(core.DEFAULT_HIGH_WATER_ARCHIVE_PCT):
+                    blockers = core.get_worker_archive_blockers(fresh_comp, worker_id, fresh_w)
+                    if not blockers:
+                        reason = f"high_water({check_pct:.1f}%)"
+                        cand = {
+                            "worker_id": worker_id,
+                            "conversation_id": str(fresh_w.get("conversation_id") or "").strip(),
+                            "title": str(fresh_w.get("title") or worker_id),
+                            "display_role": str(fresh_w.get("display_role") or fresh_w.get("role") or worker_id),
+                            "idle_hours": core.compute_worker_idle_hours(fresh_w),
+                            "context_usage_pct": check_pct,
+                            "reason": reason,
+                        }
+                        try:
+                            arch_exec = core.execute_auto_archive_candidates(
+                                state_dir,
+                                cid,
+                                [cand],
+                                dry_run=False,
+                                mark_read=not marked_read,
+                            )
+                            if int(arch_exec.get("archived_count") or 0) == 1:
+                                auto_archived = True
+                                auto_archive_reason = reason
+                            elif arch_exec.get("errors"):
+                                auto_archive_warning = str(arch_exec["errors"][0].get("error") or "rpc_failed")
+                        except Exception as exc:
+                            auto_archive_warning = f"{type(exc).__name__}: {exc}"
 
     out = {
         "ok": True,
@@ -1399,8 +1503,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
         "accepted": bool(args.accept),
         "lock_released": lock_released,
         "marked_read": marked_read,
+        "auto_archived": auto_archived,
         "git_audit": git_audit,
     }
+    if auto_archive_reason:
+        out["auto_archive_reason"] = auto_archive_reason
+    if auto_archive_warning:
+        out["auto_archive_warning"] = auto_archive_warning
     if mark_read_res is not None:
         out["mark_read_result"] = mark_read_res
     lines = [
@@ -1435,7 +1544,12 @@ def cmd_audit(args: argparse.Namespace) -> int:
             accept_suffix += "，已自动标为已读"
         elif mark_read_res and mark_read_res.get("skipped"):
             accept_suffix += "（未自动标为已读，保留蓝点供核查）"
-        lines.append(f"\n已验收通过，员工 `{worker_id}` 转为 idle{accept_suffix}。")
+        if auto_archived:
+            lines.append(f"\n已验收通过{accept_suffix}；水位已达 40%+（{auto_archive_reason}）无复用价值，已自动归档。")
+        elif auto_archive_warning:
+            lines.append(f"\n已验收通过，员工 `{worker_id}` 转为 idle{accept_suffix}（高水位自动归档异常已降级保留 idle：{auto_archive_warning}）。")
+        else:
+            lines.append(f"\n已验收通过，员工 `{worker_id}` 转为 idle{accept_suffix}。")
     _print_output(out, args.json, lines)
     return 0
 
@@ -2021,6 +2135,26 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             except Exception as exc:
                 warnings.append(f"旧控制台归档状态回写账本失败（可稍后运行 cleanup-handoffs 补标）: {type(exc).__name__}: {exc}")
 
+    # 5) 交班顺带收口旧班里已闲置 >= 1.0h 或水位 >= 25.0% 的安全 idle 员工（单步异常绝不阻塞交班主流程）
+    auto_archived_workers: List[Dict[str, Any]] = []
+    auto_archive_errors: List[Dict[str, Any]] = []
+    try:
+        sweep_res = core.auto_archive_company_workers(
+            state_dir=state_dir,
+            company_id=cid,
+            idle_hours=1.0,
+            high_water_pct=25.0,
+            max_idle_keep=core.DEFAULT_MAX_IDLE_KEEP,
+            dry_run=False,
+        )
+        if isinstance(sweep_res, dict):
+            auto_archived_workers = list(sweep_res.get("archived") or [])
+            auto_archive_errors = list(sweep_res.get("errors") or [])
+            if auto_archive_errors:
+                warnings.append(f"交班顺带归档旧班员工存在 {len(auto_archive_errors)} 例失败（已跳过不阻断交班）。")
+    except Exception as exc:
+        warnings.append(f"交班顺带归档旧班员工异常（已忽略不阻断交班）: {type(exc).__name__}: {exc}")
+
     all_warnings = [*warnings, *(create_res.get("warnings") or [])]
     out: Dict[str, Any] = {
         "ok": True,
@@ -2039,6 +2173,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "old_unpinned_and_renamed": old_updated,
         "old_archived": old_archived,
         "old_marked_read": old_marked_read,
+        "auto_archived_workers_count": len(auto_archived_workers),
+        "auto_archived_workers": auto_archived_workers,
         "warnings": all_warnings,
     }
     if ignored_custom_title:
@@ -2067,6 +2203,9 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         "- 后台守护进程将在下一轮自动改向新项目控制台投递战报。",
         "- 请点击左侧列表顶部置顶的新项目控制台窗口继续指挥。",
     ]
+    if auto_archived_workers:
+        arch_ids = ", ".join(str(x.get("worker_id") or "") for x in auto_archived_workers[:10])
+        lines.insert(-2, f"- 已顺带自动归档旧班超期/偏高水位空闲员工 {len(auto_archived_workers)} 名：{arch_ids}")
     if ignore_title_notice:
         lines.insert(1, f"- 提示：{ignore_title_notice}")
     _print_output(out, args.json, lines)
@@ -3150,7 +3289,7 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
 
 def cmd_archive_worker(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
-    state, cid, comp = _ensure_company(state_dir, args.company_id)
+    _, cid, comp = _ensure_company(state_dir, args.company_id)
     if not comp:
         _print_output({"ok": False, "error": "未找到活跃项目"}, args.json)
         return 1
@@ -3161,19 +3300,58 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 不存在"}, args.json)
         return 1
 
-    conv_id = str(w.get("conversation_id") or "")
+    force = bool(getattr(args, "force", False))
+    if not force:
+        blockers = core.get_worker_archive_blockers(comp, worker_id, w)
+        if blockers:
+            reasons_text = "；".join(b["reason"] for b in blockers)
+            err_msg = f"拒绝归档员工 `{worker_id}`：{reasons_text}。确认强行归档请加 --force。"
+            _print_output(
+                {
+                    "ok": False,
+                    "worker_id": worker_id,
+                    "blocked": True,
+                    "blockers": blockers,
+                    "error": err_msg,
+                },
+                args.json,
+                [err_msg],
+            )
+            return 1
+
+    conv_id = str(w.get("conversation_id") or "").strip()
     archived_conv = False
     marked_read = False
     mark_ts = ""
     mark_mod = ""
     if conv_id:
-        arch_res = core.update_conversation_annotations(
-            conv_id,
-            title=f"[已归档] {w.get('title') or worker_id}",
-            archived=True,
-            tags=["project-console", "worker-retired", f"project:{cid}"],
-        )
-        archived_conv = "error" not in arch_res
+        orig_title = str(w.get("title") or worker_id)
+        arch_title = orig_title if orig_title.startswith("[已归档]") else f"[已归档] {orig_title}"
+        try:
+            arch_res = core.update_conversation_annotations(
+                conv_id,
+                title=arch_title,
+                archived=True,
+                tags=["project-console", "worker-retired", f"project:{cid}"],
+            )
+        except Exception as exc:
+            err_msg = f"归档员工 `{worker_id}` 对话失败（账本保持未归档以防状态分裂）: {type(exc).__name__}: {exc}"
+            _print_output(
+                {"ok": False, "worker_id": worker_id, "archived_conversation": False, "error": err_msg},
+                args.json,
+                [err_msg],
+            )
+            return 1
+        if not isinstance(arch_res, dict) or "error" in arch_res:
+            err_raw = str(arch_res.get("error") or "rpc_failed") if isinstance(arch_res, dict) else "unexpected_response"
+            err_msg = f"归档员工 `{worker_id}` 对话失败（账本保持未归档以防状态分裂）: {err_raw}"
+            _print_output(
+                {"ok": False, "worker_id": worker_id, "archived_conversation": False, "error": err_msg},
+                args.json,
+                [err_msg],
+            )
+            return 1
+        archived_conv = True
         mr = _try_mark_conversation_read(conv_id, w=w, check_blocking=True, allow_already_read_skip=False)
         if mr.get("ok") and not mr.get("skipped"):
             marked_read = True
@@ -3181,7 +3359,6 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
             mark_mod = str(mr.get("last_modified_time") or "")
 
     now_str = core.now_iso()
-    repo_dir = str(w.get("repo_dir") or comp.get("workspace_dir"))
 
     def _commit_archive(st: Dict[str, Any]) -> None:
         c_obj = (st.get("companies") or {}).get(cid)
@@ -3191,6 +3368,8 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
         cur_w = (c_obj.get("workers") or {}).get(worker_id)
         if isinstance(cur_w, dict):
             cur_w["status"] = "archived"
+            cur_w["archived_at"] = now_str
+            cur_w["archive_reason"] = "manual_force" if force else "manual"
             if marked_read:
                 cur_w["last_marked_read_at"] = mark_ts
                 if mark_mod:
@@ -3203,10 +3382,117 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
 
     arch_msg = f"员工 `{worker_id}` 已归档并释放相关写锁" + ("，并已自动标为已读。" if marked_read else "。")
     _print_output(
-        {"ok": True, "worker_id": worker_id, "archived_conversation": archived_conv, "marked_read": marked_read},
+        {
+            "ok": True,
+            "worker_id": worker_id,
+            "archived_conversation": archived_conv,
+            "marked_read": marked_read,
+            "forced": force,
+            "archived_at": now_str,
+        },
         args.json,
         [arch_msg],
     )
+    return 0
+
+
+def cmd_cleanup_workers(args: argparse.Namespace) -> int:
+    state_dir = core.get_state_dir(args.state_dir or None)
+    all_companies = bool(getattr(args, "all_companies", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    idle_hours = float(getattr(args, "idle_hours", core.DEFAULT_IDLE_ARCHIVE_HOURS))
+    high_water_pct = float(getattr(args, "high_water_pct", core.DEFAULT_HIGH_WATER_ARCHIVE_PCT))
+    max_idle_keep = int(getattr(args, "max_idle_keep", core.DEFAULT_MAX_IDLE_KEEP))
+    explicit_cid = str(getattr(args, "company_id", "") or "").strip()
+
+    if all_companies and explicit_cid:
+        _print_output({"ok": False, "error": "--all-companies 与 --company-id 不能同时指定"}, args.json)
+        return 1
+
+    targets: List[Tuple[str, str]] = []
+    if all_companies:
+        state = core.load_state(state_dir)
+        for c_id, c_obj in (state.get("companies") or {}).items():
+            if isinstance(c_obj, dict):
+                targets.append((c_id, str(c_obj.get("name") or c_id)))
+        scope_label = "all-companies"
+    else:
+        _, cid, comp = _ensure_company(state_dir, args.company_id)
+        if not comp:
+            _print_output({"ok": False, "error": "未找到活跃项目，请先运行 init"}, args.json)
+            return 1
+        targets.append((cid, str(comp.get("name") or cid)))
+        scope_label = cid
+
+    summaries: Optional[Dict[str, Any]] = None
+    if not dry_run and targets:
+        try:
+            traj_res = core.fetch_all_trajectory_summaries()
+            if isinstance(traj_res, dict) and traj_res.get("ok"):
+                summaries = traj_res.get("summaries") or {}
+        except Exception:
+            summaries = None
+
+    planned: List[Dict[str, Any]] = []
+    archived: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+    total_kept_idle = 0
+
+    for c_id, _ in targets:
+        res = core.auto_archive_company_workers(
+            state_dir=state_dir,
+            company_id=c_id,
+            idle_hours=idle_hours,
+            high_water_pct=high_water_pct,
+            max_idle_keep=max_idle_keep,
+            dry_run=dry_run,
+            summaries=summaries,
+        )
+        planned.extend(res.get("planned") or [])
+        archived.extend(res.get("archived") or [])
+        skipped.extend({"company_id": c_id, **s} for s in (res.get("skipped") or []))
+        errors.extend(res.get("errors") or [])
+        total_kept_idle += int(res.get("kept_idle_count") or 0)
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "scope": scope_label,
+        "thresholds": {
+            "idle_hours": idle_hours,
+            "high_water_pct": high_water_pct,
+            "max_idle_keep": max_idle_keep,
+        },
+        "planned_count": len(planned),
+        "archived_count": len(archived),
+        "skipped_count": len(skipped),
+        "error_count": len(errors),
+        "kept_idle_count": total_kept_idle,
+        "planned": planned,
+        "archived": archived,
+        "skipped": skipped,
+        "errors": errors,
+    }
+    if dry_run:
+        lines = [
+            f"[演练] 闲置员工批量清理预览（范围={scope_label} | 阈值：idle>={idle_hours}h / 水位>={high_water_pct}% / 上限={max_idle_keep}）："
+            f"拟归档 {len(planned)} 名，保留安全空闲 {total_kept_idle} 名，门禁跳过 {len(skipped)} 名。"
+        ]
+        for item in planned:
+            lines.append(f"  - [{item.get('company_id')}] `{item.get('worker_id')}` -> {item.get('reason')}")
+    else:
+        lines = [
+            f"闲置员工批量清理完成（范围={scope_label} | 阈值：idle>={idle_hours}h / 水位>={high_water_pct}% / 上限={max_idle_keep}）："
+            f"已归档 {len(archived)} 名，保留安全空闲 {total_kept_idle} 名，门禁跳过 {len(skipped)} 名"
+            + (f"，失败 {len(errors)} 名" if errors else "")
+            + "。"
+        ]
+        for item in archived:
+            lines.append(f"  - [{item.get('company_id')}] `{item.get('worker_id')}` ({item.get('reason')})")
+        for err in errors:
+            lines.append(f"  - [失败] [{err.get('company_id')}] `{err.get('worker_id')}`: {err.get('error')}")
+    _print_output(out, args.json, lines)
     return 0
 
 
@@ -3355,9 +3641,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cwt.add_argument("--delete-branch", action="store_true", help="同时删除员工关联的 Git 分支")
     p_cwt.set_defaults(func=cmd_cleanup_worktree)
 
-    p_arch = sub.add_parser("archive-worker", parents=[sub_common], help="归档不再需要的员工并释放写锁")
+    p_arch = sub.add_parser("archive-worker", parents=[sub_common], help="安全归档不再需要的员工（支持 4 道安全门禁，--force 强行越过）")
     p_arch.add_argument("--worker-id", required=True)
+    p_arch.add_argument("--force", action="store_true", help="强制越过 4 道安全门禁并同步释放写锁")
     p_arch.set_defaults(func=cmd_archive_worker)
+
+    p_cw = sub.add_parser("cleanup-workers", parents=[sub_common], help="批量安全清理闲置超期/高水位/超上限的 idle 员工")
+    p_cw.add_argument("--all-companies", action="store_true", help="扫描并清理全部已登记项目")
+    p_cw.add_argument("--idle-hours", type=float, default=core.DEFAULT_IDLE_ARCHIVE_HOURS, help=f"闲置超期归档阈值（小时，默认 {core.DEFAULT_IDLE_ARCHIVE_HOURS}）")
+    p_cw.add_argument("--high-water-pct", type=float, default=core.DEFAULT_HIGH_WATER_ARCHIVE_PCT, help=f"高水位必退阈值（百分比，默认 {core.DEFAULT_HIGH_WATER_ARCHIVE_PCT}）")
+    p_cw.add_argument("--max-idle-keep", type=int, default=core.DEFAULT_MAX_IDLE_KEEP, help=f"单项目保留安全 idle 员工上限（默认 {core.DEFAULT_MAX_IDLE_KEEP}）")
+    p_cw.add_argument("--dry-run", action="store_true", help="仅预览拟归档名单与原因，不写盘不调 RPC")
+    p_cw.set_defaults(func=cmd_cleanup_workers)
 
     p_cu = sub.add_parser("clear-unread", parents=[sub_common], help="清理已完工且空闲员工的未读小蓝点")
     cu_group = p_cu.add_mutually_exclusive_group()

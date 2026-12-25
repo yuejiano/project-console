@@ -35,6 +35,12 @@ PROFILE_FILENAME = "project-console-profile.json"
 FALLBACK_PROFILE_FILENAME = "side-leader-profile.json"  # legacy alias
 EVOLVE_STATE_FILENAME = "project-console-evolve-state.json"
 
+IDLE_REPORT_FRESH_SECONDS = 1800
+IDLE_REPORT_FUTURE_SKEW_SECONDS = 300
+DEFAULT_IDLE_ARCHIVE_HOURS = 4.0
+DEFAULT_HIGH_WATER_ARCHIVE_PCT = 40.0
+DEFAULT_MAX_IDLE_KEEP = 15
+
 
 class CompanyNotFoundError(ValueError):
     """显式指定的项目 ID 在账本中不存在时抛出。"""
@@ -680,3 +686,285 @@ def count_console_activity_workers(company: Optional[Dict[str, Any]]) -> Tuple[i
         elif status == "blocked":
             blocked_count += 1
     return working_count, blocked_count
+
+
+# ==============================================================================
+# 员工自动归档安全门禁、闲置时长计算与候选规划（纯函数，单一真相源）
+# ==============================================================================
+
+ARCHIVE_ACTIVE_STATUSES = frozenset({"working", "review", "blocked"})
+
+
+def is_fresh_unnotified_idle_report(
+    w_raw: Dict[str, Any],
+    now_ts: Optional[float] = None,
+    fresh_window_seconds: Optional[float] = None,
+    future_skew_seconds: Optional[float] = None,
+) -> bool:
+    """判定 idle 员工是否存在需要兜底拉回并推送的新鲜未推回报（纯函数）。
+
+    判据：
+    1. last_report 为字典且 notified is False；
+    2. reported_at 可解析为有效时间戳；
+    3. 若存在有效 accepted_at，reported_at 须严格晚于 accepted_at（无 accepted_at 则视为晚于）；
+    4. reported_at 距离当前时间须在新鲜时间窗内（默认 1800s），防历史遗留记录误弹战报。
+    """
+    if not isinstance(w_raw, dict):
+        return False
+    last_report = w_raw.get("last_report")
+    if not isinstance(last_report, dict) or last_report.get("notified") is not False:
+        return False
+    rep_ts_raw = str(last_report.get("reported_at") or "").strip()
+    rep_dt = parse_iso_datetime(rep_ts_raw) if rep_ts_raw else None
+    if rep_dt is None:
+        return False
+
+    acc_ts_raw = str(w_raw.get("accepted_at") or "").strip()
+    if acc_ts_raw:
+        acc_dt = parse_iso_datetime(acc_ts_raw)
+        if acc_dt is not None and rep_dt <= acc_dt:
+            return False
+
+    window = float(
+        IDLE_REPORT_FRESH_SECONDS if fresh_window_seconds is None else fresh_window_seconds
+    )
+    skew = float(
+        IDLE_REPORT_FUTURE_SKEW_SECONDS if future_skew_seconds is None else future_skew_seconds
+    )
+    eff_now = float(now_ts) if now_ts is not None else now_epoch()
+    age = eff_now - rep_dt.timestamp()
+    return -skew <= age <= window
+
+
+def compute_worker_idle_hours(
+    w_raw: Dict[str, Any],
+    now_ts: Optional[float] = None,
+) -> Optional[float]:
+    """计算员工已闲置时长（小时）。
+
+    时间戳优先级：accepted_at -> last_report.reported_at -> dispatched_at -> created_at。
+    防御异常格式或未来时间戳（负值夹紧为 0.0）。
+    """
+    if not isinstance(w_raw, dict):
+        return None
+    last_report = w_raw.get("last_report")
+    rep_ts = str(last_report.get("reported_at") or "").strip() if isinstance(last_report, dict) else ""
+    candidates = (
+        str(w_raw.get("accepted_at") or "").strip(),
+        rep_ts,
+        str(w_raw.get("dispatched_at") or "").strip(),
+        str(w_raw.get("created_at") or "").strip(),
+    )
+    ref_dt = None
+    for raw_ts in candidates:
+        if not raw_ts:
+            continue
+        parsed = parse_iso_datetime(raw_ts)
+        if parsed is not None:
+            ref_dt = parsed
+            break
+    if ref_dt is None:
+        return None
+    eff_now = float(now_ts) if now_ts is not None else now_epoch()
+    elapsed_sec = eff_now - ref_dt.timestamp()
+    if elapsed_sec < 0.0:
+        return 0.0
+    return elapsed_sec / 3600.0
+
+
+def format_idle_duration(idle_hours: Optional[float]) -> str:
+    """将闲置小时数格式化为紧凑人类可读标签（如 18m / 2.3h / 1.1d）。"""
+    if idle_hours is None:
+        return ""
+    try:
+        hours = float(idle_hours)
+    except (TypeError, ValueError):
+        return ""
+    if hours < 0.0:
+        hours = 0.0
+    if hours < 1.0:
+        mins = int(round(hours * 60.0))
+        if mins >= 60:
+            return "1.0h"
+        return f"{max(0, mins)}m"
+    if hours < 24.0:
+        return f"{hours:.1f}h"
+    return f"{hours / 24.0:.1f}d"
+
+
+def get_worker_held_lock_paths(company: Optional[Dict[str, Any]], worker_id: str) -> List[str]:
+    """返回员工当前在项目账本中持有的全部写锁路径。"""
+    if not isinstance(company, dict) or not worker_id:
+        return []
+    locks = company.get("write_locks")
+    if not isinstance(locks, dict):
+        return []
+    held: List[str] = []
+    for lock_key, entry in locks.items():
+        if isinstance(entry, dict) and str(entry.get("worker_id") or "") == worker_id:
+            held.append(str(entry.get("repo_path") or lock_key))
+    return held
+
+
+def get_worker_archive_blockers(
+    company: Optional[Dict[str, Any]],
+    worker_id: str,
+    w_raw: Dict[str, Any],
+    *,
+    now_ts: Optional[float] = None,
+    fresh_window_seconds: Optional[float] = None,
+    future_skew_seconds: Optional[float] = None,
+) -> List[Dict[str, str]]:
+    """检查单名员工归档的 4 道安全门禁，返回阻断项列表（空列表表示可安全归档）。
+
+    4 道门禁：
+    1. 状态拦截：working / review / blocked 在途态拒绝归档；
+    2. Worktree 残留拦截：worktree_path 仍在磁盘真实存在时拒绝归档；
+    3. 写锁拦截：仍持有 write_locks 写锁时拒绝归档；
+    4. 新鲜未推回报拦截：存在尚未推送给控制台的新鲜回报时拒绝归档。
+    """
+    blockers: List[Dict[str, str]] = []
+    if not isinstance(w_raw, dict):
+        return blockers
+
+    status = str(w_raw.get("status") or "").strip()
+    if status in ARCHIVE_ACTIVE_STATUSES:
+        blockers.append({
+            "code": "status_active",
+            "reason": f"员工当前处于 `{status}` 在途/待验/阻塞态，不可归档",
+        })
+
+    wt_path = str(w_raw.get("worktree_path") or "").strip()
+    if wt_path and os.path.exists(wt_path):
+        blockers.append({
+            "code": "worktree_exists",
+            "reason": f"员工关联的 worktree 目录仍存在（{wt_path}），请先运行 cleanup-worktree",
+        })
+
+    held_locks = get_worker_held_lock_paths(company, worker_id)
+    if held_locks:
+        blockers.append({
+            "code": "write_lock_held",
+            "reason": f"员工当前仍持有写锁（{', '.join(held_locks)}），请先释放写锁",
+        })
+
+    if is_fresh_unnotified_idle_report(
+        w_raw,
+        now_ts=now_ts,
+        fresh_window_seconds=fresh_window_seconds,
+        future_skew_seconds=future_skew_seconds,
+    ):
+        blockers.append({
+            "code": "fresh_unnotified_report",
+            "reason": "员工存在尚未推送给控制台的新鲜回报，为防吞战报拒绝归档",
+        })
+
+    return blockers
+
+
+def _parse_optional_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    raw = str(val).strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def plan_auto_archive_workers(
+    company: Optional[Dict[str, Any]],
+    *,
+    idle_hours: Optional[float] = DEFAULT_IDLE_ARCHIVE_HOURS,
+    high_water_pct: Optional[float] = DEFAULT_HIGH_WATER_ARCHIVE_PCT,
+    max_idle_keep: Optional[int] = DEFAULT_MAX_IDLE_KEEP,
+    context_usage_pct_by_wid: Optional[Dict[str, float]] = None,
+    now_ts: Optional[float] = None,
+    fresh_window_seconds: Optional[float] = None,
+    future_skew_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """筛选单项目中可安全自动归档的 idle 员工清单（纯函数，无副作用）。"""
+    candidates: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    if not isinstance(company, dict):
+        return {"candidates": candidates, "skipped": skipped, "kept_idle_count": 0}
+
+    workers = company.get("workers")
+    if not isinstance(workers, dict):
+        return {"candidates": candidates, "skipped": skipped, "kept_idle_count": 0}
+
+    eff_now = float(now_ts) if now_ts is not None else now_epoch()
+    pct_override = context_usage_pct_by_wid if isinstance(context_usage_pct_by_wid, dict) else {}
+    survivors: List[Dict[str, Any]] = []
+
+    for wid, w_raw in workers.items():
+        if not isinstance(w_raw, dict):
+            continue
+        status = str(w_raw.get("status") or "").strip()
+        if status != "idle":
+            continue
+
+        blockers = get_worker_archive_blockers(
+            company,
+            wid,
+            w_raw,
+            now_ts=eff_now,
+            fresh_window_seconds=fresh_window_seconds,
+            future_skew_seconds=future_skew_seconds,
+        )
+        if blockers:
+            skipped.append({
+                "worker_id": wid,
+                "reason": "; ".join(b["reason"] for b in blockers),
+                "blockers": blockers,
+            })
+            continue
+
+        idle_h = compute_worker_idle_hours(w_raw, now_ts=eff_now)
+        pct_val = _parse_optional_float(
+            pct_override[wid] if wid in pct_override else w_raw.get("last_context_usage_pct")
+        )
+        item: Dict[str, Any] = {
+            "worker_id": wid,
+            "conversation_id": str(w_raw.get("conversation_id") or "").strip(),
+            "title": str(w_raw.get("title") or wid),
+            "display_role": str(w_raw.get("display_role") or w_raw.get("role") or wid),
+            "idle_hours": round(idle_h, 3) if idle_h is not None else None,
+            "idle_duration": format_idle_duration(idle_h),
+            "context_usage_pct": pct_val,
+        }
+
+        reasons: List[str] = []
+        if high_water_pct is not None and pct_val is not None and pct_val >= float(high_water_pct):
+            reasons.append(f"high_water({pct_val:.1f}%)")
+        if idle_hours is not None and idle_h is not None and idle_h >= float(idle_hours):
+            reasons.append(f"idle_timeout({idle_h:.1f}h)")
+
+        if reasons:
+            item["reason"] = ",".join(reasons)
+            candidates.append(item)
+        else:
+            survivors.append(item)
+
+    kept_survivors = survivors
+    if max_idle_keep is not None and int(max_idle_keep) >= 0 and len(survivors) > int(max_idle_keep):
+        limit = int(max_idle_keep)
+        survivors_sorted = sorted(
+            survivors,
+            key=lambda it: (-(it["idle_hours"] if it["idle_hours"] is not None else -1.0), it["worker_id"]),
+        )
+        overflow = survivors_sorted[:-limit] if limit > 0 else survivors_sorted
+        kept_survivors = survivors_sorted[-limit:] if limit > 0 else []
+        for it in overflow:
+            it["reason"] = "cap_overflow"
+            candidates.append(it)
+
+    return {
+        "candidates": candidates,
+        "skipped": skipped,
+        "kept_idle_count": len(kept_survivors),
+    }
