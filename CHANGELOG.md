@@ -24,6 +24,7 @@
 - **跨平台测试校验**：核查并确保单元测试在 Windows 与 POSIX（Ubuntu）环境下均兼容通过。
 
 ### Changed
+- **收紧员工闲置自动归档默认阈值至 30 分钟（`0.5h`）**：`DEFAULT_IDLE_ARCHIVE_HOURS` 从 `4.0` 收紧为 `0.5`，与后台守护 30 分钟空闲优雅退场同步；`handoff-ceo` 顺带清扫旧班员工同步使用 `0.5h`（保持 `high_water_pct=25.0`）；守护进程退出前最终清扫仅在 `idle_exit_sec >= DEFAULT_IDLE_ARCHIVE_HOURS * 3600 - 60` 时启用 60 秒时钟对齐容差，既防验收时间比 `idle_since` 晚几秒漏清，又避免显式设置短 `--idle-exit-minutes` 时提前误归档；同步更新 `SKILL.md`、`cli-reference.md` 与 `README.md`。
 - **开源账号模型安全降级**：`resolve_worker_model_spec` 在动态 `GetCascadeModelConfigData` 成功返回非空列表且未显式指定模型时，若默认员工模型未命中则安全降级为 `inherit`（返回空枚举与可读 `fallback_reason`，温和提示配置 `default_worker_model`），不再盲目回退死枚举；动态列表为空或离线时继续保留 `STATIC_MODEL_SPECS` 静态兜底。
 - **`SKILL.md` 轻量瘦身与省额守则更新**：主文仅保留高频核心命令速查并指针至 `references/cli-reference.md`；新增“跑完 `board` 勿重复调 `watch-status`”与“仅优先续派热手低水位空闲员工”等省额提醒。
 - **控制台标题硬锁（防旧会话覆盖）**：`handoff-ceo` 与 `auto-switch` 新增 `--allow-custom-title` 开关并保留 `--title` 兼容参数；默认硬锁统一格式 `[项目控制台] 项目名 #N`，未带 `--allow-custom-title` 传入非标 `--title` 时强制忽略并输出 stderr / 非 JSON 提示（JSON 仅在忽略时附带 `ignored_custom_title`）。

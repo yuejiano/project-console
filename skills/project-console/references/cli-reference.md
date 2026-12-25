@@ -27,7 +27,7 @@
   - 安全归档不再需要的员工（改名 `[已归档]`、RPC 归档、标已读并保留 `archived_at` 历史记录）；
   - 默认开启 4 道防误杀门禁：① 拦截 `working`/`review`/`blocked` 在途态；② 拦截磁盘仍存在的 `worktree_path`（提示先跑 `cleanup-worktree`）；③ 拦截仍持有 `write_locks` 写锁；④ 拦截存在新鲜未推回报（防吞战报）；
   - `--force`：显式越过 4 道安全门禁并同步释放写锁；若归档 RPC 失败则拒绝写入账本 `archived` 以防状态分裂。
-- `cleanup-workers [--company-id <id> | --all-companies] [--idle-hours 4.0] [--high-water-pct 40.0] [--max-idle-keep 15] [--dry-run] [--json]`
+- `cleanup-workers [--company-id <id> | --all-companies] [--idle-hours 0.5] [--high-water-pct 40.0] [--max-idle-keep 15] [--dry-run] [--json]`
   - 批量安全清理满足全部 4 道门禁且命中任一条件的 `idle` 员工：① 水位 `>= high-water-pct`；② 闲置 `>= idle-hours`；③ 超出单项目 `max-idle-keep` 安全空闲上限（按闲置最久优先归档）；
   - `--all-companies`：一次扫描并安全归档所有已登记项目（不可与 `--company-id` 同时指定）；
   - `--dry-run`：仅预览拟归档名单与原因（`high_water(...)`、`idle_timeout(...)`、`cap_overflow`），不写盘不调 RPC；
@@ -54,7 +54,7 @@
 - `console_daemon.py --company-id <id> [--state-dir <目录>] [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5] [--debounce-seconds 45] [--once]`
   - 首选由宿主 `run_command(..., IsDaemon=True)` 直接拉起，避开 Windows Job Object 回收子进程；
   - `--interval`：轮询间隔秒数（默认 `15`）；
-  - `--idle-exit-minutes`：全员空闲自动优雅退出分钟数（默认 `30`）；
+  - `--idle-exit-minutes`：全员空闲自动优雅退出分钟数（默认 `30`，退场前顺手归档满 30 分钟的合规空闲员工，含 60 秒时钟对齐容差）；
   - `--stall-minutes`：无新进展停滞预警分钟数（默认 `5`）；
   - `--debounce-seconds`：多路普通完工合并冷却窗口秒数（默认 `45`，设为 `0` 关闭；阻塞/启动报错/未唤醒/高水位 `0` 延迟直投）；
   - `--once`：仅执行一轮巡检后退出（排查/测试用）。

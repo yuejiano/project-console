@@ -25,6 +25,7 @@ DEFAULT_DEBOUNCE_SECONDS = 45
 IDLE_REPORT_FRESH_SECONDS = core.IDLE_REPORT_FRESH_SECONDS
 IDLE_REPORT_FUTURE_SKEW_SECONDS = core.IDLE_REPORT_FUTURE_SKEW_SECONDS
 AUTO_ARCHIVE_SWEEP_INTERVAL_SECONDS = 900
+IDLE_EXIT_ALIGN_TOLERANCE_SECONDS = 60.0
 MODEL_ADVICE_EVENT_TYPE = "MODEL_ADVICE_READY"
 MODEL_ADVICE_EVAL_MIN_INTERVAL_SECONDS = 90
 MODEL_ADVICE_EVAL_MIN_CYCLES = 6
@@ -97,18 +98,33 @@ def is_fresh_unnotified_idle_report(
     )
 
 
+def _compute_idle_exit_archive_hours(idle_exit_sec: float) -> float:
+    """计算守护空闲退出前收尾清扫的闲置阈值。
+
+    仅当退出等待时长不短于默认归档阈值（容许 60s 边界误差）时，启用 60 秒时钟对齐容差，
+    避免最后一名员工验收时间比 idle_since 晚几秒导致差几秒漏清；若调用方显式把
+    --idle-exit-minutes 设为短值（如 5 分钟），仍严格尊重默认阈值不提前误清。
+    """
+    base_hours = float(core.DEFAULT_IDLE_ARCHIVE_HOURS)
+    if float(idle_exit_sec) >= base_hours * 3600.0 - IDLE_EXIT_ALIGN_TOLERANCE_SECONDS:
+        return max(0.0, base_hours - IDLE_EXIT_ALIGN_TOLERANCE_SECONDS / 3600.0)
+    return base_hours
+
+
 def _run_auto_archive_sweep_safe(
     state_dir: str,
     company_id: str,
     log_path: str,
     reason: str = "periodic",
+    idle_hours: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """守护进程安全低频自动归档清扫（异常隔离，不发打扰战报，绝不重置 idle_since）。"""
     try:
+        eff_idle_hours = core.DEFAULT_IDLE_ARCHIVE_HOURS if idle_hours is None else float(idle_hours)
         res = core.auto_archive_company_workers(
             state_dir=state_dir,
             company_id=company_id,
-            idle_hours=core.DEFAULT_IDLE_ARCHIVE_HOURS,
+            idle_hours=eff_idle_hours,
             high_water_pct=core.DEFAULT_HIGH_WATER_ARCHIVE_PCT,
             max_idle_keep=core.DEFAULT_MAX_IDLE_KEEP,
             dry_run=False,
@@ -1224,7 +1240,14 @@ def main() -> int:
                     if idle_since is None:
                         idle_since = now_mono
                     elif will_idle_exit:
-                        _run_auto_archive_sweep_safe(state_dir, company_id, log_path, reason="idle_exit")
+                        exit_idle_hours = _compute_idle_exit_archive_hours(idle_exit_sec)
+                        _run_auto_archive_sweep_safe(
+                            state_dir,
+                            company_id,
+                            log_path,
+                            reason="idle_exit",
+                            idle_hours=exit_idle_hours,
+                        )
                         core.sync_console_activity_badge(state_dir, company_id)
                         _append_log(log_path, f"连续空闲超过 {args.idle_exit_minutes} 分钟，自动优雅退出。")
                         break

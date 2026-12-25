@@ -2267,14 +2267,14 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             except Exception as exc:
                 warnings.append(f"旧控制台归档状态回写账本失败（可稍后运行 cleanup-handoffs 补标）: {type(exc).__name__}: {exc}")
 
-    # 5) 交班顺带收口旧班里已闲置 >= 1.0h 或水位 >= 25.0% 的安全 idle 员工（单步异常绝不阻塞交班主流程）
+    # 5) 交班顺带收口旧班里已闲置 >= 0.5h（30 分钟）或水位 >= 25.0% 的安全 idle 员工（单步异常绝不阻塞交班主流程）
     auto_archived_workers: List[Dict[str, Any]] = []
     auto_archive_errors: List[Dict[str, Any]] = []
     try:
         sweep_res = core.auto_archive_company_workers(
             state_dir=state_dir,
             company_id=cid,
-            idle_hours=1.0,
+            idle_hours=core.DEFAULT_IDLE_ARCHIVE_HOURS,
             high_water_pct=25.0,
             max_idle_keep=core.DEFAULT_MAX_IDLE_KEEP,
             dry_run=False,

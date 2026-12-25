@@ -6263,7 +6263,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertIn("references/cli-reference.md", skill_txt)
         self.assertIn("watch-status", skill_txt)
         self.assertNotIn("[可复用]", skill_txt)
-        self.assertIn("1~2 小时", skill_txt)
+        self.assertIn("30 分钟", skill_txt)
         self.assertIn("cleanup-workers", skill_txt)
         self.assertIn("风险分层轻重流程", skill_txt)
         self.assertIn("克制并行边界", skill_txt)
@@ -7419,7 +7419,9 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertTrue(w_safe.get("archived_at"))
 
     def test_cleanup_workers_dry_run_all_companies_thresholds_cap_and_rpc_fault_isolation(self) -> None:
+        self.assertEqual(core.DEFAULT_IDLE_ARCHIVE_HOURS, 0.5)
         parser = ctl.build_parser()
+        self.assertEqual(parser.parse_args(["cleanup-workers"]).idle_hours, 0.5)
         ns_cw = parser.parse_args(["cleanup-workers", "--all-companies", "--idle-hours", "3", "--high-water-pct", "40", "--max-idle-keep", "2", "--dry-run", "--json"])
         self.assertTrue(ns_cw.all_companies)
         self.assertEqual(ns_cw.idle_hours, 3.0)
@@ -7619,7 +7621,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
             "ceo_conversation_id": "ceo-ho-1",
             "ceo_generation": 1,
             "workers": {
-                "w_stale": {"worker_id": "w_stale", "conversation_id": "c-stale", "status": "idle", "accepted_at": fmt(now_dt - timedelta(hours=1, minutes=10)), "last_context_usage_pct": 10.0},
+                "w_stale": {"worker_id": "w_stale", "conversation_id": "c-stale", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=35)), "last_context_usage_pct": 10.0},
                 "w_pct25": {"worker_id": "w_pct25", "conversation_id": "c-pct25", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=15)), "last_context_usage_pct": 26.0},
                 "w_hot": {"worker_id": "w_hot", "conversation_id": "c-hot", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=20)), "last_context_usage_pct": 18.0},
                 "w_working": {"worker_id": "w_working", "conversation_id": "c-work", "status": "working", "last_context_usage_pct": 50.0},
@@ -7723,18 +7725,20 @@ class TestProjectConsolePlugin(unittest.TestCase):
 
         # 模拟时间线：0(启动) -> 100(设 idle_since=100) -> 950(触发 900s periodic 清扫，不重置 idle_since) -> 1950(距 idle_since 1850>=1800 合并仅触发一次 idle_exit 清扫并退出)
         mono_seq = iter([0.0, 100.0, 950.0, 1950.0])
-        sweep_reasons = []
+        sweep_calls = []
 
         idle_poll = {"ok": True, "working_count": 0, "blocked_count": 0, "pending_count": 0, "unnotified_review_count": 0}
         with mock.patch.object(sys, "argv", ["console_daemon.py", "--company-id", "dm-arch", "--state-dir", self.state_dir, "--interval", "5", "--idle-exit-minutes", "30"]), \
              mock.patch.object(daemon.time, "monotonic", side_effect=lambda: next(mono_seq)), \
              mock.patch.object(daemon.time, "sleep"), \
              mock.patch.object(daemon, "run_poll_cycle", return_value=idle_poll), \
-             mock.patch.object(daemon, "_run_auto_archive_sweep_safe", side_effect=lambda sd, cid, lp, reason="periodic": sweep_reasons.append(reason)) as m_sweep, \
+             mock.patch.object(daemon, "_run_auto_archive_sweep_safe", side_effect=lambda sd, cid, lp, reason="periodic", idle_hours=None: sweep_calls.append((reason, idle_hours))) as m_sweep, \
              mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
             rc = daemon.main()
         self.assertEqual(rc, 0)
-        self.assertEqual(sweep_reasons, ["periodic", "idle_exit"])
+        self.assertEqual([r for r, _ in sweep_calls], ["periodic", "idle_exit"])
+        self.assertIsNone(sweep_calls[0][1])
+        self.assertAlmostEqual(sweep_calls[1][1], core.DEFAULT_IDLE_ARCHIVE_HOURS - 1.0 / 60.0, places=6)
         self.assertEqual(m_sweep.call_count, 2)
 
         # 异常隔离验证：auto_archive_company_workers 抛异常时绝不外泄
@@ -7742,6 +7746,85 @@ class TestProjectConsolePlugin(unittest.TestCase):
         with mock.patch.object(core, "auto_archive_company_workers", side_effect=RuntimeError("sweep boom")):
             res_err = daemon._run_auto_archive_sweep_safe(self.state_dir, "dm-arch", log_path, reason="periodic")
         self.assertIsNone(res_err)
+
+    def test_daemon_idle_exit_sweep_alignment_tolerance_and_short_exit_guard(self) -> None:
+        self.assertEqual(core.DEFAULT_IDLE_ARCHIVE_HOURS, 0.5)
+        self.assertAlmostEqual(daemon._compute_idle_exit_archive_hours(1800), 0.5 - 1.0 / 60.0, places=6)
+        self.assertAlmostEqual(daemon._compute_idle_exit_archive_hours(1740), 0.5 - 1.0 / 60.0, places=6)
+        self.assertEqual(daemon._compute_idle_exit_archive_hours(300), 0.5)
+
+        now_dt = datetime.now(timezone.utc)
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        idle_poll = {"ok": True, "working_count": 0, "blocked_count": 0, "pending_count": 0, "unnotified_review_count": 0}
+
+        # 1) 默认 idle_exit_minutes=30：闲置 29.5m 命中 60s 容差安全归档，28.5m 与 5.5m 保持 idle
+        state_30 = core.empty_state()
+        state_30["active_company_id"] = "dm-tol-30"
+        state_30["companies"]["dm-tol-30"] = {
+            "company_id": "dm-tol-30",
+            "name": "DmTol30",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-tol-30",
+            "workers": {
+                "w_29_5m": {"worker_id": "w_29_5m", "conversation_id": "c-295", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=29, seconds=30)), "last_context_usage_pct": 10.0},
+                "w_28_5m": {"worker_id": "w_28_5m", "conversation_id": "c-285", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=28, seconds=30)), "last_context_usage_pct": 10.0},
+                "w_5_5m": {"worker_id": "w_5_5m", "conversation_id": "c-055", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=5, seconds=30)), "last_context_usage_pct": 10.0},
+            },
+            "write_locks": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state_30)
+
+        mono_30 = iter([0.0, 10.0, 1820.0])
+        with mock.patch.object(sys, "argv", ["console_daemon.py", "--company-id", "dm-tol-30", "--state-dir", self.state_dir, "--interval", "5", "--idle-exit-minutes", "30"]), \
+             mock.patch.object(daemon.time, "monotonic", side_effect=lambda: next(mono_30)), \
+             mock.patch.object(daemon.time, "sleep"), \
+             mock.patch.object(daemon, "run_poll_cycle", return_value=idle_poll), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            self.assertEqual(daemon.main(), 0)
+
+        ws_30 = core.load_state(self.state_dir)["companies"]["dm-tol-30"]["workers"]
+        self.assertEqual(ws_30["w_29_5m"]["status"], "archived")
+        self.assertEqual(ws_30["w_28_5m"]["status"], "idle")
+        self.assertEqual(ws_30["w_5_5m"]["status"], "idle")
+
+        # 2) 短退出时间 --idle-exit-minutes 5：不提前误归档 5.5m / 28.5m，且不启用 60s 容差误归档 29.5m
+        state_5 = core.empty_state()
+        state_5["active_company_id"] = "dm-tol-5"
+        state_5["companies"]["dm-tol-5"] = {
+            "company_id": "dm-tol-5",
+            "name": "DmTol5",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-tol-5",
+            "workers": {
+                "w_29_5m": {"worker_id": "w_29_5m", "conversation_id": "c-s-295", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=29, seconds=30)), "last_context_usage_pct": 10.0},
+                "w_5_5m": {"worker_id": "w_5_5m", "conversation_id": "c-s-055", "status": "idle", "accepted_at": fmt(now_dt - timedelta(minutes=5, seconds=30)), "last_context_usage_pct": 10.0},
+            },
+            "write_locks": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state_5)
+
+        mono_5 = iter([0.0, 10.0, 320.0])
+        with mock.patch.object(sys, "argv", ["console_daemon.py", "--company-id", "dm-tol-5", "--state-dir", self.state_dir, "--interval", "5", "--idle-exit-minutes", "5"]), \
+             mock.patch.object(daemon.time, "monotonic", side_effect=lambda: next(mono_5)), \
+             mock.patch.object(daemon.time, "sleep"), \
+             mock.patch.object(daemon, "run_poll_cycle", return_value=idle_poll), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}) as m_upd_5, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            self.assertEqual(daemon.main(), 0)
+
+        m_upd_5.assert_not_called()
+        ws_5 = core.load_state(self.state_dir)["companies"]["dm-tol-5"]["workers"]
+        self.assertEqual(ws_5["w_29_5m"]["status"], "idle")
+        self.assertEqual(ws_5["w_5_5m"]["status"], "idle")
 
     def test_auto_archive_reads_missing_context_pct_from_transcript_and_ignores_nan_inf(self) -> None:
         now_dt = datetime.now(timezone.utc)
