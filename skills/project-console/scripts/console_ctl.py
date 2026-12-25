@@ -1335,7 +1335,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 return False
             cur_w = (c_obj.get("workers") or {}).get(worker_id)
             if isinstance(cur_w, dict) and args.accept:
-                prev_rework = int(cur_w.get("rework_round") or 0)
+                try:
+                    prev_rework = int(cur_w.get("rework_round") or 0)
+                except (TypeError, ValueError):
+                    prev_rework = 0
                 if prev_rework > 0:
                     cur_w["last_accepted_rework_round"] = prev_rework
                     cur_w["last_accepted_rework_at"] = now_str

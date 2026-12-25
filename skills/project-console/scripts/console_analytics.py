@@ -100,7 +100,9 @@ CONSOLE_SESSION_MARKERS: Tuple[str, ...] = (
 EVOLVE_CORRECTION_PATTERN = re.compile(
     r"(?:不对|搞错了|弄错了|做错了|说错了|改错了|漏改了|回错了|发错了|回错|发错|误报了|误报|没改对"
     r"|不是让你|我没让你|别(?:自己|乱)(?:改|动|写|删|做|跑|派|发|报)|不要(?:自己|乱)(?:改|动|写|删|做|跑|派|发|报)|按我说的(?:做|改|来|办)"
-    r"|在等什么|东西呢|没(?:有)?看到.{0,8}(?:员工|在工作|干活)|怎么还没.{0,6}(?:动|出|给|完))"
+    r"|在等什么|东西呢"
+    r"|没(?:有)?看到.{0,8}(?:在工作|干活|员工(?!\s*(?:报错|异常|错误|日志|记录|权限|字段|信息|数据|账号|配置|列表|状态)))"
+    r"|怎么还没(?:有)?(?:动(?!画|效|作|态)|开始|干活|出(?:来|结果|方案|报告|(?=$|[？?！!，,。；;\s]|啊|呢|呀|吧))|给(?:我|出来|个|答复|结果)|完(?:工|成)?(?=$|[？?！!，,。；;\s]|啊|呢|呀|吧)))"
 )
 EVOLVE_ALERT_HEADERS: Tuple[str, ...] = ("[未唤醒告警]", "[阻塞/需人工]", "[启动报错]")
 EVOLVE_STATE_FAULT_DIAGNOSES: Tuple[str, ...] = ("IDLE_NOT_AWAKENED", "STARTUP_ERROR", "STALLED_OR_BLOCKED")
@@ -570,13 +572,13 @@ def _estimate_peak_concurrency(workers: Dict[str, Any]) -> int:
 
 
 _CONSOLE_TICKET_PATH_PATTERN = re.compile(
-    r"(?:^|/)project-console/companies/[^/]+/(?:(?:tasks|tickets|handoffs)/[^/]+|handoff[^/]*\.(?:md|txt))$",
+    r"(?:^|/)project-console/companies/[^/]+/(?:(?:tasks|tickets)/[^/]+|(?:handoffs/[^/]+|handoff[^/]*)\.(?:md|txt))$",
     flags=re.IGNORECASE,
 )
 
 
 def _is_console_ticket_write_path(raw_path: Any) -> bool:
-    """仅豁免明确位于项目控制台 tasks/、tickets/、handoffs/ 目录或根级 handoff*.(md|txt) 交班摘要的 write_file，严禁放宽任何业务路径。"""
+    """仅豁免明确位于项目控制台 tasks/、tickets/ 目录或 handoffs/*.{md,txt}、根级 handoff*.{md,txt} 交班摘要的 write_file，严禁放宽任何业务路径。"""
     p = str(raw_path or "").strip().replace("\\", "/")
     if not p:
         return False

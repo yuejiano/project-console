@@ -6711,7 +6711,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(st1["last_model_advice_notified"]["direction"], "upgrade")
         self.assertEqual(st1["last_model_advice_notified"]["total_turns"], 6)
 
-        # 场景 2：同一班次 + 同向 + 冷却期内（120s 后，虽已超评估间隔 90s 但 < 900s 通知冷却）严禁重复推送
+        # 场景 2：全员空闲无新活且轮次未变（120s 后）既不周期重评也不重推
         with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
              mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
              mock.patch.object(core, "send_message_to_conversation", side_effect=_fake_send), \
@@ -6720,7 +6720,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 self.state_dir, "ma-co",
                 brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 120,
             )
-        self.assertTrue(r2["model_advice_evaluated"])
+        self.assertFalse(r2["model_advice_evaluated"])
         self.assertFalse(r2["model_advice_notified"])
         self.assertFalse(r2["delivered"])
         self.assertEqual(len(sent_messages), 1)
@@ -6760,7 +6760,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertIn("自动切模就绪=downgrade", sent_messages[1][1])
         self.assertIn("Gemini Helium (High)", sent_messages[1][1])
 
-        # 场景 5：冷却到期（+950s）后同班次同向允许再次推送
+        # 场景 5：全员空闲且无新轮次时，哪怕跨过 900s 冷却（+950s）也严禁重推（保障 30 分钟优雅退出）
         with mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
              mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
              mock.patch.object(core, "send_message_to_conversation", side_effect=_fake_send), \
@@ -6769,21 +6769,11 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 self.state_dir, "ma-co",
                 brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 1100,
             )
-        self.assertTrue(r4["model_advice_notified"])
-        self.assertEqual(len(sent_messages), 3)
+        self.assertFalse(r4["model_advice_evaluated"])
+        self.assertFalse(r4["model_advice_notified"])
+        self.assertEqual(len(sent_messages), 2)
 
-        # 场景 6：recommend_console_model 抛异常绝不打断主巡检链路
-        with mock.patch.object(core, "recommend_console_model", side_effect=RuntimeError("boom")), \
-             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
-             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
-            r_err = daemon.run_poll_cycle(
-                self.state_dir, "ma-co",
-                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 2200,
-            )
-        self.assertTrue(r_err["ok"])
-        self.assertFalse(r_err["model_advice_evaluated"])
-
-        # 场景 7：并发跃升（working_count 0 -> 1）即使刚评估不久也立即触发评估
+        # 场景 6：recommend_console_model 抛异常绝不打断主巡检链路（以并发跃升触发评估）
         st_conc = core.load_state(self.state_dir)
         st_conc["companies"]["ma-co"]["workers"]["w-run"] = {
             "worker_id": "w-run",
@@ -6794,12 +6784,23 @@ class TestProjectConsolePlugin(unittest.TestCase):
             "dispatched_at": fmt(base_dt + timedelta(seconds=2200)),
         }
         core.save_state(self.state_dir, st_conc)
+        with mock.patch.object(core, "recommend_console_model", side_effect=RuntimeError("boom")), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_err = daemon.run_poll_cycle(
+                self.state_dir, "ma-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 2200,
+            )
+        self.assertTrue(r_err["ok"])
+        self.assertFalse(r_err["model_advice_evaluated"])
+
+        # 场景 7：在途员工存在且超过评估间隔（>=90s）时可正常触发周期评估；有新活且已过 900s 冷却允许再次通知
         with mock.patch.object(core, "recommend_console_model", return_value={"auto_eligible": False, "auto_action": "none"}) as m_rec_c, \
              mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
              mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
             r_conc = daemon.run_poll_cycle(
                 self.state_dir, "ma-co",
-                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 2210,
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 2300,
             )
         self.assertTrue(r_conc["model_advice_evaluated"])
         self.assertEqual(r_conc["working_count"], 1)
@@ -6832,6 +6833,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
             r"C:\repo\src\main.py",
             r"C:\repo\handoff_ceo_3.md",
             r"C:\x\project-console\companies\proj-1\handoff_evil.py",
+            r"C:\x\project-console\companies\proj-1\handoffs\evil.py",
             r"C:\x\project-console\companies\proj-1\handoffs\..\..\evil.py",
             r"C:\x\project-console\companies\proj-1\worktrees\w1\src\app.py",
         ):
@@ -6977,6 +6979,10 @@ class TestProjectConsolePlugin(unittest.TestCase):
             "如果还没完成就先继续跑测试",
             "没有看到报错日志，按计划推进",
             "帮我设计一个缓存方案",
+            "这个组件怎么还没动画效果？",
+            "日志里怎么还没输出？",
+            "接口怎么还没给返回值？",
+            "日志里没看到员工报错",
         ]
         for msg in negatives:
             self.assertIsNone(pat.search(msg), msg=f"不应误报正常指令/提问: {msg}")
@@ -7036,6 +7042,226 @@ class TestProjectConsolePlugin(unittest.TestCase):
         w_ovf = core.load_state(self.state_dir)["companies"]["ovf-co"]["workers"]["w-ovf"]
         self.assertEqual(w_ovf["status"], "review")
         self.assertEqual(w_ovf["last_report"]["reported_at"], fallback_iso)
+
+    def test_daemon_model_advice_notified_persisted_only_after_delivery(self) -> None:
+        base_dt = datetime(2026, 6, 2, 12, 0, 0, tzinfo=timezone.utc)
+        base_ts = base_dt.timestamp()
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        state = core.empty_state()
+        state["active_company_id"] = "delay-co"
+        state["companies"]["delay-co"] = {
+            "company_id": "delay-co",
+            "name": "DelayAdviceCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-delay",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "conversation_id": "conv-d1",
+                    "status": "working",
+                    "baseline_step": 0,
+                    "dispatched_at": fmt(base_dt - timedelta(minutes=1)),
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+
+        fake_advice = {
+            "auto_eligible": True,
+            "auto_action": "upgrade",
+            "recommended_model": "neon-high",
+            "recommended_model_label": "Gemini Neon (High)",
+            "auto_reason": "测试延迟送达",
+            "metrics": {"total_turns": 6},
+        }
+
+        # 1) 控制台 BUSY：仅入队 pending_events，绝不提前写入 last_model_advice_notified，且 model_advice_notified=False
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_busy = daemon.run_poll_cycle(
+                self.state_dir, "delay-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts,
+            )
+        self.assertTrue(r_busy["model_advice_evaluated"])
+        self.assertFalse(r_busy["model_advice_notified"])
+        self.assertTrue(r_busy["delivery_deferred"])
+        st_busy = core.load_state(self.state_dir)["companies"]["delay-co"]
+        self.assertNotIn("last_model_advice_notified", st_busy)
+        self.assertEqual(len(st_busy["pending_events"]), 1)
+
+        # 2) 滞留 >= 900s 后首次转 IDLE 但 RPC 发送失败：依然不得落盘冷却、不谎报送达、不重复入队
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch.object(core, "fetch_conversation_state", side_effect=[
+                 {"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}},
+                 {"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}},
+             ]), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": False, "error": "transient"}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_fail = daemon.run_poll_cycle(
+                self.state_dir, "delay-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + 950,
+            )
+        self.assertFalse(r_fail["delivered"])
+        self.assertFalse(r_fail["model_advice_notified"])
+        st_fail = core.load_state(self.state_dir)["companies"]["delay-co"]
+        self.assertNotIn("last_model_advice_notified", st_fail)
+        self.assertEqual(len(st_fail["pending_events"]), 1)
+
+        # 3) 真正送达成功（base_ts + 1000）：此刻才按实际送达时刻写入 last_model_advice_notified
+        deliver_ts = base_ts + 1000
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch.object(core, "fetch_conversation_state", side_effect=[
+                 {"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}},
+                 {"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}},
+             ]), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_send, \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_ok = daemon.run_poll_cycle(
+                self.state_dir, "delay-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=deliver_ts,
+            )
+        self.assertTrue(r_ok["delivered"])
+        self.assertTrue(r_ok["model_advice_notified"])
+        self.assertEqual(m_send.call_count, 1)
+        st_ok = core.load_state(self.state_dir)["companies"]["delay-co"]
+        self.assertEqual(st_ok["pending_events"], [])
+        self.assertEqual(st_ok["last_model_advice_notified"], {
+            "ceo_conversation_id": "ceo-delay",
+            "direction": "upgrade",
+            "total_turns": 6,
+            "notified_at": fmt(base_dt + timedelta(seconds=1000)),
+        })
+
+        # 4) 从实际送达时刻起 900s 内（deliver_ts + 800）稳定冷却去重，不重推
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_RUNNING"}}}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_send2, \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_cool = daemon.run_poll_cycle(
+                self.state_dir, "delay-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=deliver_ts + 800,
+            )
+        self.assertFalse(r_cool["model_advice_notified"])
+        self.assertEqual(m_send2.call_count, 0)
+
+    def test_daemon_idle_no_model_advice_renotify_preserves_graceful_exit(self) -> None:
+        base_dt = datetime(2026, 6, 3, 12, 0, 0, tzinfo=timezone.utc)
+        base_ts = base_dt.timestamp()
+        fmt = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        state = core.empty_state()
+        state["active_company_id"] = "exit-co"
+        state["companies"]["exit-co"] = {
+            "company_id": "exit-co",
+            "name": "GracefulExitCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-exit",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "conversation_id": "conv-e1",
+                    "status": "idle",
+                    "accepted_at": fmt(base_dt - timedelta(minutes=5)),
+                    "dispatched_at": fmt(base_dt - timedelta(minutes=10)),
+                },
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        _write_jsonl(
+            os.path.join(self.brain_root, "ceo-exit", ".system_generated", "logs", "transcript.jsonl"),
+            [{"step_index": 0, "type": "USER_INPUT", "content": "hi", "created_at": fmt(base_dt - timedelta(minutes=10))}],
+        )
+
+        fake_advice = {
+            "auto_eligible": True,
+            "auto_action": "downgrade",
+            "recommended_model": "helium-high",
+            "recommended_model_label": "Gemini Helium (High)",
+            "auto_reason": "持续满足降级",
+            "metrics": {"total_turns": 8},
+        }
+        # 首次巡检允许触发一次并送达
+        with mock.patch.object(core, "recommend_console_model", return_value=fake_advice), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_send, \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            r_first = daemon.run_poll_cycle(
+                self.state_dir, "exit-co",
+                brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts,
+            )
+        self.assertTrue(r_first["model_advice_notified"])
+        self.assertEqual(m_send.call_count, 1)
+
+        # 全员空闲 + 轮次无新增：跨过 900s（+1000s 与 +1900s）绝不重评重推，pending/working/blocked/review 始终为 0，确保 30min 优雅退出
+        for offset in (1000, 1900):
+            with mock.patch.object(core, "recommend_console_model", return_value=fake_advice) as m_rec, \
+                 mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+                 mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_send_later, \
+                 mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+                r_idle = daemon.run_poll_cycle(
+                    self.state_dir, "exit-co",
+                    brain_root=self.brain_root, app_data_dir=self.app_data, now_ts=base_ts + offset,
+                )
+            self.assertFalse(r_idle["model_advice_evaluated"])
+            self.assertFalse(r_idle["model_advice_notified"])
+            self.assertEqual(r_idle["working_count"], 0)
+            self.assertEqual(r_idle["blocked_count"], 0)
+            self.assertEqual(r_idle["pending_count"], 0)
+            self.assertEqual(r_idle["unnotified_review_count"], 0)
+            m_rec.assert_not_called()
+            m_send_later.assert_not_called()
+
+        # 纯函数断言：全员空闲且无新增轮次，即使超过 900s 冷却也绝不放行
+        last_rec = core.load_state(self.state_dir)["companies"]["exit-co"]["last_model_advice_notified"]
+        self.assertFalse(daemon._should_notify_model_advice(
+            last_rec, "ceo-exit", "downgrade", 8, base_ts + 5000, has_active_work=False,
+        ))
+        # 但一旦确实新增了轮次且已过冷却，则允许再次放行
+        self.assertTrue(daemon._should_notify_model_advice(
+            last_rec, "ceo-exit", "downgrade", 9, base_ts + 1000, has_active_work=False,
+        ))
+
+    def test_audit_accept_handles_corrupted_rework_round_value(self) -> None:
+        state = core.empty_state()
+        state["active_company_id"] = "bad-rw"
+        state["companies"]["bad-rw"] = {
+            "company_id": "bad-rw",
+            "name": "BadReworkCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-brw",
+            "workers": {
+                "w1": {
+                    "worker_id": "w1",
+                    "display_role": "研发",
+                    "mode": "readonly",
+                    "conversation_id": "conv-brw",
+                    "status": "review",
+                    "rework_round": "not-a-number",
+                    "baseline_step": 0,
+                },
+            },
+            "write_locks": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, state)
+        with mock.patch.object(core, "run_git_audit", return_value={"worker_touched_changes": []}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}), \
+             mock.patch.object(ctl, "_try_mark_conversation_read", return_value={"ok": True, "skipped": True}):
+            rc = ctl.cmd_audit(Namespace(
+                state_dir="", company_id="bad-rw", worker_id="w1",
+                accept=True, release_lock=False, full_diff=False, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        w1 = core.load_state(self.state_dir)["companies"]["bad-rw"]["workers"]["w1"]
+        self.assertEqual(w1["rework_round"], 0)
+        self.assertNotIn("last_accepted_rework_round", w1)
 
 
 if __name__ == "__main__":

@@ -127,8 +127,9 @@ def _should_notify_model_advice(
     now_ts: float,
     cooldown_seconds: int = MODEL_ADVICE_NOTIFY_COOLDOWN_SECONDS,
     min_new_turns: int = MODEL_ADVICE_RENOTIFY_MIN_NEW_TURNS,
+    has_active_work: bool = False,
 ) -> bool:
-    """判定守护是否应推送切模就绪提醒（同班次+同向冷却期内且轮次无显著新增时严格去重）。"""
+    """判定守护是否应推送切模就绪提醒（防刷屏 + 全员空闲无新活/无新轮次绝不重复轰炸）。"""
     if not ceo_conv_id or direction not in ("upgrade", "downgrade"):
         return False
     if not isinstance(last_notified, dict):
@@ -141,8 +142,12 @@ def _should_notify_model_advice(
         prev_turns = int(last_notified.get("total_turns") or 0)
     except (TypeError, ValueError):
         prev_turns = 0
-    if total_turns - prev_turns >= max(1, int(min_new_turns)):
+    new_turns = total_turns - prev_turns
+    if new_turns >= max(1, int(min_new_turns)):
         return True
+    # 全员空闲且无新活时，若轮次没有任何新增，即使超出 900s 冷却也严禁重推（避免破坏 30 分钟优雅退出）
+    if not has_active_work and new_turns <= 0:
+        return False
     notified_dt = core.parse_iso_datetime(str(last_notified.get("notified_at") or "").strip())
     if notified_dt is None:
         return True
@@ -707,10 +712,10 @@ def run_poll_cycle(
                 "created_at": core.now_iso(),
             })
 
-    # 0-Token 本地切模评估：克制触发 + 严格去重防刷屏；仅推送提醒，严禁守护擅自切模
+    # 0-Token 本地切模评估：克制触发 + 严格去重防刷屏；仅在真实送达成功后落盘冷却，严禁守护擅自切模
     model_advice_evaluated = False
     model_advice_action = "none"
-    model_advice_notified_record: Optional[Dict[str, Any]] = None
+    model_advice_has_active_work = False
     is_company_archived = bool(company.get("archived")) or str(company.get("status") or "").strip().lower() == "archived"
     if ceo_conv_snapshot and not is_company_archived:
         try:
@@ -727,20 +732,15 @@ def run_poll_cycle(
             str(ev.get("type") or "").startswith("WORKER_")
             for ev in new_events_to_add
         )
-        has_non_archived_workers = any(
-            isinstance(w_raw, dict) and str(w_raw.get("status") or "") != "archived"
-            for w_raw in workers_snapshot.values()
-        )
         last_eval_ceo_id = str(company.get("daemon_last_model_eval_ceo_id") or "").strip()
         ceo_switched = bool(last_eval_ceo_id and last_eval_ceo_id != ceo_conv_snapshot)
-        has_activity_trace = bool(
-            has_non_archived_workers
-            or working_count > 0
-            or (ceo_t_path_cached is not None and os.path.isfile(ceo_t_path_cached))
-        )
         concurrency_trigger = working_count >= 3 or (working_count > prev_working_count and working_count > 0)
+        just_became_idle = prev_working_count > 0 and working_count == 0
+        first_eval = last_eval_dt is None
+        model_advice_has_active_work = bool(working_count > 0 or has_worker_events or concurrency_trigger)
+        # 仅当存在干活中的活跃员工时允许纯周期性评估；全员空闲时绝不因历史 transcript 持续周期重评唤醒
         periodic_trigger = bool(
-            has_activity_trace
+            working_count > 0
             and (
                 cycles_since_eval >= MODEL_ADVICE_EVAL_MIN_CYCLES
                 or eval_elapsed is None
@@ -749,7 +749,7 @@ def run_poll_cycle(
             )
         )
         ceo_patch["daemon_last_working_count"] = working_count
-        if ceo_switched or has_worker_events or concurrency_trigger or periodic_trigger:
+        if first_eval or ceo_switched or has_worker_events or concurrency_trigger or just_became_idle or periodic_trigger:
             ceo_patch["daemon_cycles_since_model_eval"] = 0
             ceo_patch["daemon_last_model_eval_at"] = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
             ceo_patch["daemon_last_model_eval_ceo_id"] = ceo_conv_snapshot
@@ -780,6 +780,7 @@ def run_poll_cycle(
                             action,
                             total_turns_val,
                             now_epoch_val,
+                            has_active_work=model_advice_has_active_work,
                         ):
                             target_label = str(
                                 advice.get("recommended_model_label")
@@ -807,12 +808,6 @@ def run_poll_cycle(
                                 "summary": summary_txt,
                                 "created_at": ev_ts,
                             })
-                            model_advice_notified_record = {
-                                "ceo_conversation_id": ceo_conv_snapshot,
-                                "direction": action,
-                                "total_turns": total_turns_val,
-                                "notified_at": ev_ts,
-                            }
             except Exception as exc:
                 _append_log(log_path, f"守护切模评估异常（已忽略不影响主巡检）: {type(exc).__name__}: {exc}")
         else:
@@ -854,7 +849,6 @@ def run_poll_cycle(
             if str(e.get("type") or "") == MODEL_ADVICE_EVENT_TYPE
         }
         added = 0
-        model_advice_enqueued = False
         enqueue_ts = core.now_iso()
         for ev in new_events_to_add:
             if str(ev.get("type") or "") == MODEL_ADVICE_EVENT_TYPE:
@@ -867,10 +861,10 @@ def run_poll_cycle(
                     adv_key[1],
                     int(ev.get("total_turns") or 0),
                     now_epoch_val,
+                    has_active_work=model_advice_has_active_work,
                 ):
                     continue
                 pending_advice_dirs.add(adv_key)
-                model_advice_enqueued = True
             key = _event_dedup_key(ev)
             if key in cur_keys:
                 continue
@@ -878,8 +872,6 @@ def run_poll_cycle(
             ev.setdefault("enqueued_at", enqueue_ts)
             cur_pending.append(ev)
             added += 1
-        if model_advice_enqueued and isinstance(model_advice_notified_record, dict):
-            comp["last_model_advice_notified"] = dict(model_advice_notified_record)
         comp["pending_events"] = cur_pending
         comp["daemon_last_heartbeat_at"] = core.now_iso()
         unnotified_review_count = 0
@@ -899,7 +891,6 @@ def run_poll_cycle(
             "company_name": str(comp.get("name") or cid),
             "unnotified_review_count": unnotified_review_count,
             "activity_counts": core.count_console_activity_workers(comp),
-            "model_advice_enqueued": model_advice_enqueued,
         }
 
     _, merge_res = core.update_state(state_dir, _merge_poll)
@@ -916,6 +907,7 @@ def run_poll_cycle(
 
     # 锁外投递战报（透传双模型配置，失败/缺失则降级纯文本并记告警日志）
     delivered = False
+    model_advice_delivered = False
     delivery_deferred = False
     debounce_deferred = False
     delivery_error = ""
@@ -971,8 +963,14 @@ def run_poll_cycle(
                     delivered = True
                     sent_fps = {_event_fingerprint(e) for e in events_to_send}
                     sent_count = len(events_to_send)
+                    sent_advice_events = [
+                        e for e in events_to_send
+                        if str(e.get("type") or "") == MODEL_ADVICE_EVENT_TYPE
+                    ]
+                    sent_advice_ts = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
+                    model_advice_delivered = bool(sent_advice_events)
 
-                    # 锁内事务 2：按事件指纹精准移除已发条目，保留投递期间并发新增的事件
+                    # 锁内事务 2：按事件指纹精准移除已发条目，保留投递期间并发新增的事件；仅在此刻落盘切模冷却
                     def _prune_sent(st: Dict[str, Any]) -> int:
                         comp = (st.get("companies") or {}).get(cid)
                         if not isinstance(comp, dict):
@@ -980,6 +978,18 @@ def run_poll_cycle(
                         cur_pending = list(comp.get("pending_events") or [])
                         remaining = [e for e in cur_pending if _event_fingerprint(e) not in sent_fps]
                         comp["pending_events"] = remaining
+                        if sent_advice_events:
+                            latest_adv = sent_advice_events[-1]
+                            try:
+                                adv_turns = int(latest_adv.get("total_turns") or 0)
+                            except (TypeError, ValueError):
+                                adv_turns = 0
+                            comp["last_model_advice_notified"] = {
+                                "ceo_conversation_id": str(latest_adv.get("conversation_id") or "").strip(),
+                                "direction": str(latest_adv.get("direction") or "").strip(),
+                                "total_turns": adv_turns,
+                                "notified_at": sent_advice_ts,
+                            }
                         comp["last_digest_sent_at"] = core.now_iso()
                         comp["last_digest_count"] = sent_count
                         comp["daemon_last_heartbeat_at"] = core.now_iso()
@@ -1019,7 +1029,7 @@ def run_poll_cycle(
         "unnotified_review_count": int(merge_res.get("unnotified_review_count", 0)),
         "model_advice_evaluated": model_advice_evaluated,
         "model_advice_action": model_advice_action,
-        "model_advice_notified": bool(merge_res.get("model_advice_enqueued", False)),
+        "model_advice_notified": model_advice_delivered,
     }
 
 
