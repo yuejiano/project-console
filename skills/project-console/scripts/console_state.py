@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -866,12 +867,14 @@ def _parse_optional_float(val: Any) -> Optional[float]:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        return float(val)
+        parsed = float(val)
+        return parsed if math.isfinite(parsed) else None
     raw = str(val).strip()
     if not raw:
         return None
     try:
-        return float(raw)
+        parsed = float(raw)
+        return parsed if math.isfinite(parsed) else None
     except ValueError:
         return None
 

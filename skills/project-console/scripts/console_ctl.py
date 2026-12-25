@@ -1424,10 +1424,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
             eff_health_level = ""
             if events:
                 try:
+                    eff_app_data = core.get_app_data_dir()
+                    audit_profile = core.load_profile(eff_app_data)
                     aud_health = core.analyze_context_health(
                         events,
                         os.path.join(core.get_brain_root(), conv_id) if conv_id else "",
-                        core.get_app_data_dir(),
+                        eff_app_data,
+                        profile=audit_profile,
                     )
                     h_pct = aud_health.get("context_usage_pct")
                     h_tok = aud_health.get("current_tokens") or 0
@@ -3360,24 +3363,53 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
 
     now_str = core.now_iso()
 
-    def _commit_archive(st: Dict[str, Any]) -> None:
+    def _commit_archive(st: Dict[str, Any]) -> Tuple[bool, str, List[Dict[str, str]]]:
         c_obj = (st.get("companies") or {}).get(cid)
         if not isinstance(c_obj, dict):
-            return
-        core.release_worker_locks(c_obj, worker_id)
+            return False, "company_missing", []
         cur_w = (c_obj.get("workers") or {}).get(worker_id)
-        if isinstance(cur_w, dict):
-            cur_w["status"] = "archived"
-            cur_w["archived_at"] = now_str
-            cur_w["archive_reason"] = "manual_force" if force else "manual"
-            if marked_read:
-                cur_w["last_marked_read_at"] = mark_ts
-                if mark_mod:
-                    cur_w["last_marked_read_modified_time"] = mark_mod
-            cur_w["updated_at"] = now_str
+        if not isinstance(cur_w, dict):
+            return False, "worker_missing", []
+        if str(cur_w.get("conversation_id") or "").strip() != conv_id:
+            return False, "conversation_changed", []
+        if not force:
+            post_blockers = core.get_worker_archive_blockers(c_obj, worker_id, cur_w)
+            if post_blockers:
+                return False, "; ".join(b["reason"] for b in post_blockers), post_blockers
+        core.release_worker_locks(c_obj, worker_id)
+        cur_w["status"] = "archived"
+        cur_w["archived_at"] = now_str
+        cur_w["archive_reason"] = "manual_force" if force else "manual"
+        if marked_read:
+            cur_w["last_marked_read_at"] = mark_ts
+            if mark_mod:
+                cur_w["last_marked_read_modified_time"] = mark_mod
+        cur_w["updated_at"] = now_str
         c_obj["updated_at"] = now_str
+        return True, "ok", []
 
-    core.update_state(state_dir, _commit_archive)
+    _, (committed, commit_reason, commit_blockers) = core.update_state(state_dir, _commit_archive)
+    if not committed:
+        if commit_reason == "conversation_changed":
+            err_msg = f"归档员工 `{worker_id}` 已中止：归档期间该员工已切换为新对话，账本保持未归档且未释放写锁。"
+        elif commit_blockers:
+            err_msg = f"归档员工 `{worker_id}` 已中止（状态变化命中门禁）：{commit_reason}。账本保持未归档且未释放写锁。"
+        else:
+            err_msg = f"归档员工 `{worker_id}` 已中止：{commit_reason}。"
+        _print_output(
+            {
+                "ok": False,
+                "worker_id": worker_id,
+                "conflict": True,
+                "reason": commit_reason,
+                "blockers": commit_blockers,
+                "archived_conversation": archived_conv,
+                "error": err_msg,
+            },
+            args.json,
+            [err_msg],
+        )
+        return 1
     core.sync_console_activity_badge(state_dir, cid)
 
     arch_msg = f"员工 `{worker_id}` 已归档并释放相关写锁" + ("，并已自动标为已读。" if marked_read else "。")

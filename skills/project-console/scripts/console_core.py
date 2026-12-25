@@ -8,6 +8,7 @@
 - console_analytics.py：Transcript 解析、上下文健康度评估、看门狗诊断、本地校准与自迭代体检。
 """
 
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from console_state import (  # noqa: F401
@@ -384,6 +385,7 @@ def execute_auto_archive_candidates(
     mark_read: bool = True,
     now_ts: Optional[float] = None,
     fresh_window_seconds: Optional[float] = None,
+    future_skew_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """安全执行一批候选员工归档（单一真相源，供 CLI/交班/验收/守护共享）。
 
@@ -457,6 +459,7 @@ def execute_auto_archive_candidates(
             cur_w,
             now_ts=now_ts,
             fresh_window_seconds=fresh_window_seconds,
+            future_skew_seconds=future_skew_seconds,
         )
         if pre_blockers:
             skipped.append({
@@ -524,6 +527,16 @@ def execute_auto_archive_candidates(
                 return False, "conversation_changed"
             if str(w_obj.get("status") or "").strip() != "idle":
                 return False, f"status_changed:{w_obj.get('status')}"
+            post_blockers = get_worker_archive_blockers(
+                c_obj,
+                _wid,
+                w_obj,
+                now_ts=now_ts,
+                fresh_window_seconds=fresh_window_seconds,
+                future_skew_seconds=future_skew_seconds,
+            )
+            if post_blockers:
+                return False, "; ".join(b["reason"] for b in post_blockers)
             w_obj["status"] = "archived"
             w_obj["archived_at"] = _ts
             w_obj["archive_reason"] = _reason
@@ -583,6 +596,7 @@ def auto_archive_company_workers(
     dry_run: bool = False,
     now_ts: Optional[float] = None,
     fresh_window_seconds: Optional[float] = None,
+    future_skew_seconds: Optional[float] = None,
     summaries: Optional[Dict[str, Any]] = None,
     read_missing_context_pct: bool = True,
     brain_root: Optional[str] = None,
@@ -642,6 +656,7 @@ def auto_archive_company_workers(
         context_usage_pct_by_wid=pct_map or None,
         now_ts=now_ts,
         fresh_window_seconds=fresh_window_seconds,
+        future_skew_seconds=future_skew_seconds,
     )
     res = execute_auto_archive_candidates(
         state_dir,
@@ -652,6 +667,7 @@ def auto_archive_company_workers(
         mark_read=mark_read,
         now_ts=now_ts,
         fresh_window_seconds=fresh_window_seconds,
+        future_skew_seconds=future_skew_seconds,
     )
     combined_skipped = [*plan["skipped"], *res["skipped"]]
     res["skipped"] = combined_skipped
