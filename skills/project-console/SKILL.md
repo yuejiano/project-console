@@ -46,25 +46,19 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 - 如首次使用发现看板提示“未校准”，可按需运行一次 `calibrate`（纯本地只读，匿名统计落盘 `<app_data_dir>/project-console-profile.json`）。
 
 ### 精确命令参数速查（直接套用，勿反复 `--help` 消耗步数）
-> 全局参数 `[--company-id <id>] [--state-dir <目录>] [--json]` 放在子命令**之前或之后**均可；显式传入不存在的 `--company-id` 会直接报错，不再静默回退到其他项目。
+> 全局参数 `[--company-id <id>] [--state-dir <目录>] [--json]` 放在子命令**之前或之后**均可；显式传入不存在的 `--company-id` 会直接报错，不再静默回退。
+> 低频维护命令（`calibrate`、`evolve`、`cleanup-worktree`、`cleanup-handoffs`、`clear-unread`、`archive-worker`、`watch-status`、`watch-stop`、`watch-start`、`model-advice` 及 `console_daemon.py` 细参）见 `<skill_dir>/references/cli-reference.md`（按需读取）。
 
-- `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（`--name` 省略时默认取左侧工作区根目录名；加 `--pin` 自动置顶并命名为统一标准格式 `[项目控制台] 项目名 #N`；中文项目名会自动结合工作区路径生成稳定唯一短哈希 ID，如 `proj-xxxxxx`）
-- `board [--include-archived] [--json]`（仅在达到自动切模门控时提示 `自动切模就绪=<upgrade/downgrade>`，未达标/冷却期静默；全员空闲且占用 `>=45%` 时提示里程碑清爽交班）
-- `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（员工模型优先级：显式 `--model`/`--worker-model` > 本地 `project-console-profile.json` 的 `default_worker_model` > 默认 `Gemini Helium (High)` 单模型直跑；控制台大脑模型始终由用户自选并保留；传 `--model inherit` 或 `--model-from-ceo` 才继承控制台模型）
-- `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派默认延续员工自身模型或默认 `Gemini Helium (High)`，绝不拉回控制台大脑模型；`--rework` 达到 3 轮上限会硬拦截，除非显式加 `--force`）
-- `check [--worker-id <id> | --all] [--full-reply] [--max-chars <N>] [--json]`（默认优先展示主动回报摘要 + 最新回复末尾 `1,200` 字并附日志路径；`--full-reply` 上限为 `4,000` 字，确需更多再显式传 `--max-chars`）
-- `audit --worker-id <id> [--accept] [--release-lock] [--full-diff] [--json]`（默认仅对本员工触碰文件算 `diff_stat` 并折叠工作区其他脏文件前 5 个；加 `--full-diff` 才展开全仓；`--accept` 对空闲非阻塞员工自动消未读小蓝点，守护也会静默补消尾句）
-- `clear-unread [--worker-id <id> | --all] [--json]`（批量清理已验收/已归档且空闲员工的历史遗留未读小蓝点，跳过运行中与阻塞员工）
-- `cleanup-handoffs [--all-companies] [--dry-run] [--json]`（跳过当前活跃控制台，批量补归档历史已交班且未归档的旧控制台并消蓝点）
-- `model-advice [--all-companies] [--dismiss] [--json]`（近 6 轮滑动窗口 + 非对称防横跳冷却与 ROI 稳赚门控，默认全自动开启 `auto_model_switch=True`；升级止损可打破冷却期）
-- `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--allow-custom-title] [--json]`（自检 `auto_eligible`：达标自动合成精简摘要并调用 `handoff-ceo --model recommended` 置顶切模，默认硬锁统一标题 `[项目控制台] 项目名 #N`，未加 `--allow-custom-title` 的自定义 `--title` 会被自动忽略；未达标 0 副作用静默返回）
-- `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（默认延续老员工模型或 `Gemini Helium (High)`，仅显式 `--model inherit` 才继承控制台）
-- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认硬锁统一对齐标题 `[项目控制台] 项目名 #N`，自动忽略未加 `--allow-custom-title` 的自定义 `--title`；默认 100% 保留控制台大脑当前模型与双模型/单模型态，自动取消置顶、改名为 `[已交班] 项目名 #N`、归档旧窗并消蓝点；传 `--no-archive-old` 可跳过归档）
-- `cleanup-worktree --worker-id <id> [--force] [--delete-branch]`
-- `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（自动按会话 ID / 唯一员工 ID 防串台精准路由）
-- `calibrate [--max-conversations 100]`（重新校准时保留自定义 `default_worker_model` 与 `stateful_tools`） | `evolve [--all] [--max-conversations 30] [--mark-reviewed]`（顺带输出各控制台模型配比建议）
-- `watch-status` | `watch-stop`（校验命令行含 `console_daemon.py` 防误杀复用 PID） | `watch-start [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5] [--debounce-seconds 45]`
-- `console_daemon.py --company-id <id> [--state-dir <目录>] [--interval 15] [--idle-exit-minutes 30] [--stall-minutes 5] [--debounce-seconds 45] [--once]`（普通完工多路并行时默认合并冷却 45s，阻塞/启动报错/未唤醒/高水位 0 延迟直投；设为 0 可关闭合并）
+- `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（默认项目名取工作区根名；`--pin` 置顶并命名为 `[项目控制台] 项目名 #N`）
+- `board [--include-idle] [--include-archived] [--json]`（首行已含守护存活态；默认将已验收正常 `idle` 员工折叠为 1 行并标 `[可复用]`，加 `--include-idle` 展开；达门控时提示 `自动切模就绪=<upgrade/downgrade>`）
+- `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（默认 `Gemini Helium (High)`，若账号动态列表未命中则自动安全降级为 `inherit`；传 `--model inherit` 显式继承控制台）
+- `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派延续员工模型；`--rework` 上限 3 轮）
+- `check [--worker-id <id> | --all] [--include-idle] [--full-reply] [--max-chars <N>] [--json]`（`--all` 文本模式默认将已验收正常 `idle` 员工折叠为末尾 1 行摘要；单 `--worker-id` 或 `--include-idle` 全展开；回复默认末尾 `1,200` 字）
+- `audit --worker-id <id> [--accept] [--release-lock] [--full-diff] [--json]`（只读白名单放行任务摘要/临时目录，红线写入仍高危拦截；`--accept` 自动消空闲蓝点）
+- `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（员工高水位透明接力）
+- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认硬锁 `[项目控制台] 项目名 #N`，旧窗改名 `[已交班] 项目名 #N` 取消置顶归档并消蓝点）
+- `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--allow-custom-title] [--json]`（自检 `auto_eligible`：达标自动置顶切模，未达标 0 副作用静默返回）
+- `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（推荐 UTF-8 `--summary-file` 防引号裂解）
 
 ### Step 2：自主拆角色并派单
 - 新招员工：
@@ -87,10 +81,11 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 > 派单完毕后，**严禁调用 `<120s` 的 `schedule` 定时自唤醒空转轮询等待员工**！直接用 1~2 句人话告知老板已安排几路人马、后台正在静默盯着，然后结束本轮等待守护进程推送 `【项目控制台战报】` 自动唤醒你。
 
 ### 省额操作守则（零降体验，杜绝白烧额度）
-- **禁止无脑 `check --full-reply` 与反复全量 `read_file output.txt`**：先看 `check` 默认的主动回报摘要 + 末尾 `1,200` 字及精简 `audit`；仅当确有异常需要查证时，按附带的 `transcript` 路径切片精读或显式传 `--max-chars`。
-- **同领域连续小任务优先复用员工**：存在空闲且上下文水位 `< 25%` 的同角色员工时，优先用 `dispatch` 续派（跳过新会话冷启动与重复读盘）；`25%~40%` 仅在强依赖同一大文件上下文或活跃外部活状态时复用；`>= 40%` 非活状态直接新开更省更快。
-- **里程碑清爽交班**：大阶段全员收口且控制台占用 `>= 45%` 时，温和提醒老板可考虑置顶交班，把控制台窗口长期保持在轻量高速区间。
-- **全自动无脑切模铁律（免甩选择题给老板）**：严禁把“要不要换高阶/低阶模型、值不值换”的 2 选 1 选择题或判断口诀甩给老板。`board` / `model-advice` 已内置 ROI 稳赚门控（黄金清包袱点水位 `>=35%` 或长期平稳 10 轮/常规 `>=80%`，且全员空闲无写锁）与非对称防横跳冷却（升快降慢：刚升模保护期内严禁降级，低阶遇硬升级信号可打破冷却立升）。只要判定 `自动切模就绪`，本轮验收/汇报完成后**直接自动执行 `auto-switch` 或 `handoff-ceo --model recommended`**（自动置顶新窗并消掉旧窗蓝点），然后只用**一句话大白话**通知老板：“任务已收口（或变复杂），已自动帮您换到更省额/更高配的新窗口并置顶，点过去直接继续即可，不用操心。”仅当老板主动说“以后别自动切模型”时，才在本地 `project-console-profile.json` 将 `auto_model_switch` 设为 `false` 兜底（手动拒切仍可用 `model-advice --dismiss` 冷却 6 轮）。
+- **勿重复查守护**：`board` 首行已内置守护存活态，**勿在跑完 `board` 后重复调用 `watch-status`**。
+- **优先复用低水位空闲员工**：派新活前优先复用 `board` 标注 `[可复用]`（水位 `< 25%`）的同角色空闲员工，省去冷启动开销；`25%~40%` 仅在强依赖大文件/外部活状态时复用；`>= 40%` 直接新开。
+- **禁止无脑 `check --full-reply` 与全量 `read_file`**：先看 `check` 默认摘要 + 末尾 `1,200` 字及精简 `audit`，确有异常再切片精读。
+- **里程碑清爽交班**：大阶段全员收口且控制台占用 `>= 45%` 时，温和提醒老板可考虑置顶交班。
+- **全自动无脑切模铁律**：严禁把“要不要换模型”的选择题甩给老板。`board` / `model-advice` 已内置 ROI 稳赚门控与防横跳冷却；只要判定 `自动切模就绪`，直接执行 `auto-switch` 或 `handoff-ceo --model recommended` 并一句话大白话告知。如需关闭可在 `project-console-profile.json` 设 `"auto_model_switch": false`（手动拒切用 `model-advice --dismiss` 冷却 6 轮）。
 
 ### Step 3：收到战报后验收与处置
 - **完工待验**：先跑 `check --all`（或 `check --worker-id <id>`）与 `audit --worker-id <id>`：

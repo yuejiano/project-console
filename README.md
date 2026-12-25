@@ -146,6 +146,7 @@ rm -rf "$PLUGIN_DIR"
 
 ### 模型定制
 - 员工默认使用 `Gemini Helium (High)` 单模型直跑（优先级：显式 `--model` / `--worker-model` > 本地 `project-console-profile.json` 中的 `default_worker_model` > 默认 `Gemini Helium (High)`；传 `--model inherit` 或 `--model-from-ceo` 可继承控制台模型）。
+- **开源账号零门槛安全降级**：当动态 `GetCascadeModelConfigData` 返回非空列表但不包含默认员工模型时，会自动安全降级为 `inherit`（跟随当前控制台/宿主默认模型，不再回退死枚举），并温和提示可在 `~/.gemini/antigravity/project-console-profile.json` 中自定义 `default_worker_model`；离线或列表为空时保留静态兜底兼容。
 - 若你的账号可用模型名称不同，可在 `~/.gemini/antigravity/project-console-profile.json` 中自定义：
   ```json
   {
@@ -179,6 +180,7 @@ project-console/
 │   └── project-console/
 │       ├── SKILL.md                       # 核心工作流 SOP 与六大铁律
 │       ├── references/
+│       │   ├── cli-reference.md           # 低频维护/守护/校准 CLI 参考手册
 │       │   └── templates.md               # 黑话转译表、工单/交班/战报模板
 │       └── scripts/
 │           ├── console_core.py            # 向后兼容门面（导出全部公共符号）
@@ -203,12 +205,12 @@ project-console/
 | 分类 | 子命令 | 核心参数与用途 |
 | :--- | :--- | :--- |
 | 建台与看板 | `init` | `[--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]` 初始化并绑定当前对话为项目控制台，默认项目名取工作区根目录名，`--pin` 自动置顶并命名为 `[项目控制台] 项目名 #N` |
-| 建台与看板 | `board` | `[--include-archived]` 查看全局看板（控制台 + 守护 + 写锁 + 员工健康度 + 活状态 + 自动切模/里程碑提醒） |
+| 建台与看板 | `board` | `[--include-idle] [--include-archived]` 查看全局看板（默认将已验收正常空闲员工折叠为 1 行并标注 `[可复用]`，加 `--include-idle` 展开） |
 | 员工调度 | `hire` | `--worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly\|write-shared\|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> \| --prompt-file <文件>) [--model <模型\|inherit>] [--model-from-ceo] [--replace]` 招聘并创建新员工对话 |
 | 员工调度 | `dispatch` | `--worker-id <id> [--task-title <标题>] (--prompt <文本> \| --prompt-file <文件>) [--model <模型\|inherit>] [--rework] [--force]` 向已有员工续派任务或打回返工（`--rework` 上限 3 轮） |
 | 员工调度 | `report-done` | `[--company-id <cid>] --worker-id <wid> [--status done\|blocked] (--summary <文本> \| --summary-file <文件>)` 供员工主动回报完工或阻塞（推荐使用 UTF-8 `--summary-file`） |
-| 检查与审计 | `check` | `[--worker-id <id> \| --all] [--full-reply] [--max-chars <N>]` 查看单个或全部非归档员工摘要、最新回复与健康度 |
-| 检查与审计 | `audit` | `--worker-id <id> [--accept] [--release-lock] [--full-diff]` 对员工工作区做脏区隔离 Git 验收审计与只读写命令风险扫描 |
+| 检查与审计 | `check` | `[--worker-id <id> \| --all] [--include-idle] [--full-reply] [--max-chars <N>]` 查看员工详情（`--all` 文本模式默认折叠已验收正常空闲员工为 1 行摘要，单员工或 `--include-idle` 全展开） |
+| 检查与审计 | `audit` | `--worker-id <id> [--accept] [--release-lock] [--full-diff]` 脏区隔离 Git 验收审计与只读误报降噪风险扫描（白名单放行任务摘要/临时目录，红线写入仍高危拦截） |
 | 检查与审计 | `clear-unread` | `[--worker-id <id> \| --all]` 批量清理已验收/已归档且空闲员工的遗留未读小蓝点 |
 | 轮岗与交班 | `rotate-worker` | `--worker-id <id> [--task-title <标题>] (--handoff <文本> \| --handoff-file <文件>) [--model <模型\|inherit>] [--no-archive-old]` 员工高水位透明轮岗接力 |
 | 轮岗与交班 | `handoff-ceo` | `(--summary <文本> \| --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <模型\|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]` 控制台自动置顶交班（默认硬锁 `[项目控制台] 项目名 #N` 并自动忽略未加 `--allow-custom-title` 的自定义 `--title`，旧窗改名 `[已交班] 项目名 #N` 并归档） |

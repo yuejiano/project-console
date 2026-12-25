@@ -4,20 +4,64 @@
 import os
 import re
 import subprocess
+import tempfile
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from console_state import parse_tool_args, truncate_text
+
+
+_READONLY_FORBIDDEN_BASENAMES = frozenset({"state.json", "constraints.md", ".state.lock"})
+_BRAIN_REPORT_BASENAME_RE = re.compile(r"^(?:report|summary)(?:[-_a-z0-9.]*)?\.(?:txt|md)$", re.IGNORECASE)
+_TEMP_ROOT_ENV_RE = re.compile(
+    r"^(?:\$\{?env:(?:temp|tmp)\}?|%(?:temp|tmp)%|\$\{?tmpdir\}?)[\\/]?$",
+    re.IGNORECASE,
+)
+_TEMP_SUBPATH_ENV_RE = re.compile(
+    r"^(?:\$\{?env:(?:temp|tmp)\}?|%(?:temp|tmp)%|\$\{?tmpdir\}?)[\\/][^\\/;,\|`$()+<>\r\n]+(?:[\\/][^\\/;,\|`$()+<>\r\n]+)*$",
+    re.IGNORECASE,
+)
+_TEMP_POSIX_ROOT_RE = re.compile(r"^(?:/private)?/tmp/?$")
+_TEMP_POSIX_SUBPATH_RE = re.compile(
+    r"^(?:/private)?/tmp/[^/;\s,\|`$()+<>\r\n]+(?:/[^/;\s,\|`$()+<>\r\n]+)*$"
+)
+_TEMP_DOTNET_GETTEMP_ROOT_RE = re.compile(
+    r"^\[(?:system\.)?io\.path\]::gettemppath\(\)$",
+    re.IGNORECASE,
+)
+_PS_VAR_ASSIGN_RE = re.compile(r"^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$")
+_POSIX_VAR_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+?)\s*$")
+_PS_WRITE_CMDLET_CORE = (
+    r"(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content)"
+)
+_PS_WRITE_CMDLET_RE = re.compile(
+    rf"(?:[A-Za-z0-9_.]+\\)?({_PS_WRITE_CMDLET_CORE})\b",
+    re.IGNORECASE,
+)
+_PS_WRITE_CMDLET_FULL_RE = re.compile(
+    rf"^(?:[A-Za-z0-9_.]+\\)?({_PS_WRITE_CMDLET_CORE})$",
+    re.IGNORECASE,
+)
+_POSIX_WRITE_CMD_RE = re.compile(
+    r"^(?:sudo\s+)?(rm|mv|cp|mkdir|rmdir|touch|chmod|chown|truncate|tee)\b",
+    re.IGNORECASE,
+)
+_POSIX_INPLACE_EDIT_RE = re.compile(r"\b(?:sed|perl)\s+-i\b", re.IGNORECASE)
+_RENAME_BAD_CHARS_RE = re.compile(r"[\\/:$;,|()`+<>\r\n]")
+_VALUE_UNSAFE_RE = re.compile(r"\$\(|`|;|\||\r|\n")
+_PLUGIN_ROOT_DIR = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
 
 
 READONLY_SHELL_WRITE_PATTERNS: Tuple[Tuple[str, str], ...] = (
     (
         "shell_redirect_write",
-        r"(?:^|[^0-9&<>=!-])>>?(?![=>])\s*(?!/dev/null\b|\$null\b|NUL\b|&\d)[^\s;|&'\"<>]+",
+        r"(?:^|[^\s<>=!&*-]|\d+|&|\*)>>?(?![=>])\s*(?!/dev/null(?:\s|$|[;|&])|\$null(?:\s|$|[;|&])|NUL(?:\s|$|[;|&])|&\d+(?:\s|$|[;|&]))(?:\"[^\"]*\"|'[^']*'|[^\s;|&<>]+)",
     ),
     (
         "powershell_file_write",
-        r"\b(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content)\b",
+        rf"(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_.]+\\)?{_PS_WRITE_CMDLET_CORE}\b",
     ),
     (
         "posix_file_write",
@@ -30,23 +74,141 @@ READONLY_SHELL_WRITE_PATTERNS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+def _norm_real_abs(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.normpath(os.path.abspath(path))))
+
+
+def _is_subpath(child_real: str, parent_real: str) -> bool:
+    if not child_real or not parent_real:
+        return False
+    try:
+        common = os.path.commonpath([child_real, parent_real])
+    except ValueError:
+        return False
+    return common == parent_real and child_real != parent_real
+
+
+def _collect_temp_roots() -> List[str]:
+    candidates: List[str] = [tempfile.gettempdir()]
+    for env_key in ("TMP", "TEMP", "TMPDIR"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            candidates.append(val)
+    if os.name != "nt":
+        candidates.extend(["/tmp", "/private/tmp"])
+    roots: List[str] = []
+    seen: Set[str] = set()
+    for c in candidates:
+        if not c:
+            continue
+        try:
+            real = _norm_real_abs(c)
+        except OSError:
+            continue
+        if real not in seen:
+            seen.add(real)
+            roots.append(real)
+    return roots
+
+
+def is_readonly_safe_report_path(
+    file_path: str,
+    state_dir: str = "",
+    company_id: str = "",
+    brain_root: str = "",
+    conv_id: str = "",
+    workspace_dir: str = "",
+    work_dir: str = "",
+) -> bool:
+    """判断只读员工触碰的路径是否属于允许的安全回报/临时摘要路径。
+
+    仅放行：
+    1) state_dir/companies/<company_id>/tasks/ 与 tickets/ 下的文件；
+    2) brain_root/<conv_id>/ 下非 .system_generated 的 report*/summary*(.txt|.md)；
+    3) 系统临时目录（%TEMP%/TMP/TMPDIR/tempfile.gettempdir()//tmp）下的临时文件。
+
+    严格拒绝 state.json / constraints.md / .state.lock、worktrees/、插件源码目录与业务工作区文件。
+    """
+    raw = str(file_path or "").strip().strip('"').strip("'")
+    if not raw or not os.path.isabs(raw):
+        return False
+
+    try:
+        real_p = _norm_real_abs(raw)
+    except OSError:
+        return False
+
+    base_name = os.path.basename(real_p).lower()
+    if base_name in _READONLY_FORBIDDEN_BASENAMES:
+        return False
+
+    # 1) 插件生产源码目录（及当前脚本所在仓根）一律严禁
+    try:
+        plugin_real = _norm_real_abs(_PLUGIN_ROOT_DIR)
+        if real_p == plugin_real or _is_subpath(real_p, plugin_real):
+            return False
+    except OSError:
+        pass
+
+    # 2) 业务工作区/员工工作目录一律严禁（优先于 state_dir 与 %TEMP% 放行判断）
+    for denied in (work_dir, workspace_dir):
+        if denied:
+            denied_real = _norm_real_abs(denied)
+            if real_p == denied_real or _is_subpath(real_p, denied_real):
+                return False
+
+    # 3) 项目状态目录下仅放行当前项目的 tasks/ 与 tickets/，严禁 worktrees/ 及其他任何状态文件
+    if state_dir:
+        state_real = _norm_real_abs(state_dir)
+        if real_p == state_real or _is_subpath(real_p, state_real):
+            cid = str(company_id or "").strip()
+            if not cid or os.sep in cid or "/" in cid or ".." in cid:
+                return False
+            comp_real = os.path.join(state_real, "companies", os.path.normcase(cid))
+            tasks_real = _norm_real_abs(os.path.join(comp_real, "tasks"))
+            tickets_real = _norm_real_abs(os.path.join(comp_real, "tickets"))
+            return _is_subpath(real_p, tasks_real) or _is_subpath(real_p, tickets_real)
+
+    # 4) 宿主会话产物目录下仅放行本会话非 .system_generated 的 report*/summary*(.txt|.md)
+    if brain_root:
+        brain_real = _norm_real_abs(brain_root)
+        if real_p == brain_real or _is_subpath(real_p, brain_real):
+            cid_conv = str(conv_id or "").strip()
+            if not cid_conv or os.sep in cid_conv or "/" in cid_conv or ".." in cid_conv:
+                return False
+            conv_real = _norm_real_abs(os.path.join(brain_real, cid_conv))
+            if not _is_subpath(real_p, conv_real):
+                return False
+            rel_parts = os.path.relpath(real_p, conv_real).replace("\\", "/").split("/")
+            if any(part.lower() == ".system_generated" for part in rel_parts):
+                return False
+            return bool(_BRAIN_REPORT_BASENAME_RE.match(os.path.basename(real_p)))
+
+    # 5) 系统临时目录（已排除上述全部敏感根目录与禁止文件名）
+    for tmp_root in _collect_temp_roots():
+        if _is_subpath(real_p, tmp_root):
+            return True
+
+    return False
+
+
 def _strip_inline_code_payloads(cmd: str) -> str:
     """剥离 here-string、heredoc 及 python -c 内联代码正文，防止 >= / -> 等符号误判为 shell 重定向写。"""
     if not cmd:
         return ""
-    # 1) PowerShell here-string: @' ... '@ 或 @" ... "@（保留管道后面的真实 shell 命令）
-    cleaned = re.sub(r"@'[\s\S]*?'@", " <HERE_STRING> ", cmd)
-    cleaned = re.sub(r'@"[\s\S]*?"@', " <HERE_STRING> ", cleaned)
-    # 2) POSIX heredoc 正文（保留命令头部如 cat > out.txt）
+    # 1) PowerShell here-string: @' ... '@ 或 @" ... "@（保留管道后面的真实 shell 命令；占位符不含 < > 防误触发重定向）
+    cleaned = re.sub(r"@'[\s\S]*?'@", " __HERE_STRING__ ", cmd)
+    cleaned = re.sub(r'@"[\s\S]*?"@', " __HERE_STRING__ ", cleaned)
+    # 2) POSIX heredoc 正文（完整保留命令头部，如 cat > out.txt 或 cat <<'EOF' | tee out.txt）
     cleaned = re.sub(
-        r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[^\r\n]*\r?\n[\s\S]*?\r?\n\s*\2(?:\r?\n|$)",
-        " <HEREDOC>\n",
+        r"(<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2[^\r\n]*)\r?\n[\s\S]*?\r?\n\s*\3[ \t]*(?:\r?\n|$)",
+        r"\1\n",
         cleaned,
     )
     # 3) python/python3 -c "..." 或 '...' 内联代码正文（保留命令前后的真实 shell 重定向）
     cleaned = re.sub(
         r'(\b(?:python3?|py)(?:\.exe)?(?:\s+-[A-Za-z]+)*\s+-c\s+)(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')',
-        r'\1"<PY_INLINE>"',
+        r'\1"__PY_INLINE__"',
         cleaned,
         flags=re.IGNORECASE,
     )
@@ -221,11 +383,679 @@ def run_git_audit(
     }
 
 
+def _split_shell_quote_aware(text: str, split_pipes: bool = False) -> List[str]:
+    """按语句分隔符（; / && / || / 换行，及可选 |）做引号与括号感知切分。"""
+    parts: List[str] = []
+    buf: List[str] = []
+    quote = ""
+    paren_depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if quote == "'" and ch == "'":
+                # PowerShell 单引号内 '' 为转义
+                if i + 1 < n and text[i + 1] == "'":
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                quote = ""
+            elif quote == '"':
+                if ch == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+            i += 1
+            continue
+
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+
+        if paren_depth == 0:
+            if ch in (";", "\r", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 1
+                continue
+            if i + 1 < n and text[i : i + 2] in ("&&", "||"):
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 2
+                continue
+            if split_pipes and ch == "|":
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _tokenize_shell_args(text: str) -> List[str]:
+    """引号与括号感知的参数切分（用于 PowerShell/POSIX 临时路径检查）。"""
+    tokens: List[str] = []
+    buf: List[str] = []
+    quote = ""
+    paren_depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if quote == "'" and ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                quote = ""
+            elif quote == '"':
+                if ch == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch.isspace() and paren_depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _strip_outer_wrappers(expr: str) -> str:
+    s = str(expr or "").strip()
+    changed = True
+    while changed and len(s) >= 2:
+        changed = False
+        if s[0] == "(" and s[-1] == ")":
+            depth = 0
+            balanced = True
+            for idx, ch in enumerate(s):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and idx < len(s) - 1:
+                        balanced = False
+                        break
+            if balanced and depth == 0:
+                s = s[1:-1].strip()
+                changed = True
+                continue
+        if (s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'"):
+            s = s[1:-1].strip()
+            changed = True
+    return s
+
+
+def _has_parent_traversal(expr: str) -> bool:
+    """剥离引号与常见运算符/空白后严格拦截任何 `..` 路径穿越。"""
+    cleaned = re.sub(r"[\"'`+;,()|\s]+", "", str(expr or ""))
+    return ".." in cleaned
+
+
+def _strip_single_outer_pair(expr: str) -> str:
+    s = str(expr or "").strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1].strip()
+    return s
+
+
+def _is_temp_root_expr(expr: str, temp_root_vars: Set[str]) -> bool:
+    """匹配明确的系统临时根目录表达式（仅用于 Join-Path base，绝不直接作为写/删目标）。"""
+    s = _strip_outer_wrappers(expr)
+    if not s or _has_parent_traversal(s):
+        return False
+    if any(ch in s for ch in (";", "|", ",", "`", "+", "<", ">", "\r", "\n")):
+        return False
+    if "$(" in s:
+        return False
+    if _TEMP_DOTNET_GETTEMP_ROOT_RE.fullmatch(s):
+        return True
+    if _TEMP_ROOT_ENV_RE.fullmatch(s) or _TEMP_POSIX_ROOT_RE.fullmatch(s):
+        return True
+    m_var = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?", s)
+    if m_var and m_var.group(1).lower() in temp_root_vars:
+        return True
+    return False
+
+
+def _is_safe_temp_subpath_expr(
+    expr: str,
+    temp_root_vars: Set[str],
+    temp_subpath_vars: Set[str],
+    allow_mktemp: bool = False,
+) -> bool:
+    """严格判定表达式是否为临时目录下的安全**子路径**（fail-closed：任何可疑字符/复合表达式一律 False）。"""
+    raw = str(expr or "").strip()
+    if not raw or "," in raw or _has_parent_traversal(raw):
+        return False
+    s = _strip_outer_wrappers(raw)
+    if not s or "," in s or _has_parent_traversal(s):
+        return False
+
+    # mktemp 结果仅允许在变量赋值 RHS 识别为新建临时子路径
+    if allow_mktemp and re.fullmatch(r"\$\(\s*mktemp(?:\s+-[a-zA-Z0-9]+|\s+['\"]?[A-Za-z0-9_./-]+['\"]?)*\s*\)", s, flags=re.IGNORECASE):
+        return True
+
+    if any(ch in s for ch in (";", "|", "`", "+", "<", ">", "\r", "\n")):
+        return False
+    if "$(" in s:
+        return False
+
+    # PowerShell Join-Path <root-or-subpath> <safe-child>
+    if re.match(r"^join-path\b", s, flags=re.IGNORECASE):
+        jp_tokens = _tokenize_shell_args(s)
+        pos_args: List[str] = []
+        idx = 1
+        base_arg = ""
+        child_arg = ""
+        while idx < len(jp_tokens):
+            tok = jp_tokens[idx]
+            tl = tok.lower()
+            if tl == "-path" and idx + 1 < len(jp_tokens):
+                base_arg = jp_tokens[idx + 1]
+                idx += 2
+                continue
+            if tl == "-childpath" and idx + 1 < len(jp_tokens):
+                child_arg = jp_tokens[idx + 1]
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                return False
+            pos_args.append(tok)
+            idx += 1
+        if not base_arg and pos_args:
+            base_arg = pos_args[0]
+            pos_args = pos_args[1:]
+        if not child_arg and pos_args:
+            child_arg = pos_args[0]
+            pos_args = pos_args[1:]
+        if pos_args or not base_arg or not child_arg:
+            return False
+        base_ok = _is_temp_root_expr(base_arg, temp_root_vars) or _is_safe_temp_subpath_expr(
+            base_arg, temp_root_vars, temp_subpath_vars, allow_mktemp=False
+        )
+        if not base_ok:
+            return False
+        c_clean = _strip_single_outer_pair(child_arg)
+        if not c_clean or _has_parent_traversal(c_clean):
+            return False
+        if _RENAME_BAD_CHARS_RE.search(c_clean):
+            return False
+        return True
+
+    # 拒绝其他任何含括号的表达式（如 GetTempPath() 裸根或子表达式）
+    if "(" in s or ")" in s:
+        return False
+
+    # 环境变量临时子路径 ($env:TEMP\sub / %TEMP%\sub / $TMPDIR/sub) 或 POSIX /tmp/sub（严禁裸根目录）
+    if _TEMP_SUBPATH_ENV_RE.fullmatch(s) or _TEMP_POSIX_SUBPATH_RE.fullmatch(s):
+        return True
+
+    # 同一命令中已确认指向临时子路径的变量 ($tmp / $tmp\foo / ${tmp}/foo)
+    m_var = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(?:[\\/][^\\/;,\|`$()+<>\r\n]+(?:[\\/][^\\/;,\|`$()+<>\r\n]+)*)?", s)
+    if m_var and m_var.group(1).lower() in temp_subpath_vars:
+        return True
+
+    return False
+
+
+def _update_temp_vars_from_assignment(
+    stmt: str,
+    temp_root_vars: Set[str],
+    temp_subpath_vars: Set[str],
+) -> None:
+    m_ps = _PS_VAR_ASSIGN_RE.match(stmt)
+    if m_ps:
+        var_name = m_ps.group(1).lower()
+        rhs = m_ps.group(2).strip()
+        temp_root_vars.discard(var_name)
+        temp_subpath_vars.discard(var_name)
+        if _is_safe_temp_subpath_expr(rhs, temp_root_vars, temp_subpath_vars, allow_mktemp=False):
+            temp_subpath_vars.add(var_name)
+        elif _is_temp_root_expr(rhs, temp_root_vars):
+            temp_root_vars.add(var_name)
+        return
+    m_px = _POSIX_VAR_ASSIGN_RE.match(stmt)
+    if m_px:
+        var_name = m_px.group(1).lower()
+        rhs = m_px.group(2).strip()
+        temp_root_vars.discard(var_name)
+        temp_subpath_vars.discard(var_name)
+        if _is_safe_temp_subpath_expr(rhs, temp_root_vars, temp_subpath_vars, allow_mktemp=True):
+            temp_subpath_vars.add(var_name)
+        elif _is_temp_root_expr(rhs, temp_root_vars):
+            temp_root_vars.add(var_name)
+
+
+def _extract_redirects_outside_quotes(stmt: str) -> List[str]:
+    """引号感知扫描语句中引号外的所有重定向目标（覆盖 > / >> / 1> / 2> / &> / *> 及引号目标）。
+
+    排除真正的无文件落盘重定向（2>&1 / 1>&2 / >&2 / /dev/null / $null / NUL）。
+    未闭合引号或悬空重定向返回非法占位字符串以触发 fail-closed 告警。
+    """
+    targets: List[str] = []
+    quote = ""
+    i = 0
+    n = len(stmt)
+    while i < n:
+        ch = stmt[i]
+        if quote:
+            if quote == "'" and ch == "'":
+                if i + 1 < n and stmt[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = ""
+            elif quote == '"':
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+            i += 1
+            continue
+
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "<" and i + 1 < n and stmt[i + 1] == "<":
+            i += 2
+            continue
+        if ch == ">":
+            prev_ch = stmt[i - 1] if i > 0 else ""
+            if prev_ch in ("<", "=", "-", "!"):
+                i += 1
+                continue
+            j = i + 1
+            if j < n and stmt[j] == ">":
+                j += 1
+            if j < n and stmt[j] == "=":
+                i = j + 1
+                continue
+            while j < n and stmt[j] in (" ", "\t"):
+                j += 1
+            if j >= n:
+                targets.append("")
+                break
+            if stmt[j] in ("'", '"'):
+                tq = stmt[j]
+                k = j + 1
+                closed = False
+                while k < n:
+                    if tq == "'" and stmt[k] == "'":
+                        if k + 1 < n and stmt[k + 1] == "'":
+                            k += 2
+                            continue
+                        k += 1
+                        closed = True
+                        break
+                    if tq == '"':
+                        if stmt[k] == "\\" and k + 1 < n:
+                            k += 2
+                            continue
+                        if stmt[k] == '"':
+                            k += 1
+                            closed = True
+                            break
+                    k += 1
+                if not closed:
+                    targets.append("<UNCLOSED_QUOTE>")
+                    break
+                raw_tgt = stmt[j:k]
+                i = k
+            else:
+                k = j
+                while k < n and not stmt[k].isspace() and stmt[k] not in (";", "|", "&", "<", ">"):
+                    if stmt[k] == "&" and k == j:
+                        k += 1
+                        continue
+                    k += 1
+                # 处理 2>&1 / >&2 这类紧跟在 > 后的 &digit
+                if k == j and stmt[j] == "&":
+                    k = j + 1
+                    while k < n and stmt[k].isdigit():
+                        k += 1
+                raw_tgt = stmt[j:k]
+                i = k
+
+            stripped_lower = _strip_single_outer_pair(raw_tgt).lower()
+            if re.fullmatch(r"&\d+", raw_tgt):
+                continue
+            if stripped_lower in ("/dev/null", "$null", "nul"):
+                continue
+            targets.append(raw_tgt)
+            continue
+        i += 1
+    return targets
+
+
+def _all_redirects_are_temp(
+    stmt: str,
+    temp_root_vars: Set[str],
+    temp_subpath_vars: Set[str],
+) -> bool:
+    """Fail-closed：仅当成功解析出非空重定向目标且全部是安全临时子路径时才返回 True。"""
+    targets = _extract_redirects_outside_quotes(stmt)
+    if not targets:
+        return False
+    return all(
+        _is_safe_temp_subpath_expr(t, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+        for t in targets
+    )
+
+
+def _value_is_safe_literal(val: str) -> bool:
+    raw = str(val or "").strip()
+    if _VALUE_UNSAFE_RE.search(raw):
+        return False
+    # 非单引号字面量禁止括号，防止 $(...) / (Set-Content ...) 注入
+    is_single_quoted = len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'" and "'" not in raw[1:-1].replace("''", "")
+    if not is_single_quoted and ("(" in raw or ")" in raw):
+        return False
+    return True
+
+
+def _ps_cmdlet_targets_temp_only(
+    seg: str,
+    temp_root_vars: Set[str],
+    temp_subpath_vars: Set[str],
+) -> bool:
+    """Fail-closed 校验单条 PowerShell 管道段是否仅安全操作临时子路径。"""
+    if "$(" in seg or "`" in seg:
+        return False
+    tokens = _tokenize_shell_args(seg)
+    if not tokens:
+        return False
+    # 严格要求写 cmdlet 位于管道段首个 token（支持模块前缀如 Microsoft.PowerShell.Management\Set-Content）
+    m_cmd = _PS_WRITE_CMDLET_FULL_RE.fullmatch(tokens[0])
+    if not m_cmd:
+        return False
+    cmd_name = m_cmd.group(1).lower()
+
+    args = tokens[1:]
+    path_vals: List[str] = []
+    dest_vals: List[str] = []
+    name_vals: List[str] = []
+    newname_vals: List[str] = []
+    other_vals: List[str] = []
+    has_value_flag = False
+    pos_args: List[str] = []
+    value_flags = {
+        "-value", "-encoding", "-itemtype", "-type", "-inputobject",
+        "-width", "-erroraction", "-warningaction", "-informationaction",
+        "-filter", "-include", "-exclude", "-delimiter",
+    }
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        tl = tok.lower()
+        if tl in ("-path", "-filepath", "-literalpath"):
+            if i + 1 >= len(args):
+                return False
+            path_vals.append(args[i + 1])
+            i += 2
+            continue
+        if tl == "-destination":
+            if i + 1 >= len(args):
+                return False
+            dest_vals.append(args[i + 1])
+            i += 2
+            continue
+        if tl == "-name":
+            if i + 1 >= len(args):
+                return False
+            name_vals.append(args[i + 1])
+            i += 2
+            continue
+        if tl == "-newname":
+            if i + 1 >= len(args):
+                return False
+            newname_vals.append(args[i + 1])
+            i += 2
+            continue
+        if tl in value_flags:
+            if i + 1 >= len(args):
+                return False
+            if tl in ("-value", "-inputobject"):
+                has_value_flag = True
+            other_vals.append(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        pos_args.append(tok)
+        i += 1
+
+    # 校验所有值参数不含子表达式 / 命令分隔符
+    for ov in other_vals:
+        if not _value_is_safe_literal(ov):
+            return False
+
+    # 校验 -Name / -NewName 不含穿越、路径分隔符、盘符或变量
+    for nv in name_vals + newname_vals:
+        nc = _strip_single_outer_pair(nv)
+        if not nc or _has_parent_traversal(nc) or _RENAME_BAD_CHARS_RE.search(nc):
+            return False
+
+    # 任何目标参数或位置目标包含逗号（数组多目标）直接 fail-closed
+    for tv in path_vals + dest_vals:
+        if "," in tv:
+            return False
+
+    if cmd_name == "move-item":
+        srcs: List[str] = list(path_vals)
+        dsts: List[str] = list(dest_vals)
+        rem_pos = list(pos_args)
+        if not srcs and rem_pos:
+            srcs.append(rem_pos.pop(0))
+        if not dsts and rem_pos:
+            dsts.append(rem_pos.pop(0))
+        if rem_pos or not srcs or not dsts:
+            return False
+        if any("," in v for v in srcs + dsts):
+            return False
+        return all(
+            _is_safe_temp_subpath_expr(v, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+            for v in srcs + dsts
+        )
+
+    if cmd_name == "copy-item":
+        dsts = list(dest_vals)
+        rem_pos = list(pos_args)
+        if not path_vals and rem_pos:
+            rem_pos.pop(0)  # 源路径
+        if not dsts and rem_pos:
+            dsts.append(rem_pos.pop(0))
+        if rem_pos or not dsts:
+            return False
+        if any("," in v for v in dsts):
+            return False
+        return all(
+            _is_safe_temp_subpath_expr(v, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+            for v in dsts
+        )
+
+    if cmd_name == "rename-item":
+        targets: List[str] = list(path_vals)
+        rem_pos = list(pos_args)
+        if not targets and rem_pos:
+            targets.append(rem_pos.pop(0))
+        if not newname_vals and rem_pos:
+            nn = _strip_single_outer_pair(rem_pos.pop(0))
+            if not nn or _has_parent_traversal(nn) or _RENAME_BAD_CHARS_RE.search(nn):
+                return False
+        if rem_pos or not targets:
+            return False
+        if any("," in v for v in targets):
+            return False
+        return all(
+            _is_safe_temp_subpath_expr(v, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+            for v in targets
+        )
+
+    # Set-Content / Add-Content / Out-File / New-Item / Remove-Item / Clear-Content
+    targets = list(path_vals)
+    if targets:
+        if pos_args:
+            # 仅在未传 -Value 的 Set-Content/Add-Content 上不允许多余位置目标；稳妥起见全部 fail-closed
+            if cmd_name in ("remove-item", "clear-content", "new-item", "out-file") or has_value_flag or len(pos_args) > 1:
+                return False
+            if not _value_is_safe_literal(pos_args[0]):
+                return False
+    else:
+        if not pos_args:
+            return False
+        if cmd_name in ("set-content", "add-content") and not has_value_flag and len(pos_args) == 2:
+            if not _value_is_safe_literal(pos_args[1]):
+                return False
+            targets = [pos_args[0]]
+        else:
+            targets = list(pos_args)
+
+    if any("," in v for v in targets):
+        return False
+    return all(
+        _is_safe_temp_subpath_expr(v, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+        for v in targets
+    )
+
+
+def _posix_cmd_targets_temp_only(
+    seg: str,
+    temp_root_vars: Set[str],
+    temp_subpath_vars: Set[str],
+) -> bool:
+    """Fail-closed 校验单条 POSIX 管道段是否仅安全操作临时子路径。"""
+    if "$(" in seg or "`" in seg:
+        return False
+    if _POSIX_INPLACE_EDIT_RE.search(seg):
+        return False
+    m = _POSIX_WRITE_CMD_RE.match(seg.strip())
+    if not m:
+        return False
+    cmd_name = m.group(1).lower()
+    tokens = _tokenize_shell_args(seg.strip())
+    start_idx = 2 if tokens and tokens[0].lower() == "sudo" else 1
+    args = tokens[start_idx:]
+
+    pos_args: List[str] = []
+    target_dir = ""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            pos_args.extend(args[i + 1 :])
+            break
+        if cmd_name == "truncate" and tok in ("-s", "--size", "-r", "--reference") and i + 1 < len(args):
+            i += 2
+            continue
+        if cmd_name in ("cp", "mv") and tok in ("-t", "--target-directory") and i + 1 < len(args):
+            target_dir = args[i + 1]
+            i += 2
+            continue
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        pos_args.append(tok)
+        i += 1
+
+    if cmd_name in ("rm", "mkdir", "rmdir", "touch", "truncate", "tee"):
+        return bool(pos_args) and all(
+            _is_safe_temp_subpath_expr(p, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+            for p in pos_args
+        )
+    if cmd_name == "mv":
+        # mv 必须同时校验所有源路径与目标路径都位于安全临时子路径内
+        if target_dir:
+            return bool(pos_args) and _is_safe_temp_subpath_expr(target_dir, temp_root_vars, temp_subpath_vars, allow_mktemp=False) and all(
+                _is_safe_temp_subpath_expr(p, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+                for p in pos_args
+            )
+        return len(pos_args) >= 2 and all(
+            _is_safe_temp_subpath_expr(p, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+            for p in pos_args
+        )
+    if cmd_name == "cp":
+        if target_dir:
+            return _is_safe_temp_subpath_expr(target_dir, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+        return len(pos_args) >= 2 and _is_safe_temp_subpath_expr(pos_args[-1], temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+    if cmd_name in ("chmod", "chown"):
+        return len(pos_args) >= 2 and all(
+            _is_safe_temp_subpath_expr(p, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+            for p in pos_args[1:]
+        )
+    return False
+
+
 def detect_readonly_shell_write_warnings(
     events: List[Dict[str, Any]],
     after_step: int = -1,
 ) -> List[Dict[str, Any]]:
-    """启发式扫描只读员工本轮 run_command 中的明显写文件/删文件/Git写操作，提醒控制台复核。"""
+    """启发式扫描只读员工本轮 run_command 中的明显写文件/删文件/Git写操作，提醒控制台复核。
+
+    严格 Fail-Closed 降噪原则：
+    - 仅放行无落盘重定向的纯 PowerShell here-string / POSIX heredoc / python -c 管道；
+    - 仅放行仅设置进程优先级（PriorityClass = 'BelowNormal'）及 100% 证实仅针对临时目录**子路径**
+      （$env:TEMP\\sub / Join-Path GetTempPath() sub / /tmp/sub / $TMPDIR/sub / mktemp）的操作；
+    - 任何未知目标、解析失败、逗号多目标、子表达式 $(...)、反引号、路径穿越 ..、移出工作区、
+      删除临时根目录本身或 Git 写命令一律 fail-closed 保留告警。
+    """
     warnings: List[Dict[str, Any]] = []
     for obj in events:
         step = obj.get("step_index")
@@ -241,10 +1071,55 @@ def detect_readonly_shell_write_warnings(
             if not cmd:
                 continue
             sanitized_cmd = _strip_inline_code_payloads(cmd)
+            stmts = _split_shell_quote_aware(sanitized_cmd, split_pipes=False)
+            temp_root_vars: Set[str] = set()
+            temp_subpath_vars: Set[str] = set()
             matched_reasons: List[str] = []
-            for label, pat in READONLY_SHELL_WRITE_PATTERNS:
-                if re.search(pat, sanitized_cmd, flags=re.IGNORECASE):
-                    matched_reasons.append(label)
+            seen_reasons: Set[str] = set()
+
+            def _add_reason(lbl: str) -> None:
+                if lbl not in seen_reasons:
+                    seen_reasons.add(lbl)
+                    matched_reasons.append(lbl)
+
+            for stmt in stmts:
+                _update_temp_vars_from_assignment(stmt, temp_root_vars, temp_subpath_vars)
+
+                # 1) 引号感知全量重定向扫描（覆盖 > / >> / 1> / 2> / &> / *> 与引号目标）
+                redir_targets = _extract_redirects_outside_quotes(stmt)
+                if redir_targets and not all(
+                    _is_safe_temp_subpath_expr(t, temp_root_vars, temp_subpath_vars, allow_mktemp=False)
+                    for t in redir_targets
+                ):
+                    _add_reason("shell_redirect_write")
+
+                # 2) 写命令模式扫描（严格 fail-closed）
+                for label, pat in READONLY_SHELL_WRITE_PATTERNS:
+                    if label == "shell_redirect_write":
+                        continue
+                    if not re.search(pat, stmt, flags=re.IGNORECASE):
+                        continue
+                    if label == "powershell_file_write":
+                        pipe_segs = _split_shell_quote_aware(stmt, split_pipes=True)
+                        ps_hits = [ps for ps in pipe_segs if _PS_WRITE_CMDLET_RE.search(ps)]
+                        if ps_hits and all(
+                            _ps_cmdlet_targets_temp_only(ps, temp_root_vars, temp_subpath_vars)
+                            for ps in ps_hits
+                        ):
+                            continue
+                    elif label == "posix_file_write":
+                        pipe_segs = _split_shell_quote_aware(stmt, split_pipes=True)
+                        px_hits = [
+                            ps for ps in pipe_segs
+                            if _POSIX_WRITE_CMD_RE.match(ps.strip()) or _POSIX_INPLACE_EDIT_RE.search(ps)
+                        ]
+                        if px_hits and all(
+                            _posix_cmd_targets_temp_only(ps, temp_root_vars, temp_subpath_vars)
+                            for ps in px_hits
+                        ):
+                            continue
+                    _add_reason(label)
+
             if matched_reasons:
                 warnings.append({
                     "step_index": step if isinstance(step, int) else -1,

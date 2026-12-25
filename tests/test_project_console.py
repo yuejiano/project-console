@@ -5817,6 +5817,439 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(final_cache["working_count"], 1)
         self.assertEqual(final_cache["title"], f"{base} · 👥1")
 
+    def test_readonly_audit_safe_report_allowlist_and_redlines(self) -> None:
+        self._init_git_repo()
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="ro-wl", name="RoWlCo", workspace=self.repo_dir, ceo_id="ceo-rowl", project_id="", pin=False, json=True))
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ro-wl-1", "via": "StartCascade"}):
+            ctl.cmd_hire(Namespace(
+                state_dir="", company_id="ro-wl", worker_id="r1", role="researcher", display_role="审查",
+                mode="readonly", workspace="", branch="", task_title="只读审计", prompt="只读", prompt_file=None,
+                model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+
+        comp_dir = core.get_company_dir(self.state_dir, "ro-wl")
+        safe_task_report = os.path.join(comp_dir, "tasks", "foo-report.txt")
+        safe_ticket = os.path.join(comp_dir, "tickets", "t1.md")
+        safe_brain_report = os.path.join(self.brain_root, "ro-wl-1", "report-final.txt")
+        safe_brain_summary = os.path.join(self.brain_root, "ro-wl-1", "summary.md")
+        safe_temp_file = os.path.join(tempfile.gettempdir(), "pc_unit_safe_summary.txt")
+
+        # 1) 安全回报路径白名单放行 -> readonly_violation=False
+        safe_events = [
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": safe_task_report}},
+                    {"name": "write_file", "args": {"Path": safe_ticket}},
+                    {"name": "write_file", "args": {"Path": safe_brain_report}},
+                    {"name": "write_file", "args": {"Path": safe_brain_summary}},
+                    {"name": "write_file", "args": {"Path": safe_temp_file}},
+                ],
+            }
+        ]
+        t_path = os.path.join(self.brain_root, "ro-wl-1", ".system_generated", "logs", "transcript_full.jsonl")
+        _write_jsonl(t_path, safe_events)
+        buf_ok = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_ok.append
+            rc_ok = ctl.cmd_audit(Namespace(state_dir="", company_id="ro-wl", worker_id="r1", accept=False, release_lock=False, json=True))
+        self.assertEqual(rc_ok, 0)
+        res_ok = json.loads("".join(buf_ok))
+        self.assertFalse(res_ok["readonly_violation"])
+        self.assertEqual(res_ok["readonly_violation_files"], [])
+
+        # 2) 红线路径必须 100% 拦截 -> readonly_violation=True
+        bad_paths = [
+            os.path.join(self.repo_dir, "hello.txt"),
+            os.path.join(self.state_dir, "state.json"),
+            os.path.join(comp_dir, "constraints.md"),
+            os.path.join(comp_dir, "worktrees", "other", "a.py"),
+            os.path.join(self.state_dir, "companies", "other-co", "tasks", "x.txt"),
+            os.path.join(PLUGIN_ROOT, "skills", "project-console", "scripts", "console_ctl.py"),
+            os.path.join(self.brain_root, "ro-wl-1", ".system_generated", "report.txt"),
+            os.path.join(comp_dir, "tasks", "..", "..", "..", "state.json"),
+            "relative/report.txt",
+        ]
+        for bp in bad_paths:
+            self.assertFalse(
+                core.is_readonly_safe_report_path(
+                    bp,
+                    state_dir=self.state_dir,
+                    company_id="ro-wl",
+                    brain_root=self.brain_root,
+                    conv_id="ro-wl-1",
+                    workspace_dir=self.repo_dir,
+                    work_dir=self.repo_dir,
+                ),
+                f"红线路径不应被放行: {bp}",
+            )
+            _write_jsonl(t_path, [{"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": bp}}]}])
+            buf_bad = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_bad.append
+                ctl.cmd_audit(Namespace(state_dir="", company_id="ro-wl", worker_id="r1", accept=False, release_lock=False, json=False))
+            txt_bad = "".join(buf_bad)
+            self.assertIn("[高危告警]", txt_bad, f"红线路径未触发高危告警: {bp}")
+
+    def test_readonly_shell_write_warnings_denoise_and_keep_real_writes(self) -> None:
+        safe_events = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "@'\nimport os\ndef f(x: int) -> bool:\n    return x >= 3\n'@ | python -B -"}},
+                    {"name": "run_command", "args": {"CommandLine": "python3 - <<'EOF'\nprint(1 >= 0)\nEOF"}},
+                    {"name": "run_command", "args": {"CommandLine": "[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'; $env:OMP_NUM_THREADS='4'; python -B -m unittest"}},
+                    {"name": "run_command", "args": {"CommandLine": "$t = Join-Path $env:TEMP 'pc_ro_test'; New-Item -ItemType Directory -Force -Path $t | Out-Null; Set-Content -Path \"$t\\s.py\" -Value 'print(1)'; Remove-Item -Recurse -Force $t"}},
+                    {"name": "run_command", "args": {"CommandLine": "Out-File -FilePath (Join-Path ([System.IO.Path]::GetTempPath()) 'pc_out.txt') -Encoding utf8"}},
+                    {"name": "run_command", "args": {"CommandLine": "TMPD=$(mktemp -d); mkdir -p \"$TMPD/sub\"; touch \"$TMPD/sub/a.py\"; echo ok > /tmp/pc_log.txt; rm -rf \"$TMPD\""}},
+                    {"name": "run_command", "args": {"CommandLine": "python -B test.py > $env:TEMP\\pc_run.log"}},
+                    {"name": "run_command", "args": {"CommandLine": "python -B test.py > $env:TEMP\\pc_run.log 2>&1"}},
+                    {"name": "run_command", "args": {"CommandLine": "python3 -c 'print(1)' | tee /tmp/pc_tee.log"}},
+                    {"name": "run_command", "args": {"CommandLine": "cat <<'EOF' | tee /tmp/pc_tee2.log\nhello\nEOF"}},
+                    {"name": "run_command", "args": {"CommandLine": "git log -n 5 --oneline 2>/dev/null"}},
+                    {"name": "run_command", "args": {"CommandLine": "echo \"a > b\""}},
+                ],
+            }
+        ]
+        self.assertEqual(core.detect_readonly_shell_write_warnings(safe_events, after_step=-1), [])
+
+        bad_cmds = [
+            # 原有基础真实写命令
+            ("Set-Content -Path src/evil.py -Value 'x'", "powershell_file_write"),
+            ("Set-Content -Path \"$env:TEMP\\ok.txt\" -Value 'a'; Set-Content -Path \"repo\\bad.txt\" -Value 'b'", "powershell_file_write"),
+            ("Set-Content -Path \"$env:TEMP\\..\\repo\\bad.txt\" -Value 'b'", "powershell_file_write"),
+            ("Copy-Item \"$env:TEMP\\a.py\" src\\a.py", "powershell_file_write"),
+            ("Move-Item \"$env:TEMP\\a.py\" src\\a.py", "powershell_file_write"),
+            ("Remove-Item -Recurse -Force src", "powershell_file_write"),
+            ("rm -rf /tmp/pc_a && echo x > src/evil.txt", "shell_redirect_write"),
+            ("echo x >> workspace_file.txt", "shell_redirect_write"),
+            ("cat <<'EOF' | tee workspace.txt\nhi\nEOF", "posix_file_write"),
+            ("git commit -m 'bad'", "git_write_command"),
+            # 1) 引号包裹重定向目标
+            ("echo hi > $env:TEMP\\a.txt; echo bad > \"src/a.py\"", "shell_redirect_write"),
+            ("echo ok > $TMPDIR/a.txt; echo bad > \"$PWD/src/a.py\"", "shell_redirect_write"),
+            ("echo hi > \"src/a.py\"", "shell_redirect_write"),
+            ("@'\nhi\n'@ > \"src/a.py\"", "shell_redirect_write"),
+            ("cat <<'EOF' > \"src/a.py\"\nhi\nEOF", "shell_redirect_write"),
+            ("echo bad >", "shell_redirect_write"),
+            # 2) 带 fd 前缀的重定向 (1>/2>/&>/*>/>>)
+            ("python x.py > $env:TEMP\\out.log 2> src/err.log", "shell_redirect_write"),
+            ("python -B test.py > $env:TEMP\\out.log 2> src\\err.log", "shell_redirect_write"),
+            ("python -B test.py 2> src/err.log", "shell_redirect_write"),
+            ("python -B test.py &> \"src/all.log\"", "shell_redirect_write"),
+            ("python -B test.py *> src/all.log", "shell_redirect_write"),
+            # 3) PowerShell 逗号数组多目标 / 多位置参数
+            ("Set-Content -Path $env:TEMP\\a.txt,src\\evil.py -Value 'x'", "powershell_file_write"),
+            ("Remove-Item -Path $env:TEMP\\a.txt,src\\evil.py -Force", "powershell_file_write"),
+            ("Remove-Item $env:TEMP\\a.txt, src\\evil.py", "powershell_file_write"),
+            ("Remove-Item $env:TEMP\\a.txt src\\evil.py", "powershell_file_write"),
+            # 4) PowerShell 子表达式 $(...) / 引号内命令 / GetTempPath 拼接穿越
+            ("New-Item -Path $env:TEMP\\ok.txt; $(Set-Content src/a.py x)", "powershell_file_write"),
+            ("Set-Content -Path $env:TEMP\\ok.txt -Value $(Set-Content src/a.py x)", "powershell_file_write"),
+            ("$t = (Join-Path $env:TEMP 'a'); $x = (Set-Content src/a.py 'x')", "powershell_file_write"),
+            ("Set-Content -Path \"$env:TEMP\\ok.txt; Set-Content src\\a.py x\"", "powershell_file_write"),
+            ("Set-Content -Path ([System.IO.Path]::GetTempPath() + '..\\repo\\a.py') -Value x", "powershell_file_write"),
+            # 5) 破坏性移动 / 重命名 / 删除 /tmp 根目录
+            ("Move-Item src/a.py $env:TEMP\\a.py", "powershell_file_write"),
+            ("Move-Item -LiteralPath src/a.py -Destination $env:TEMP\\a.py", "powershell_file_write"),
+            ("mv src/a.py /tmp/a.py", "posix_file_write"),
+            ("mv -f src/a.py /tmp/", "posix_file_write"),
+            ("Rename-Item \"$env:TEMP\\a.py\" -NewName ..\\src\\a.py", "powershell_file_write"),
+            ("rm -rf /tmp", "posix_file_write"),
+            ("rm -rf /private/tmp", "posix_file_write"),
+            ("Remove-Item -Recurse -Force $env:TEMP", "powershell_file_write"),
+            # 6) 模块限定 PowerShell Cmdlet
+            ("Microsoft.PowerShell.Management\\Set-Content src/a.py 'x'", "powershell_file_write"),
+        ]
+        bad_events = [
+            {
+                "step_index": 10 + i,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd}}],
+            }
+            for i, (cmd, _) in enumerate(bad_cmds)
+        ]
+        warns = core.detect_readonly_shell_write_warnings(bad_events, after_step=-1)
+        self.assertEqual(len(warns), len(bad_cmds), f"存在漏报! 期望 {len(bad_cmds)} 实际 {len(warns)}: {warns}")
+        for (cmd_str, expected_reason), w in zip(bad_cmds, warns):
+            self.assertIn(expected_reason, w["reasons"], f"命令={cmd_str} 告警={w}")
+
+    def test_audit_hardening_items_from_review(self) -> None:
+        # 加固1: is_readonly_safe_report_path 将 work_dir/workspace_dir 禁止判定置于 state_dir 之前
+        tasks_dir = os.path.join(self.state_dir, "companies", "harden-co", "tasks")
+        os.makedirs(tasks_dir, exist_ok=True)
+        nested_file = os.path.join(tasks_dir, "inside_workdir.txt")
+        self.assertFalse(
+            core.is_readonly_safe_report_path(
+                nested_file,
+                state_dir=self.state_dir,
+                company_id="harden-co",
+                work_dir=tasks_dir,
+                workspace_dir=self.repo_dir,
+            )
+        )
+
+        # 加固2: _is_accepted_normal_idle 在异常非空闲诊断态下拒绝折叠
+        self.assertTrue(ctl._is_accepted_normal_idle("idle", "2026-12-25T00:00:00Z", [], "", diagnosis="IDLE_DONE"))
+        for bad_diag in ("ACTIVE_RUNNING", "STALLED_OR_BLOCKED", "STARTUP_ERROR", "IDLE_NOT_AWAKENED"):
+            self.assertFalse(
+                ctl._is_accepted_normal_idle("idle", "2026-12-25T00:00:00Z", [], "", diagnosis=bad_diag),
+                f"异常诊断不应被折叠: {bad_diag}",
+            )
+
+        # 加固3: cmd_dispatch / cmd_rotate_worker 在历史 saved_model 无法解析时安全降级为 inherit 而非硬塞死枚举
+        other_cfgs = [
+            {"label": "Other Model", "modelId": "other-model", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M901"}},
+        ]
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="harden-co", name="HardenCo", workspace=self.repo_dir, ceo_id="ceo-hd", project_id="", pin=False, json=True))
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-hd-1", "via": "StartCascade"}):
+            ctl.cmd_hire(Namespace(
+                state_dir="", company_id="harden-co", worker_id="w1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="初始", prompt="p", prompt_file=None,
+                model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+
+        def _set_bad_saved_model(st: dict) -> None:
+            w = st["companies"]["harden-co"]["workers"]["w1"]
+            w["worker_model"] = "legacy-deleted-model-999"
+            w["worker_model_enum"] = "MODEL_PLACEHOLDER_OLD999"
+
+        core.update_state(self.state_dir, _set_bad_saved_model)
+        buf_disp = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": other_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_send, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_disp.append
+            rc_d = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="harden-co", worker_id="w1", task_title="续派",
+                prompt="继续", prompt_file=None, model=None, rework=False, force=True, json=True,
+            ))
+        self.assertEqual(rc_d, 0)
+        disp_json = json.loads("".join(buf_disp))
+        self.assertIn("inherit", disp_json["model_fallback_reason"])
+        self.assertIsNone(m_send.call_args.kwargs.get("cascade_config"))
+
+        core.update_state(self.state_dir, _set_bad_saved_model)
+        buf_rot = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": other_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-hd-2", "via": "StartCascade"}) as m_create, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_rot.append
+            rc_r = ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="harden-co", worker_id="w1", task_title="轮岗",
+                handoff="交接", handoff_file=None, model=None, archive_old=False, json=True,
+            ))
+        self.assertEqual(rc_r, 0)
+        rot_json = json.loads("".join(buf_rot))
+        self.assertIn("inherit", rot_json["model_fallback_reason"])
+        self.assertIsNone(m_create.call_args.kwargs.get("cascade_config"))
+        self.assertNotEqual(m_create.call_args.kwargs.get("fallback_model"), core.DEFAULT_WORKER_MODEL)
+
+    def test_board_and_check_all_fold_accepted_idle_and_reusable_badge(self) -> None:
+        parser = ctl.build_parser()
+        ns_b = parser.parse_args(["board", "--include-idle"])
+        self.assertTrue(ns_b.include_idle)
+        ns_c = parser.parse_args(["check", "--all", "--include-idle"])
+        self.assertTrue(ns_c.include_idle)
+
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="fold-co", name="FoldCo", workspace=self.repo_dir, ceo_id="ceo-fold", project_id="", pin=False, json=True))
+
+        w_specs = [
+            ("w_active", "working", "", 50000, "正在执行复杂研发任务", "处理中详情"),
+            ("w_unacc", "idle", "", 40000, "未验收空闲任务", "未验收最新回复内容"),
+            ("w_idle_low", "idle", "2026-12-25T00:00:00Z", 60000, "低水位已验收任务", "低水位超长最新回复" * 12),
+            ("w_idle_mid", "idle", "2026-12-25T00:00:00Z", 193000, "中水位已验收任务", "中水位超长最新回复" * 12),
+            ("w_idle_blk", "idle", "2026-12-25T00:00:00Z", 60000, "阻塞已验收任务", "请人工扫码确认验证码"),
+        ]
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", side_effect=[
+                 {"ok": True, "new_conversation_id": f"conv-{w[0]}", "via": "StartCascade"} for w in w_specs
+             ]):
+            for wid, _, _, _, task_title, _ in w_specs:
+                ctl.cmd_hire(Namespace(
+                    state_dir="", company_id="fold-co", worker_id=wid, role="dev", display_role=f"角色-{wid}",
+                    mode="readonly", workspace="", branch="", task_title=task_title, prompt="p", prompt_file=None,
+                    model=None, model_from_ceo=False, replace=False, json=True,
+                ))
+
+        def _patch_workers(st: dict) -> None:
+            ws_map = st["companies"]["fold-co"]["workers"]
+            for wid, status, acc_at, _, _, _ in w_specs:
+                ws_map[wid]["status"] = status
+                if acc_at:
+                    ws_map[wid]["accepted_at"] = acc_at
+                else:
+                    ws_map[wid].pop("accepted_at", None)
+
+        core.update_state(self.state_dir, _patch_workers)
+        for wid, _, _, tok, _, reply in w_specs:
+            _write_jsonl(
+                os.path.join(self.brain_root, f"conv-{wid}", ".system_generated", "logs", "transcript_full.jsonl"),
+                [{"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": tok, "content": reply}],
+            )
+
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}):
+            # 1) board 默认折叠
+            buf_b_def = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_b_def.append
+                self.assertEqual(ctl.cmd_board(Namespace(state_dir="", company_id="fold-co", include_archived=False, json=False)), 0)
+            txt_b_def = "".join(buf_b_def)
+            self.assertIn("`w_idle_low`", txt_b_def)
+            self.assertIn("[可复用]", txt_b_def)
+            self.assertIn("`w_idle_mid`", txt_b_def)
+            self.assertNotIn("低水位已验收任务", txt_b_def)
+            self.assertNotIn("低水位超长最新回复", txt_b_def)
+            self.assertNotIn("中水位已验收任务", txt_b_def)
+            # 非“已验收正常 idle”仍完整展示
+            self.assertIn("正在执行复杂研发任务", txt_b_def)
+            self.assertIn("未验收空闲任务", txt_b_def)
+            self.assertIn("阻塞已验收任务", txt_b_def)
+            # 仅 w_idle_low 行带 [可复用]
+            low_line = next(ln for ln in txt_b_def.splitlines() if "`w_idle_low`" in ln)
+            mid_line = next(ln for ln in txt_b_def.splitlines() if "`w_idle_mid`" in ln)
+            self.assertIn("[可复用]", low_line)
+            self.assertNotIn("[可复用]", mid_line)
+
+            # 2) board --include-idle 恢复完整展示
+            buf_b_full = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_b_full.append
+                self.assertEqual(ctl.cmd_board(Namespace(state_dir="", company_id="fold-co", include_archived=False, include_idle=True, json=False)), 0)
+            txt_b_full = "".join(buf_b_full)
+            self.assertIn("低水位已验收任务", txt_b_full)
+            self.assertIn("中水位已验收任务", txt_b_full)
+            self.assertLess(len(txt_b_def), len(txt_b_full))
+
+            # 3) board --json 保持向后兼容（全部 5 名员工）
+            buf_b_json = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_b_json.append
+                ctl.cmd_board(Namespace(state_dir="", company_id="fold-co", include_archived=False, json=True))
+            self.assertEqual(len(json.loads("".join(buf_b_json))["workers"]), 5)
+
+            # 4) check --all 默认折叠为末尾 1 行汇总
+            buf_c_def = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_c_def.append
+                self.assertEqual(ctl.cmd_check(Namespace(state_dir="", company_id="fold-co", worker_id="", all=True, full_reply=False, json=False)), 0)
+            txt_c_def = "".join(buf_c_def)
+            self.assertIn("=== 检查：`w_active`", txt_c_def)
+            self.assertIn("=== 检查：`w_unacc`", txt_c_def)
+            self.assertIn("=== 检查：`w_idle_blk`", txt_c_def)
+            self.assertNotIn("=== 检查：`w_idle_low`", txt_c_def)
+            self.assertNotIn("=== 检查：`w_idle_mid`", txt_c_def)
+            self.assertIn("已折叠 2 名已验收空闲员工", txt_c_def)
+            self.assertIn("w_idle_low[可复用", txt_c_def)
+            self.assertIn("--include-idle", txt_c_def)
+
+            # 5) check --all --include-idle 恢复全展开
+            buf_c_full = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_c_full.append
+                self.assertEqual(ctl.cmd_check(Namespace(state_dir="", company_id="fold-co", worker_id="", all=True, full_reply=False, include_idle=True, json=False)), 0)
+            txt_c_full = "".join(buf_c_full)
+            self.assertIn("=== 检查：`w_idle_low`", txt_c_full)
+            self.assertIn("=== 检查：`w_idle_mid`", txt_c_full)
+            self.assertNotIn("已折叠", txt_c_full)
+            self.assertLess(len(txt_c_def), len(txt_c_full))
+
+            # 6) 显式 --worker-id w_idle_low 无条件全展开
+            buf_c_one = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_c_one.append
+                self.assertEqual(ctl.cmd_check(Namespace(state_dir="", company_id="fold-co", worker_id="w_idle_low", all=False, full_reply=False, json=False)), 0)
+            self.assertIn("=== 检查：`w_idle_low`", "".join(buf_c_one))
+            self.assertIn("低水位超长最新回复", "".join(buf_c_one))
+
+            # 7) check --all --json 保持向后兼容
+            buf_c_json = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_c_json.append
+                ctl.cmd_check(Namespace(state_dir="", company_id="fold-co", worker_id="", all=True, full_reply=False, json=True))
+            self.assertEqual(json.loads("".join(buf_c_json))["count"], 5)
+
+    def test_worker_model_safe_downgrade_when_default_missing_from_dynamic_list(self) -> None:
+        other_account_cfgs = [
+            {"label": "Other Account Model (Pro)", "modelId": "other-pro", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M901"}},
+        ]
+        # 1) 动态列表非空且不含 Gemini Helium (High) -> 默认安全降级 inherit，不返回死枚举 MODEL_PLACEHOLDER_M556
+        spec = core.resolve_worker_model_spec(None, profile=None, model_configs=other_account_cfgs)
+        self.assertEqual(spec["mode"], "inherit")
+        self.assertEqual(spec["model_enum"], "")
+        self.assertEqual(spec["enum"], "")
+        self.assertIn("default_worker_model", spec["fallback_reason"])
+        self.assertIn("project-console-profile.json", spec["fallback_reason"])
+
+        # 2) 动态列表含 Gemini Helium (High) -> 精确命中
+        hit_cfgs = [
+            {"label": "Gemini Helium (High)", "modelId": "gemini-helium-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M556"}},
+        ]
+        spec_hit = core.resolve_worker_model_spec(None, profile=None, model_configs=hit_cfgs)
+        self.assertEqual(spec_hit["mode"], "single")
+        self.assertEqual(spec_hit["enum"], "MODEL_PLACEHOLDER_M556")
+
+        # 3) 动态列表为空/离线 -> 继续沿用静态兜底表
+        spec_empty = core.resolve_worker_model_spec(None, profile=None, model_configs=[])
+        self.assertEqual(spec_empty["mode"], "single")
+        self.assertEqual(spec_empty["enum"], "MODEL_PLACEHOLDER_M556")
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}):
+            spec_off = core.resolve_worker_model_spec(None, profile=None)
+        self.assertEqual(spec_off["mode"], "single")
+        self.assertEqual(spec_off["enum"], "MODEL_PLACEHOLDER_M556")
+
+        # 4) 显式传非法模型名 -> 仍抛 ValueError
+        with self.assertRaises(ValueError):
+            core.resolve_worker_model_spec("nonexistent-xyz", profile=None, model_configs=other_account_cfgs)
+
+        # 5) 端到端 cmd_hire 在陌生账号下不传死枚举并输出 model_fallback_reason
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="oss-co", name="OssCo", workspace=self.repo_dir, ceo_id="ceo-oss", project_id="", pin=False, json=True))
+        buf_h = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": other_account_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-oss-1", "via": "StartCascade"}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_h.append
+            rc_h = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="oss-co", worker_id="w1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="开源测试", prompt="做点事", prompt_file=None,
+                model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_h, 0)
+        hire_json = json.loads("".join(buf_h))
+        self.assertEqual(hire_json["worker_model"], "inherit")
+        self.assertEqual(hire_json["worker_model_enum"], "")
+        self.assertIn("default_worker_model", hire_json["model_fallback_reason"])
+
+    def test_skill_md_slimmed_and_cli_reference_exists(self) -> None:
+        skill_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "SKILL.md")
+        ref_path = os.path.join(PLUGIN_ROOT, "skills", "project-console", "references", "cli-reference.md")
+        self.assertTrue(os.path.isfile(ref_path))
+        with open(skill_path, "r", encoding="utf-8") as fh:
+            skill_txt = fh.read()
+        with open(ref_path, "r", encoding="utf-8") as fh:
+            ref_txt = fh.read()
+        self.assertIn("references/cli-reference.md", skill_txt)
+        self.assertIn("watch-status", skill_txt)
+        self.assertIn("[可复用]", skill_txt)
+        self.assertIn("--include-idle", skill_txt)
+        for low_cmd in ("calibrate", "evolve", "cleanup-worktree", "cleanup-handoffs", "clear-unread", "watch-start", "watch-stop", "watch-status", "model-advice", "console_daemon.py"):
+            self.assertIn(low_cmd, ref_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

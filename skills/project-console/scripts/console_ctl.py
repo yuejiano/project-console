@@ -441,6 +441,52 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+_ABNORMAL_NON_IDLE_DIAGNOSES = frozenset({
+    "ACTIVE_RUNNING",
+    "ACTIVE_BACKGROUND_TASK",
+    "WAITING_SUBAGENT",
+    "STALLED_OR_BLOCKED",
+    "STARTUP_ERROR",
+    "IDLE_NOT_AWAKENED",
+    "CANCELLING",
+})
+
+
+def _is_accepted_normal_idle(
+    status: Any,
+    accepted_at: Any,
+    blocking_signals: Any,
+    startup_error: Any,
+    diagnosis: Any = "",
+) -> bool:
+    """判定员工是否为“已验收正常空闲”状态（status==idle 且已验收且无阻塞/无启动报错/无异常诊断）。"""
+    diag_str = str(diagnosis or "").strip().upper()
+    if diag_str and diag_str in _ABNORMAL_NON_IDLE_DIAGNOSES:
+        return False
+    return (
+        str(status or "") == "idle"
+        and bool(str(accepted_at or "").strip())
+        and not bool(blocking_signals)
+        and not bool(str(startup_error or "").strip())
+    )
+
+
+def _is_reusable_idle_worker(
+    status: Any,
+    accepted_at: Any,
+    blocking_signals: Any,
+    startup_error: Any,
+    context_usage_pct: Any,
+    diagnosis: Any = "",
+) -> bool:
+    if not _is_accepted_normal_idle(status, accepted_at, blocking_signals, startup_error, diagnosis=diagnosis):
+        return False
+    try:
+        return float(context_usage_pct) < 25.0
+    except (TypeError, ValueError):
+        return False
+
+
 def cmd_board(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
     _, cid, comp = _ensure_company(state_dir, args.company_id)
@@ -460,13 +506,16 @@ def cmd_board(args: argparse.Namespace) -> int:
 
     daemon = _get_daemon_status(state_dir, cid)
     locks = comp.get("write_locks") or {}
+    include_idle = bool(getattr(args, "include_idle", False))
 
     worker_summaries: List[Dict[str, Any]] = []
+    accepted_at_by_wid: Dict[str, str] = {}
     for wid, w in (comp.get("workers") or {}).items():
         if not isinstance(w, dict):
             continue
         if w.get("status") == "archived" and not args.include_archived:
             continue
+        accepted_at_by_wid[wid] = str(w.get("accepted_at") or "").strip()
         w_cid = str(w.get("conversation_id") or "")
         w_rpc = core.fetch_conversation_state(w_cid) if w_cid else {}
         w_run_state = core.extract_run_state(w_rpc) if w_cid else "UNKNOWN"
@@ -575,9 +624,32 @@ def cmd_board(args: argparse.Namespace) -> int:
             rot_flag = " [建议轮岗]" if ws["should_rotate"] else ""
             blk_flag = f" [阻塞:{','.join(ws['blocking_signals'])}]" if ws["blocking_signals"] else ""
             sf_flag = f" [活状态:{','.join(ws['recent_stateful_tools'])}]" if ws["recent_stateful_tools"] else ""
+            acc_at = accepted_at_by_wid.get(ws["worker_id"], "")
+            is_accepted_idle = _is_accepted_normal_idle(
+                ws["status"],
+                acc_at,
+                ws["blocking_signals"],
+                ws.get("startup_error", ""),
+                diagnosis=ws.get("diagnosis", ""),
+            )
+            is_reusable = _is_reusable_idle_worker(
+                ws["status"],
+                acc_at,
+                ws["blocking_signals"],
+                ws.get("startup_error", ""),
+                ws["context_usage_pct"],
+                diagnosis=ws.get("diagnosis", ""),
+            )
+            reuse_flag = " [可复用]" if is_reusable else ""
+            if is_accepted_idle and not include_idle:
+                lines.append(
+                    f"  - `{ws['worker_id']}` ({ws['display_role']}, {ws['mode']}, #{ws['generation']}) | "
+                    f"idle | 水位={ws['context_usage_pct']}%/{ws['health_level']}{reuse_flag}{rot_flag}{sf_flag}"
+                )
+                continue
             lines.append(
                 f"  - `{ws['worker_id']}` ({ws['display_role']}, {ws['mode']}, #{ws['generation']}) | "
-                f"状态={ws['status']} | 诊断={ws['diagnosis']} | 水位={ws['context_usage_pct']}%/{ws['health_level']}{rot_flag}{blk_flag}{sf_flag}"
+                f"状态={ws['status']} | 诊断={ws['diagnosis']} | 水位={ws['context_usage_pct']}%/{ws['health_level']}{reuse_flag}{rot_flag}{blk_flag}{sf_flag}"
             )
             if ws.get("startup_error"):
                 lines.append(f"    启动报错：{ws['startup_error']}")
@@ -782,6 +854,7 @@ def cmd_hire(args: argparse.Namespace) -> int:
     core.update_state(state_dir, _commit_hire)
     core.sync_console_activity_badge(state_dir, cid)
 
+    model_fallback_reason = str(model_spec.get("fallback_reason") or "").strip()
     out = {
         "ok": True,
         "company_id": cid,
@@ -801,6 +874,9 @@ def cmd_hire(args: argparse.Namespace) -> int:
         f"- 对话标题：{title}",
         f"- 工作目录：{work_dir}" + (f"（分支 {branch_name}）" if branch_name else ""),
     ]
+    if model_fallback_reason:
+        out["model_fallback_reason"] = model_fallback_reason
+        lines.append(f"- 模型提示：{model_fallback_reason}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -913,6 +989,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     cascade_config = None
     updated_worker_model: Optional[str] = None
     updated_worker_enum: Optional[str] = None
+    model_fallback_reason = ""
     src_cfg = core.extract_source_execution_config(conv_id, events) if conv_id else {}
     ceo_id = str(comp.get("ceo_conversation_id") or "")
 
@@ -946,19 +1023,32 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         else:
             try:
                 fb_spec = core.resolve_worker_model_spec(raw_model=saved_model or None, profile=profile)
-            except ValueError:
+            except ValueError as exc:
+                fb_reason = (
+                    f"历史员工模型 `{saved_model}` 在当前环境无法解析（{exc}），"
+                    "已安全降级为 inherit（跟随当前控制台/宿主默认模型）；"
+                    "可在 project-console-profile.json 中配置 default_worker_model。"
+                )
                 fb_spec = {
-                    "mode": "single",
-                    "enum": core.DEFAULT_WORKER_MODEL_ENUM,
-                    "model_id": core.DEFAULT_WORKER_MODEL,
-                    "label": core.DEFAULT_WORKER_MODEL_LABEL,
+                    "mode": "inherit",
+                    "enum": "",
+                    "model_enum": "",
+                    "model_id": "inherit",
+                    "label": "inherit (安全降级)",
+                    "fallback_reason": fb_reason,
                 }
+            model_fallback_reason = str(fb_spec.get("fallback_reason") or "").strip()
             if fb_spec.get("mode") == "inherit":
+                if model_fallback_reason:
+                    updated_worker_model = "inherit"
+                    updated_worker_enum = ""
                 if ceo_id:
                     ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                     ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
                     if core._has_effective_execution_config(ceo_cfg):
                         custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+                        if model_fallback_reason:
+                            updated_worker_enum = str(ceo_cfg.get("plan_model") or "").strip()
             else:
                 updated_worker_model = str(fb_spec["model_id"])
                 updated_worker_enum = str(fb_spec["enum"])
@@ -1022,7 +1112,11 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "dispatch_count": new_dispatch_count,
         "rework_round": new_rework_round,
     }
-    _print_output(out, args.json, [f"已向员工 `{worker_id}` 续派任务：{task_title}（基准步数={max_step}）"])
+    disp_lines = [f"已向员工 `{worker_id}` 续派任务：{task_title}（基准步数={max_step}）"]
+    if model_fallback_reason:
+        out["model_fallback_reason"] = model_fallback_reason
+        disp_lines.append(f"- 模型提示：{model_fallback_reason}")
+    _print_output(out, args.json, disp_lines)
     return 0
 
 
@@ -1114,18 +1208,49 @@ def cmd_check(args: argparse.Namespace) -> int:
     worker_id = str(args.worker_id or "").strip()
     check_all = bool(getattr(args, "all", False) or not worker_id)
     max_chars = int(getattr(args, "max_chars", 0) or 0)
+    include_idle = bool(getattr(args, "include_idle", False))
 
     if check_all:
         items: List[Dict[str, Any]] = []
         all_lines: List[str] = []
+        folded_idle_labels: List[str] = []
         for wid, w in workers.items():
             if not isinstance(w, dict) or w.get("status") == "archived":
                 continue
             item, w_lines = _inspect_single_worker(comp, wid, w, bool(args.full_reply), max_chars=max_chars)
             items.append(item)
+            wd_obj = item.get("watchdog") or {}
+            health_obj = item.get("health") or {}
+            is_accepted_idle = _is_accepted_normal_idle(
+                item.get("status"),
+                w.get("accepted_at"),
+                wd_obj.get("blocking_signals"),
+                wd_obj.get("startup_error", ""),
+                diagnosis=wd_obj.get("diagnosis", ""),
+            )
+            if is_accepted_idle and not include_idle:
+                pct = health_obj.get("context_usage_pct", 0.0)
+                if _is_reusable_idle_worker(
+                    item.get("status"),
+                    w.get("accepted_at"),
+                    wd_obj.get("blocking_signals"),
+                    wd_obj.get("startup_error", ""),
+                    pct,
+                    diagnosis=wd_obj.get("diagnosis", ""),
+                ):
+                    folded_idle_labels.append(f"{wid}[可复用 {pct}%]")
+                else:
+                    folded_idle_labels.append(f"{wid} {pct}%")
+                continue
             if all_lines:
                 all_lines.append("")
             all_lines.extend(w_lines)
+        if folded_idle_labels:
+            if all_lines:
+                all_lines.append("")
+            all_lines.append(
+                f"已折叠 {len(folded_idle_labels)} 名已验收空闲员工（{', '.join(folded_idle_labels)}；加 --include-idle 展开详情）"
+            )
         if not items:
             all_lines = ["（暂无非归档员工）"]
         out = {
@@ -1171,9 +1296,24 @@ def cmd_audit(args: argparse.Namespace) -> int:
     full_diff = bool(getattr(args, "full_diff", False))
     git_audit = core.run_git_audit(work_dir, touched_files=touched_recent, full_diff=full_diff)
 
-    # 精准判定只读越权：仅当只读员工本人触碰了改动文件，或无日志证据但在独立目录下变脏时才报警
+    # 精准判定只读越权：放行安全回报/临时摘要路径，但任何仓库/工作区/state.json/constraints.md/worktrees/插件源码修改仍 100% 拦截
     worker_touched_changes = git_audit.get("worker_touched_changes") or []
-    violation = bool(mode == "readonly" and (len(worker_touched_changes) > 0 or len(touched_recent) > 0))
+    touched_recent_violations: List[str] = []
+    if mode == "readonly":
+        brain_root_for_audit = core.get_brain_root()
+        ws_dir_for_audit = str(comp.get("workspace_dir") or "")
+        for p in touched_recent:
+            if not core.is_readonly_safe_report_path(
+                p,
+                state_dir=state_dir,
+                company_id=cid,
+                brain_root=brain_root_for_audit,
+                conv_id=conv_id,
+                workspace_dir=ws_dir_for_audit,
+                work_dir=work_dir,
+            ):
+                touched_recent_violations.append(p)
+    violation = bool(mode == "readonly" and (len(worker_touched_changes) > 0 or len(touched_recent_violations) > 0))
     readonly_shell_write_warnings = (
         core.detect_readonly_shell_write_warnings(events, after_step=baseline_step)
         if mode == "readonly"
@@ -1246,6 +1386,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         "work_dir": work_dir,
         "touched_files_recent": touched_recent,
         "readonly_violation": violation,
+        "readonly_violation_files": touched_recent_violations,
         "readonly_shell_write_warnings": readonly_shell_write_warnings,
         "accepted": bool(args.accept),
         "lock_released": lock_released,
@@ -1335,6 +1476,7 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
     fallback_model = core.DEFAULT_WORKER_MODEL
     worker_model_id = str(w.get("worker_model") or "").strip()
     worker_model_enum = str(w.get("worker_model_enum") or "").strip()
+    model_fallback_reason = ""
     stateful_tools: List[str] = []
 
     old_src_cfg: Dict[str, Any] = {}
@@ -1383,13 +1525,21 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
     else:
         try:
             fb_spec = core.resolve_worker_model_spec(raw_model=worker_model_id or None, profile=profile)
-        except ValueError:
+        except ValueError as exc:
+            fb_reason = (
+                f"原员工模型 `{worker_model_id}` 在当前环境无法解析（{exc}），"
+                "已安全降级为 inherit（跟随当前控制台/宿主默认模型）；"
+                "可在 project-console-profile.json 中配置 default_worker_model。"
+            )
             fb_spec = {
-                "mode": "single",
-                "enum": core.DEFAULT_WORKER_MODEL_ENUM,
-                "model_id": core.DEFAULT_WORKER_MODEL,
-                "label": core.DEFAULT_WORKER_MODEL_LABEL,
+                "mode": "inherit",
+                "enum": "",
+                "model_enum": "",
+                "model_id": "inherit",
+                "label": "inherit (安全降级)",
+                "fallback_reason": fb_reason,
             }
+        model_fallback_reason = str(fb_spec.get("fallback_reason") or "").strip()
         if fb_spec.get("mode") == "inherit":
             worker_model_id = "inherit"
             worker_model_enum = ""
@@ -1519,6 +1669,8 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
     }
     if stateful_tools:
         out["stateful_tools_warning"] = f"上一任员工涉及外部活状态: {', '.join(stateful_tools)}，已在交接单中提醒衔接。"
+    if model_fallback_reason:
+        out["model_fallback_reason"] = model_fallback_reason
 
     lines = [
         f"员工 `{worker_id}` 已透明轮岗至 #{new_gen}（保留原角色、权限模式与写锁/分支）",
@@ -1527,6 +1679,8 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
     ]
     if stateful_tools:
         lines.append(f"- 活状态提示：已提醒接班员工衔接 {', '.join(stateful_tools)}")
+    if model_fallback_reason:
+        lines.append(f"- 模型提示：{model_fallback_reason}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -3023,6 +3177,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_board = sub.add_parser("board", parents=[sub_common], help="查看项目控制台全局看板")
     p_board.add_argument("--include-archived", action="store_true")
+    p_board.add_argument("--include-idle", action="store_true", help="展开已验收空闲员工的完整多行详情")
     p_board.set_defaults(func=cmd_board)
 
     p_hire = sub.add_parser("hire", parents=[sub_common], help="招聘并创建新员工对话")
@@ -3057,6 +3212,7 @@ def build_parser() -> argparse.ArgumentParser:
     chk_group.add_argument("--all", action="store_true", help="批量查看全部非归档员工（默认）")
     p_chk.add_argument("--full-reply", action="store_true", help="将回复上限从 1200 字放宽至 4000 字")
     p_chk.add_argument("--max-chars", type=int, default=0, help="显式指定回复末尾最大字符数（0 为按默认/full-reply）")
+    p_chk.add_argument("--include-idle", action="store_true", help="在 --all 文本模式下展开已验收空闲员工详情")
     p_chk.set_defaults(func=cmd_check)
 
     p_aud = sub.add_parser("audit", parents=[sub_common], help="对员工工作区做脏区隔离 Git 验收审计")

@@ -104,6 +104,7 @@ from console_git import (  # noqa: F401
     _to_repo_rel_norm,
     create_git_worktree,
     detect_readonly_shell_write_warnings,
+    is_readonly_safe_report_path,
     path_to_file_uri,
     remove_git_worktree,
     run_git_audit,
@@ -247,6 +248,7 @@ __all__ = [
     "create_git_worktree",
     "remove_git_worktree",
     "run_git_audit",
+    "is_readonly_safe_report_path",
     "detect_readonly_shell_write_warnings",
     # console_analytics
     "DEFAULT_COMPACTION_THRESHOLD",

@@ -1193,12 +1193,24 @@ def resolve_worker_model_spec(
     profile: Optional[Dict[str, Any]] = None,
     model_configs: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """解析员工模型配置：inherit 或精确单模型枚举/ID/标签，无法识别时抛 ValueError 拒绝盲发。"""
-    candidate = str(raw_model or "").strip()
-    if not candidate and isinstance(profile, dict):
-        candidate = str(profile.get("default_worker_model") or "").strip()
-    if not candidate:
+    """解析员工模型配置：inherit 或精确单模型枚举/ID/标签。
+
+    兼容性与开源账号零门槛保障：
+    - 当动态 GetCascadeModelConfigData 成功且返回非空列表时，若未显式指定模型（即使用默认员工模型）且未命中动态列表，
+      安全降级为 inherit（跟随当前控制台/宿主默认模型，不返回死枚举），并附带可读 fallback_reason。
+    - 当动态列表不可用或为空时，继续回退到 STATIC_MODEL_SPECS，保持离线/旧行为 100% 兼容。
+    - 当显式指定的模型无法识别时，抛 ValueError 拒绝盲发。
+    """
+    explicit_raw = str(raw_model or "").strip()
+    profile_default = str(profile.get("default_worker_model") or "").strip() if isinstance(profile, dict) else ""
+    used_implicit_default = False
+    if explicit_raw:
+        candidate = explicit_raw
+    elif profile_default:
+        candidate = profile_default
+    else:
         candidate = DEFAULT_WORKER_MODEL
+        used_implicit_default = True
 
     if candidate.lower() == "inherit":
         return {"mode": "inherit"}
@@ -1253,7 +1265,24 @@ def resolve_worker_model_spec(
                     "label": lbl or mid or enum_val,
                 }
 
-    # 2) 动态不可用或未命中时回退静态兜底表
+        # 动态列表成功且非空，但隐式默认模型未命中：安全降级为 inherit，避免回退到陌生账号报错的死枚举
+        if used_implicit_default:
+            fallback_reason = (
+                f"当前账号可用模型列表未包含默认员工模型 {DEFAULT_WORKER_MODEL_LABEL}（{candidate}），"
+                "已安全降级为 inherit（跟随当前控制台/宿主默认模型）；"
+                "可在 project-console-profile.json 中配置 default_worker_model 指定默认员工模型。"
+            )
+            return {
+                "mode": "inherit",
+                "enum": "",
+                "model_enum": "",
+                "model_id": "inherit",
+                "label": "inherit (安全降级)",
+                "fallback_reason": fallback_reason,
+                "requested_model": candidate,
+            }
+
+    # 2) 动态不可用/为空（或显式指定模型未在动态列表中命中）时回退静态兜底表
     for spec in STATIC_MODEL_SPECS:
         keys = {
             _normalize_model_key(spec["enum"]),
