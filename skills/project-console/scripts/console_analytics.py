@@ -1021,7 +1021,7 @@ def recommend_console_model(
                 reasons.append(f"近期有纠偏/返工波动（纠偏 {user_corrections} 次、单任务最高返工 {rework_max} 轮）")
             if not reasons:
                 reasons.append("当前负荷适中，建议维持 Neon")
-            advice_text = "近 6 轮存在多路并行、复杂拍板或高危线上变更风险，建议继续留在 Neon 稳住质量。"
+            advice_text = "近 6 轮存在多路并行、复杂决策或高危线上变更风险，建议继续留在 Neon 稳住质量。"
     elif model_family == "helium":
         upgrade_reasons: List[str] = []
         if complex_ratio >= 0.45:

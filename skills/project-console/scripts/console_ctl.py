@@ -128,7 +128,7 @@ def _build_worker_ticket(
     protocol_lines = [
         "## 纪律与回报协议",
         "- 你是执行员工，严禁扮演项目控制台/CEO、严禁初始化项目账本或招聘新员工。",
-        "- 遇到需要人工介入的真实阻塞（扫码、验证码、权限审批、关键歧义拍板）时，立即停下并回报 `blocked`。",
+        "- 遇到需要人工介入的真实阻塞（扫码、验证码、权限审批、关键歧义决策）时，立即停下并回报 `blocked`。",
     ]
     if not _has_cpu_throttle_guard(trimmed_body):
         protocol_lines.append(_CPU_THROTTLE_FOLLOWUP_RULE if is_followup else _CPU_THROTTLE_GUARD_RULE)
