@@ -1289,7 +1289,7 @@ def analyze_context_health(
     churn_high_threshold = max(5, profile_churn_baseline)
 
     extra_stateful = eff_profile.get("stateful_tools") if isinstance(eff_profile, dict) else None
-    recent_stateful_tools = detect_stateful_tools_in_calls(
+    recent_stateful_tools = detect_real_stateful_tools_in_calls(
         cycle_tools,
         extra_tools=extra_stateful if isinstance(extra_stateful, list) else None,
     )
@@ -1849,7 +1849,7 @@ def calibrate_from_local_history(
 
         if edit_counts:
             churn_samples.append(max(edit_counts.values()))
-        for tag in detect_stateful_tools_in_calls(tools_seen):
+        for tag in detect_real_stateful_tools_in_calls(tools_seen):
             stateful_counts[tag] = stateful_counts.get(tag, 0) + 1
 
     model_thresholds: Dict[str, Dict[str, Any]] = {}
@@ -1922,6 +1922,73 @@ def _save_evolve_state(app_data_dir: str, state: Dict[str, Any]) -> str:
     return _atomic_write_json(fp, state, prefix=".evolve_")
 
 
+def _clean_evolve_alert_detail(raw_content: str) -> str:
+    """剥离战报标签与冗余前缀，优先保留含告警头的核心阻塞原因。"""
+    text = re.sub(r"<plan\b[^>]*>.*?</plan>", "", str(raw_content or ""), flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<ADDITIONAL_METADATA\b[^>]*>.*?</ADDITIONAL_METADATA>", "", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"</?USER_REQUEST>", "", text, flags=re.IGNORECASE)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    filtered: List[str] = []
+    for ln in lines:
+        ln_clean = re.sub(
+            r"^(?:【(?:项目控制台战报|总控台战报|一人公司系统战报)[^】]*】\s*)+",
+            "",
+            ln,
+        ).strip()
+        if not ln_clean:
+            continue
+        if re.match(r"^(?:所属)?项目[：:]", ln_clean) and not any(h in ln_clean for h in EVOLVE_ALERT_HEADERS):
+            continue
+        filtered.append(ln_clean)
+    alert_lines = [ln for ln in filtered if any(h in ln for h in EVOLVE_ALERT_HEADERS)]
+    picked = " | ".join(alert_lines) if alert_lines else " ".join(filtered)
+    return truncate_text(re.sub(r"\s+", " ", picked).strip(), 140, compact=True)
+
+
+def _match_alert_worker_state(
+    alert_text: str,
+    alert_conv_id: str,
+    ceo_to_comp: Dict[str, str],
+    worker_state_by_key: Dict[Tuple[str, str], Dict[str, str]],
+    worker_state_by_id: Dict[str, List[Dict[str, str]]],
+) -> Optional[Dict[str, str]]:
+    """根据告警正文与控制台所属项目，关联员工最新账本状态。"""
+    preferred_cid = ceo_to_comp.get(alert_conv_id, "")
+    candidate_wids: List[str] = []
+
+    for m in re.finditer(r"员工\s*[`\'\"“]?([A-Za-z0-9][A-Za-z0-9_.-]*)[`\'\"”]?", alert_text):
+        candidate_wids.append(m.group(1))
+    for m in re.finditer(r"([A-Za-z0-9][A-Za-z0-9_-]*)/([A-Za-z0-9][A-Za-z0-9_.-]*)", alert_text):
+        cid_hit, wid_hit = m.group(1), m.group(2)
+        if (cid_hit, wid_hit) in worker_state_by_key:
+            return worker_state_by_key[(cid_hit, wid_hit)]
+    for m in re.finditer(r"`([A-Za-z0-9][A-Za-z0-9_.-]*)`", alert_text):
+        candidate_wids.append(m.group(1))
+
+    for wid in candidate_wids:
+        if preferred_cid and (preferred_cid, wid) in worker_state_by_key:
+            return worker_state_by_key[(preferred_cid, wid)]
+        hits = worker_state_by_id.get(wid) or []
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            for item in hits:
+                if item.get("company_id") and item["company_id"] in alert_text:
+                    return item
+
+    # 兜底：按所属项目员工 ID 长度降序匹配独立词
+    pool: List[Tuple[str, Dict[str, str]]] = []
+    if preferred_cid:
+        pool.extend((wid, info) for (cid_k, wid), info in worker_state_by_key.items() if cid_k == preferred_cid)
+    if not pool:
+        pool.extend((wid, hits[0]) for wid, hits in worker_state_by_id.items() if len(hits) == 1)
+    pool.sort(key=lambda x: len(x[0]), reverse=True)
+    for wid, info in pool:
+        if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(wid)}(?![A-Za-z0-9_.-])", alert_text):
+            return info
+    return None
+
+
 def analyze_console_evolve(
     brain_root: str,
     app_data_dir: str,
@@ -1935,6 +2002,9 @@ def analyze_console_evolve(
     reviewed_ids = set(str(x) for x in evo_state.get("reviewed_conversation_ids") or [])
 
     registered_roles: Dict[str, str] = {}
+    ceo_to_comp: Dict[str, str] = {}
+    worker_state_by_key: Dict[Tuple[str, str], Dict[str, str]] = {}
+    worker_state_by_id: Dict[str, List[Dict[str, str]]] = {}
     active_conv_ids = set()
     retired_high_watermark_ids = set()
     state_fault_workers: List[Dict[str, str]] = []
@@ -1945,16 +2015,39 @@ def analyze_console_evolve(
         ceo_id = str(comp.get("ceo_conversation_id") or "")
         if ceo_id:
             registered_roles[ceo_id] = "console"
+            ceo_to_comp[ceo_id] = comp_id
             active_conv_ids.add(ceo_id)
         for h in (comp.get("ceo_history") or []):
             if isinstance(h, dict) and h.get("conversation_id"):
                 hcid = str(h["conversation_id"])
                 registered_roles[hcid] = "console"
+                ceo_to_comp[hcid] = comp_id
                 retired_high_watermark_ids.add(hcid)
         for wid, w in (comp.get("workers") or {}).items():
             if not isinstance(w, dict):
                 continue
-            w_status = str(w.get("status") or "")
+            w_status = str(w.get("status") or "").strip().lower()
+            w_diag = str(w.get("last_diagnosis") or "").strip()
+            last_rep = w.get("last_report") if isinstance(w.get("last_report"), dict) else {}
+            last_rep_status = str(last_rep.get("status") or "").strip().lower()
+            if w_status == "archived":
+                resolved_state = "resolved_done" if last_rep_status == "done" else "archived"
+            elif w_status == "blocked" or w_diag in EVOLVE_STATE_FAULT_DIAGNOSES:
+                resolved_state = "still_blocked"
+            elif last_rep_status == "done" or w_status in ("idle", "done", "accepted"):
+                resolved_state = "resolved_done"
+            else:
+                resolved_state = w_status or "unknown"
+            w_info = {
+                "company_id": comp_id,
+                "worker_id": wid,
+                "raw_status": w_status,
+                "last_report_status": last_rep_status,
+                "worker_status": resolved_state,
+            }
+            worker_state_by_key[(comp_id, wid)] = w_info
+            worker_state_by_id.setdefault(wid, []).append(w_info)
+
             wcid = str(w.get("conversation_id") or "")
             if wcid:
                 registered_roles[wcid] = "worker"
@@ -1969,7 +2062,6 @@ def analyze_console_evolve(
                     retired_high_watermark_ids.add(whcid)
             if w_status == "archived":
                 continue
-            w_diag = str(w.get("last_diagnosis") or "")
             if w_status == "blocked" or w_diag in EVOLVE_STATE_FAULT_DIAGNOSES:
                 fault_id = wcid or f"state:{comp_id}:{wid}"
                 detail_parts = [f"项目={comp_id}", f"员工={wid}", f"状态={w_status or 'unknown'}"]
@@ -1980,6 +2072,9 @@ def analyze_console_evolve(
                 state_fault_workers.append({
                     "conversation_id": fault_id,
                     "role": "worker",
+                    "company_id": comp_id,
+                    "worker_id": wid,
+                    "worker_status": "still_blocked",
                     "detail": " | ".join(detail_parts),
                 })
     retired_high_watermark_ids -= active_conv_ids
@@ -2014,14 +2109,16 @@ def analyze_console_evolve(
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     skipped_reviewed = 0
+    unreviewed_total = 0
     selected: List[Tuple[float, str, str, str]] = []
     for item in candidates:
         if not include_all and item[1] in reviewed_ids:
             skipped_reviewed += 1
             continue
-        selected.append(item)
-        if max_conversations > 0 and len(selected) >= max_conversations:
-            break
+        unreviewed_total += 1
+        if max_conversations <= 0 or len(selected) < max_conversations:
+            selected.append(item)
+    unscanned_backlog_count = max(0, unreviewed_total - len(selected))
 
     signals: Dict[str, List[Dict[str, str]]] = {
         "user_corrections": [],
@@ -2031,6 +2128,28 @@ def analyze_console_evolve(
         "tool_friction": [],
     }
     jargon_words = ("RUN_STATE_IDLE", "RUN_STATE_RUNNING", "StartCascade", "SendUserCascadeMessage", "IDLE_NOT_AWAKENED")
+
+    def _build_blocking_entry(alert_cid: str, alert_role: str, raw_text: str) -> Dict[str, str]:
+        cleaned_detail = _clean_evolve_alert_detail(raw_text)
+        entry: Dict[str, str] = {
+            "conversation_id": alert_cid,
+            "role": alert_role,
+            "detail": cleaned_detail,
+        }
+        matched = _match_alert_worker_state(
+            cleaned_detail,
+            alert_cid,
+            ceo_to_comp,
+            worker_state_by_key,
+            worker_state_by_id,
+        )
+        if matched:
+            w_st = matched["worker_status"]
+            entry["worker_id"] = matched["worker_id"]
+            entry["company_id"] = matched["company_id"]
+            entry["worker_status"] = w_st
+            entry["detail"] = f"[{w_st}] {cleaned_detail}"
+        return entry
 
     scanned_ids: List[str] = []
     blocking_recorded_cids = set()
@@ -2066,11 +2185,7 @@ def analyze_console_evolve(
                 )
                 stripped_content = re.sub(r"<plan\b[^>]*>.*?</plan>", "", content, flags=re.IGNORECASE | re.DOTALL)
                 if any(h in stripped_content for h in EVOLVE_ALERT_HEADERS):
-                    signals["blocking_or_unawakened"].append({
-                        "conversation_id": cid,
-                        "role": role,
-                        "detail": truncate_text(stripped_content.replace("\n", " "), 120, compact=True),
-                    })
+                    signals["blocking_or_unawakened"].append(_build_blocking_entry(cid, role, content))
                     blocking_recorded_cids.add(cid)
                 if not is_ticket_or_system and EVOLVE_CORRECTION_PATTERN.search(content):
                     signals["user_corrections"].append({
@@ -2089,11 +2204,7 @@ def analyze_console_evolve(
             elif ev_type == "SYSTEM_MESSAGE":
                 stripped_content = re.sub(r"<plan\b[^>]*>.*?</plan>", "", content, flags=re.IGNORECASE | re.DOTALL)
                 if any(h in stripped_content for h in EVOLVE_ALERT_HEADERS):
-                    signals["blocking_or_unawakened"].append({
-                        "conversation_id": cid,
-                        "role": role,
-                        "detail": truncate_text(stripped_content.replace("\n", " "), 120, compact=True),
-                    })
+                    signals["blocking_or_unawakened"].append(_build_blocking_entry(cid, role, content))
                     blocking_recorded_cids.add(cid)
 
     # 补采 state.json 中真实处于 blocked / 未唤醒 / 启动报错的员工（即使尚无 transcript 文件）
@@ -2138,6 +2249,7 @@ def analyze_console_evolve(
         "worker_count": sum(1 for _, _, _, r in selected if r == "worker")
         + sum(1 for f in state_fault_workers if f["conversation_id"] in scanned_ids and all(s[1] != f["conversation_id"] for s in selected)),
         "skipped_reviewed_count": skipped_reviewed,
+        "unscanned_backlog_count": unscanned_backlog_count,
         "signal_counts": {k: len(v) for k, v in signals.items()},
         "signals": {k: v[:10] for k, v in signals.items()},
         "model_advices": model_advices,

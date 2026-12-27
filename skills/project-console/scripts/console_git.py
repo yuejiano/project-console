@@ -12,7 +12,131 @@ from console_state import parse_tool_args, truncate_text
 
 
 _READONLY_FORBIDDEN_BASENAMES = frozenset({"state.json", "constraints.md", ".state.lock"})
-_BRAIN_REPORT_BASENAME_RE = re.compile(r"^(?:report|summary)(?:[-_a-z0-9.]*)?\.(?:txt|md)$", re.IGNORECASE)
+_READONLY_REPORT_ALLOWED_EXTS = frozenset({".md", ".txt", ".json"})
+_BRAIN_REPORT_BASENAME_RE = re.compile(
+    r"^(?![.\s])[^\\/:*?\"<>|\r\n]+\.(?:txt|md)$",
+    re.IGNORECASE,
+)
+_GIT_CONFIG_READONLY_MODES = frozenset({
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--get-urlmatch",
+    "--list",
+    "-l",
+})
+_GIT_CONFIG_WRITE_FLAGS = frozenset({
+    "--unset",
+    "--unset-all",
+    "--add",
+    "--replace-all",
+    "--edit",
+    "-e",
+    "--remove-section",
+    "--rename-section",
+    "--set",
+    "--set-all",
+})
+_GIT_CONFIG_WRITE_SUBCMDS = frozenset({
+    "set",
+    "unset",
+    "rename-section",
+    "remove-section",
+    "edit",
+})
+_GIT_CONFIG_SAFE_FLAGS_NO_ARG = frozenset({
+    "--show-origin",
+    "--show-scope",
+    "--local",
+    "--global",
+    "--system",
+    "--worktree",
+    "--includes",
+    "--no-includes",
+    "--null",
+    "-z",
+    "--name-only",
+    "--fixed-value",
+    "--bool",
+    "--int",
+    "--bool-or-int",
+    "--path",
+    "--expiry-date",
+})
+_GIT_CONFIG_SAFE_FLAGS_WITH_ARG = frozenset({
+    "--file",
+    "-f",
+    "--blob",
+    "--type",
+    "--default",
+    "--comment",
+})
+_GIT_CONFIG_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\.[A-Za-z0-9._-]+$")
+_GIT_GLOBAL_OPTS_WITH_ARG = frozenset({
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--config-env",
+    "--exec-path",
+    "--attr-source",
+})
+_GIT_SAFE_CONFIG_OVERRIDE_KEYS = frozenset({
+    "core.quotepath",
+    "color.ui",
+    "i18n.logoutputencoding",
+})
+_GIT_WRITE_SUBCOMMANDS = frozenset({
+    "add",
+    "commit",
+    "push",
+    "merge",
+    "rebase",
+    "reset",
+    "checkout",
+    "switch",
+    "restore",
+    "clean",
+    "rm",
+    "mv",
+    "cherry-pick",
+    "revert",
+    "am",
+    "apply",
+    "init",
+    "clone",
+    "update-ref",
+    "symbolic-ref",
+    "update-index",
+    "gc",
+    "prune",
+    "repack",
+    "filter-branch",
+    "filter-repo",
+})
+_GIT_STASH_READONLY_SUBCMDS = frozenset({"list", "show"})
+_GIT_WORKTREE_WRITE_SUBCMDS = frozenset({
+    "add",
+    "remove",
+    "move",
+    "lock",
+    "unlock",
+    "prune",
+    "repair",
+})
+_SHELL_WRAPPER_NAMES = frozenset({
+    "bash",
+    "sh",
+    "zsh",
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+})
 _TEMP_ROOT_ENV_RE = re.compile(
     r"^(?:\$\{?env:(?:temp|tmp)\}?|%(?:temp|tmp)%|\$\{?tmpdir\}?)[\\/]?$",
     re.IGNORECASE,
@@ -69,7 +193,7 @@ READONLY_SHELL_WRITE_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ),
     (
         "git_write_command",
-        r"\bgit\b(?:\s+-C\s+(?:\"[^\"]+\"|\S+))*\s+(?:add|commit|push|merge|rebase|reset|checkout|switch|restore|clean|rm|mv|cherry-pick|revert|stash(?:\s+(?:push|pop|apply|drop|clear))?|tag\s+-[adfs]|branch\s+-[dDmM]|worktree\s+(?:add|remove)|config\s+(?!--get|--list|-l\b))\b",
+        r"\bgit\b(?:\s+-C\s+(?:\"[^\"]+\"|\S+))*\s+(?:add|commit|push|merge|rebase|reset|checkout|switch|restore|clean|rm|mv|cherry-pick|revert|stash(?!\s+(?:list|show)\b)(?:\s+(?:push|pop|apply|drop|clear|save|store|branch|create))?|tag\s+-[adfs]|branch\s+-[dDmM]|worktree\s+(?:add|remove|move|lock|unlock|prune|repair)|config\s+(?:--unset|--unset-all|--add|--replace-all|--edit|-e\b|--remove-section|--rename-section|(?!--(?:get|get-all|get-regexp|get-urlmatch|list|show-origin|show-scope|local|global|system|worktree)\b|-l\b)[A-Za-z0-9-]+\.[A-Za-z0-9._-]+\s+\S))\b",
     ),
 )
 
@@ -123,14 +247,19 @@ def is_readonly_safe_report_path(
     """判断只读员工触碰的路径是否属于允许的安全回报/临时摘要路径。
 
     仅放行：
-    1) state_dir/companies/<company_id>/tasks/ 与 tickets/ 下的文件；
-    2) brain_root/<conv_id>/ 下非 .system_generated 的 report*/summary*(.txt|.md)；
+    1) state_dir/companies/<company_id>/tasks/ 与 tickets/ 下的文件，以及 reports/ 下的安全文本文件（.md/.txt/.json）；
+    2) brain_root/<conv_id>/ 下非 .system_generated 的安全文本摘要/报告（.txt/.md）；
     3) 系统临时目录（%TEMP%/TMP/TMPDIR/tempfile.gettempdir()//tmp）下的临时文件。
 
-    严格拒绝 state.json / constraints.md / .state.lock、worktrees/、插件源码目录与业务工作区文件。
+    严格拒绝 state.json / constraints.md / .state.lock、worktrees/、插件源码目录、业务工作区文件、
+    可执行脚本、路径穿越 .. 以及跨项目/跨会话路径。
     """
     raw = str(file_path or "").strip().strip('"').strip("'")
     if not raw or not os.path.isabs(raw):
+        return False
+
+    # 拒绝 NTFS 备用数据流等带冒号伪装路径
+    if ":" in os.path.splitdrive(raw)[1]:
         return False
 
     try:
@@ -157,7 +286,8 @@ def is_readonly_safe_report_path(
             if real_p == denied_real or _is_subpath(real_p, denied_real):
                 return False
 
-    # 3) 项目状态目录下仅放行当前项目的 tasks/ 与 tickets/，严禁 worktrees/ 及其他任何状态文件
+    # 3) 项目状态目录下仅放行当前项目的 tasks/、tickets/ 与 reports/（reports 仅限 .md/.txt/.json），
+    #    严禁 worktrees/ 及其他任何状态文件
     if state_dir:
         state_real = _norm_real_abs(state_dir)
         if real_p == state_real or _is_subpath(real_p, state_real):
@@ -167,9 +297,15 @@ def is_readonly_safe_report_path(
             comp_real = os.path.join(state_real, "companies", os.path.normcase(cid))
             tasks_real = _norm_real_abs(os.path.join(comp_real, "tasks"))
             tickets_real = _norm_real_abs(os.path.join(comp_real, "tickets"))
-            return _is_subpath(real_p, tasks_real) or _is_subpath(real_p, tickets_real)
+            reports_real = _norm_real_abs(os.path.join(comp_real, "reports"))
+            if _is_subpath(real_p, tasks_real) or _is_subpath(real_p, tickets_real):
+                return True
+            if _is_subpath(real_p, reports_real):
+                ext = os.path.splitext(base_name)[1].lower()
+                return ext in _READONLY_REPORT_ALLOWED_EXTS
+            return False
 
-    # 4) 宿主会话产物目录下仅放行本会话非 .system_generated 的 report*/summary*(.txt|.md)
+    # 4) 宿主会话产物目录下仅放行本会话非 .system_generated 的安全文本报告/摘要（.txt|.md）
     if brain_root:
         brain_real = _norm_real_abs(brain_root)
         if real_p == brain_real or _is_subpath(real_p, brain_real):
@@ -1043,6 +1179,373 @@ def _posix_cmd_targets_temp_only(
     return False
 
 
+def _cmd_basename_lower(token: str) -> str:
+    cleaned = _strip_single_outer_pair(token).replace("\\", "/")
+    return cleaned.rsplit("/", 1)[-1].lower()
+
+
+def _git_config_args_is_write(args: List[str]) -> bool:
+    """严格判定 `git config` 参数是否为写操作或未知危险操作（fail-closed）。"""
+    mode = ""
+    pos_args: List[str] = []
+    after_double_dash = False
+    i = 0
+    while i < len(args):
+        raw = args[i]
+        tok = _strip_single_outer_pair(raw)
+        if after_double_dash:
+            pos_args.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        tok_low = tok.lower()
+        if tok_low in _GIT_CONFIG_WRITE_FLAGS:
+            return True
+        if tok_low in _GIT_CONFIG_READONLY_MODES:
+            mode = tok_low
+            i += 1
+            continue
+        if tok_low in _GIT_CONFIG_SAFE_FLAGS_NO_ARG:
+            i += 1
+            continue
+        if tok_low in _GIT_CONFIG_SAFE_FLAGS_WITH_ARG:
+            i += 2
+            continue
+        if any(tok_low.startswith(f + "=") for f in _GIT_CONFIG_SAFE_FLAGS_WITH_ARG):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            # 未知短/长选项（含合并短选项如 -le）一律 fail-closed 视作写风险
+            return True
+        pos_args.append(tok)
+        i += 1
+
+    if mode in ("--list", "-l"):
+        return len(pos_args) != 0
+    if mode in ("--get", "--get-all", "--get-regexp", "--get-urlmatch"):
+        return not (1 <= len(pos_args) <= 2)
+    # 兼容 Git 2.46+ 子命令形式
+    if pos_args and pos_args[0].lower() in _GIT_CONFIG_WRITE_SUBCMDS:
+        return True
+    # 无显式只读模式标志：仅放行严格单参数 `<section.key>` 查询
+    if len(pos_args) == 1 and _GIT_CONFIG_KEY_RE.fullmatch(pos_args[0]):
+        return False
+    return True
+
+
+def _git_tokens_is_write(args: List[str]) -> bool:
+    """解析真实 `git` 调用的参数列表，精确判定是否包含写操作。"""
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = _strip_single_outer_pair(args[i])
+        if tok == "--":
+            i += 1
+            break
+        if tok in _GIT_GLOBAL_OPTS_WITH_ARG:
+            if tok == "-c":
+                if i + 1 >= n:
+                    return True
+                kv = _strip_single_outer_pair(args[i + 1])
+                cfg_key = kv.split("=", 1)[0].strip().lower()
+                if cfg_key not in _GIT_SAFE_CONFIG_OVERRIDE_KEYS:
+                    return True
+            i += 2
+            continue
+        if tok.startswith("-c") and len(tok) > 2:
+            kv = tok[2:]
+            cfg_key = kv.split("=", 1)[0].strip().lower()
+            if cfg_key not in _GIT_SAFE_CONFIG_OVERRIDE_KEYS:
+                return True
+            i += 1
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            i += 1
+            continue
+        if any(tok.startswith(opt + "=") for opt in _GIT_GLOBAL_OPTS_WITH_ARG if opt.startswith("--")):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+
+    if i >= n:
+        return False
+
+    subcmd = _strip_single_outer_pair(args[i]).lower()
+    rest = [_strip_single_outer_pair(t) for t in args[i + 1 :]]
+
+    if subcmd in _GIT_WRITE_SUBCOMMANDS:
+        return True
+
+    if subcmd == "stash":
+        sub_action = ""
+        for t in rest:
+            if t == "--":
+                break
+            if t.startswith("-"):
+                continue
+            sub_action = t.lower()
+            break
+        if sub_action in _GIT_STASH_READONLY_SUBCMDS:
+            return False
+        return True
+
+    if subcmd == "config":
+        return _git_config_args_is_write(rest)
+
+    if subcmd == "worktree":
+        for t in rest:
+            if t == "--":
+                break
+            if t.startswith("-"):
+                continue
+            return t.lower() in _GIT_WORKTREE_WRITE_SUBCMDS
+        return False
+
+    if subcmd == "branch":
+        for t in rest:
+            if t == "--":
+                break
+            if t in ("--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream", "--edit-description"):
+                return True
+            if t.startswith("--set-upstream-to="):
+                return True
+            if t.startswith("-") and not t.startswith("--"):
+                if any(ch in "dDmMcC" for ch in t[1:]):
+                    return True
+        return False
+
+    if subcmd == "tag":
+        for t in rest:
+            if t == "--":
+                break
+            if t in ("--annotate", "--delete", "--force", "--sign", "--message", "--file"):
+                return True
+            if any(t.startswith(opt + "=") for opt in ("--message", "--file")):
+                return True
+            if t.startswith("-") and not t.startswith("--"):
+                if any(ch in "adfsumF" for ch in t[1:]):
+                    return True
+        return False
+
+    return False
+
+
+def _extract_embedded_subcommands(seg: str) -> List[str]:
+    """提取引号外 `(...)` / `{...}` 及非单引号内 `$(...)` / 反引号命令替换文本。"""
+    found: List[str] = []
+    quote = ""
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and seg[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = ""
+            i += 1
+            continue
+
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = ""
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and seg[i + 1] == "(":
+                depth = 1
+                j = i + 2
+                while j < n and depth > 0:
+                    if seg[j] == "(":
+                        depth += 1
+                    elif seg[j] == ")":
+                        depth -= 1
+                    j += 1
+                inner = seg[i + 2 : j - 1].strip() if depth == 0 else seg[i + 2 :].strip()
+                if inner:
+                    found.append(inner)
+                i = j
+                continue
+            i += 1
+            continue
+
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+
+        if ch == "$" and i + 1 < n and seg[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if seg[j] == "(":
+                    depth += 1
+                elif seg[j] == ")":
+                    depth -= 1
+                j += 1
+            inner = seg[i + 2 : j - 1].strip() if depth == 0 else seg[i + 2 :].strip()
+            if inner:
+                found.append(inner)
+            i = j
+            continue
+
+        if ch in ("(", "{"):
+            close_ch = ")" if ch == "(" else "}"
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if seg[j] == ch:
+                    depth += 1
+                elif seg[j] == close_ch:
+                    depth -= 1
+                j += 1
+            inner = seg[i + 1 : j - 1].strip() if depth == 0 else seg[i + 1 :].strip()
+            if inner:
+                found.append(inner)
+            i = j
+            continue
+
+        if ch == "`":
+            j = i + 1
+            while j < n and seg[j] != "`":
+                j += 1
+            if j < n:
+                inner = seg[i + 1 : j].strip()
+                if inner:
+                    found.append(inner)
+                i = j + 1
+                continue
+
+        i += 1
+    return found
+
+
+def _split_single_amp_outside_quotes(seg: str) -> List[str]:
+    """切分 cmd 风格的 `cmd1 & cmd2`（保留段首 `&` 调用符与 `>&1` / `&&`）。"""
+    parts: List[str] = []
+    buf: List[str] = []
+    quote = ""
+    depth = 0
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if quote:
+            buf.append(ch)
+            if quote == "'" and ch == "'":
+                if i + 1 < n and seg[i + 1] == "'":
+                    buf.append(seg[i + 1])
+                    i += 2
+                    continue
+                quote = ""
+            elif quote == '"':
+                if ch == "\\" and i + 1 < n:
+                    buf.append(seg[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("(", "{"):
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (")", "}") and depth > 0:
+            depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "&" and depth == 0:
+            prev_nonspace = "".join(buf).strip()
+            prev_ch = seg[i - 1] if i > 0 else ""
+            next_ch = seg[i + 1] if i + 1 < n else ""
+            if prev_nonspace and prev_ch not in (">", "&") and next_ch != "&":
+                parts.append(prev_nonspace)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _stmt_has_git_write(stmt: str, _depth: int = 0) -> bool:
+    """引号感知地解析语句与管道段头，精准识别真实 `git` 写操作并避免搜索/打印参数误报。"""
+    if not stmt or _depth > 4:
+        return False
+    for raw_pipe_seg in _split_shell_quote_aware(stmt, split_pipes=True):
+        for seg in _split_single_amp_outside_quotes(raw_pipe_seg):
+            if not seg:
+                continue
+            for inner in _extract_embedded_subcommands(seg):
+                if _stmt_has_git_write(inner, _depth + 1):
+                    return True
+            tokens = _tokenize_shell_args(seg)
+            if not tokens:
+                continue
+            idx = 0
+            # 跳过段首调用符 `&`、环境变量赋值与常见前缀包装命令
+            while idx < len(tokens):
+                tok = _strip_single_outer_pair(tokens[idx])
+                tok_base = _cmd_basename_lower(tok)
+                if tok == "&":
+                    idx += 1
+                    continue
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+                    idx += 1
+                    continue
+                if tok_base in ("env", "command", "exec", "time"):
+                    idx += 1
+                    continue
+                if tok_base in ("sudo", "nice"):
+                    idx += 1
+                    while idx < len(tokens):
+                        opt = _strip_single_outer_pair(tokens[idx])
+                        if opt in ("-u", "-g", "-n", "-h", "-C", "-p"):
+                            idx += 2
+                            continue
+                        if opt.startswith("-"):
+                            idx += 1
+                            continue
+                        break
+                    continue
+                break
+            if idx >= len(tokens):
+                continue
+            cmd_name = _cmd_basename_lower(tokens[idx])
+            if cmd_name in ("git", "git.exe"):
+                if _git_tokens_is_write(tokens[idx + 1 :]):
+                    return True
+            elif cmd_name in _SHELL_WRAPPER_NAMES:
+                for j in range(idx + 1, len(tokens) - 1):
+                    flag = _strip_single_outer_pair(tokens[j]).lower()
+                    if flag in ("-c", "/c", "-command", "-encodedcommand"):
+                        inner_cmd = _strip_single_outer_pair(tokens[j + 1])
+                        if _stmt_has_git_write(inner_cmd, _depth + 1):
+                            return True
+                        break
+    return False
+
+
 def detect_readonly_shell_write_warnings(
     events: List[Dict[str, Any]],
     after_step: int = -1,
@@ -1053,6 +1556,8 @@ def detect_readonly_shell_write_warnings(
     - 仅放行无落盘重定向的纯 PowerShell here-string / POSIX heredoc / python -c 管道；
     - 仅放行仅设置进程优先级（PriorityClass = 'BelowNormal'）及 100% 证实仅针对临时目录**子路径**
       （$env:TEMP\\sub / Join-Path GetTempPath() sub / /tmp/sub / $TMPDIR/sub / mktemp）的操作；
+    - Git 写命令按引号感知的命令段头与子命令语义精确判定，放行只读 `git config`（含严格单参数
+      `<section.key>` 查询）与 `git stash list/show`，继续拦截真实写操作与命令拼接绕过；
     - 任何未知目标、解析失败、逗号多目标、子表达式 $(...)、反引号、路径穿越 ..、移出工作区、
       删除临时根目录本身或 Git 写命令一律 fail-closed 保留告警。
     """
@@ -1093,9 +1598,13 @@ def detect_readonly_shell_write_warnings(
                 ):
                     _add_reason("shell_redirect_write")
 
-                # 2) 写命令模式扫描（严格 fail-closed）
+                # 2) Git 写命令语义检查（引号感知段头解析，消除搜索/打印引号正文与只读查询误报）
+                if _stmt_has_git_write(stmt):
+                    _add_reason("git_write_command")
+
+                # 3) 其他写命令模式扫描（严格 fail-closed）
                 for label, pat in READONLY_SHELL_WRITE_PATTERNS:
-                    if label == "shell_redirect_write":
+                    if label in ("shell_redirect_write", "git_write_command"):
                         continue
                     if not re.search(pat, stmt, flags=re.IGNORECASE):
                         continue

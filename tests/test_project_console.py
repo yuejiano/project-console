@@ -8465,6 +8465,364 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertIn("21 个子命令", readme)
         self.assertNotIn("20 个子命令", readme)
 
+    def test_l1_1_readonly_reports_whitelist_and_audit_prints_violation_paths(self) -> None:
+        """L1-1: 放行 reports/ 安全文本与 brain 非 .system_generated 摘要，严拒逃逸与脚本，并在文本告警列出越权路径。"""
+        self._init_git_repo()
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="l1-ro", name="L1RO", workspace=self.repo_dir, ceo_id="ceo-l1", project_id="", pin=False, json=True))
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "conv-l1-ro", "via": "StartCascade"}):
+            ctl.cmd_hire(Namespace(
+                state_dir="", company_id="l1-ro", worker_id="r1", role="researcher", display_role="体检",
+                mode="readonly", workspace="", branch="", task_title="只读报告", prompt="只读", prompt_file=None,
+                model=None, model_from_ceo=False, replace=False, json=True,
+            ))
+
+        comp_dir = core.get_company_dir(self.state_dir, "l1-ro")
+        # 1) 应放行的安全路径
+        allow_paths = [
+            os.path.join(comp_dir, "reports", "pc_evolve_audit.md"),
+            os.path.join(comp_dir, "reports", "sub", "notes.txt"),
+            os.path.join(comp_dir, "reports", "summary_draft.json"),
+            os.path.join(self.brain_root, "conv-l1-ro", "iter-self-oss-summary.txt"),
+            os.path.join(self.brain_root, "conv-l1-ro", "pc-l1-report-final.md"),
+            os.path.join(self.brain_root, "conv-l1-ro", "中文摘要.md"),
+            os.path.join(self.brain_root, "conv-l1-ro", "notes", "draft.txt"),
+        ]
+        for ap in allow_paths:
+            self.assertTrue(
+                core.is_readonly_safe_report_path(
+                    ap,
+                    state_dir=self.state_dir,
+                    company_id="l1-ro",
+                    brain_root=self.brain_root,
+                    conv_id="conv-l1-ro",
+                    workspace_dir=self.repo_dir,
+                    work_dir=self.repo_dir,
+                ),
+                f"合法报告路径应被放行: {ap}",
+            )
+
+        # 2) 必须 100% 拦截的对抗路径
+        deny_paths = [
+            os.path.join(comp_dir, "reports", "evil.py"),
+            os.path.join(comp_dir, "reports", "evil.ps1"),
+            os.path.join(comp_dir, "reports", "evil.sh"),
+            os.path.join(comp_dir, "reports", "evil.bat"),
+            os.path.join(comp_dir, "reports", "evil.cmd"),
+            os.path.join(comp_dir, "reports", "evil.exe"),
+            os.path.join(comp_dir, "reports", "state.json"),
+            os.path.join(comp_dir, "reports", "constraints.md"),
+            os.path.join(comp_dir, "reports", ".state.lock"),
+            os.path.join(comp_dir, "reports", "..", "constraints.md"),
+            os.path.join(comp_dir, "reports", "..", "worktrees", "wt1", "a.md"),
+            os.path.join(comp_dir, "reports", "..", "..", "..", "state.json"),
+            os.path.join(self.state_dir, "companies", "other-co", "reports", "a.md"),
+            os.path.join(self.brain_root, "conv-l1-ro", "evil.py"),
+            os.path.join(self.brain_root, "conv-l1-ro", "evil.ps1"),
+            os.path.join(self.brain_root, "conv-l1-ro", "evil.sh"),
+            os.path.join(self.brain_root, "conv-l1-ro", "evil.bat"),
+            os.path.join(self.brain_root, "conv-l1-ro", "evil.cmd"),
+            os.path.join(self.brain_root, "conv-l1-ro", "data.json"),
+            os.path.join(self.brain_root, "conv-l1-ro", ".hidden.md"),
+            os.path.join(self.brain_root, "conv-l1-ro", ".system_generated", "iter-summary.txt"),
+            os.path.join(self.brain_root, "other-conv", "summary.txt"),
+            os.path.join(PLUGIN_ROOT, "skills", "project-console", "scripts", "console_git.py"),
+            os.path.join(self.repo_dir, "report.md"),
+            os.path.join(comp_dir, "reports", "report.md:hidden"),
+        ]
+        for dp in deny_paths:
+            self.assertFalse(
+                core.is_readonly_safe_report_path(
+                    dp,
+                    state_dir=self.state_dir,
+                    company_id="l1-ro",
+                    brain_root=self.brain_root,
+                    conv_id="conv-l1-ro",
+                    workspace_dir=self.repo_dir,
+                    work_dir=self.repo_dir,
+                ),
+                f"越权/危险路径不应被放行: {dp}",
+            )
+
+        # 3) cmd_audit 文本模式直接透出前 5 条违规路径并注明总数
+        t_path = os.path.join(self.brain_root, "conv-l1-ro", ".system_generated", "logs", "transcript_full.jsonl")
+        seven_bad = [os.path.join(comp_dir, "reports", f"bad_{i}.py") for i in range(7)]
+        _write_jsonl(
+            t_path,
+            [
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "write_file", "args": {"Path": p}} for p in seven_bad],
+                }
+            ],
+        )
+        buf = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_audit(Namespace(state_dir="", company_id="l1-ro", worker_id="r1", accept=False, release_lock=False, json=False))
+        self.assertEqual(rc, 0)
+        txt = "".join(buf)
+        self.assertIn("[高危告警]", txt)
+        self.assertIn("bad_0.py", txt)
+        self.assertIn("bad_4.py", txt)
+        self.assertNotIn("bad_5.py", txt)
+        self.assertIn("共 7 条", txt)
+
+    def test_l1_2_git_write_command_precision_and_bypass_defense(self) -> None:
+        """L1-2: 精准放行只读 git config / stash list|show / 引号内关键词，严格拦截写操作与拼接绕过。"""
+        safe_cmds = [
+            "git -C $wt status --short --branch; git -C $wt config user.name; git -C $wt config user.email",
+            'git -C "C:\\my repo" config user.name',
+            "git config --get user.name",
+            "git config --get-all core.autocrlf",
+            "git config --get-regexp '^user\\.'",
+            "git config --show-origin user.name",
+            "git config --show-scope user.name",
+            "git config --local user.email",
+            "git config --list",
+            "git config -l",
+            "git stash list",
+            "git stash show",
+            "git stash show -p",
+            "git stash show stash@{0}",
+            'rg "git add" README.md',
+            'echo "git checkout main"',
+            'Select-String -Pattern "git reset --hard" -Path src\\a.py',
+            "git -c core.quotepath=false status --short",
+            "git branch -a",
+            "git branch --show-current",
+            "git tag -l",
+            "git worktree list",
+        ]
+        safe_events = [
+            {
+                "step_index": i + 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd}}],
+            }
+            for i, cmd in enumerate(safe_cmds)
+        ]
+        safe_warns = core.detect_readonly_shell_write_warnings(safe_events, after_step=-1)
+        self.assertEqual(safe_warns, [], f"只读 Git/搜索命令不应误报: {safe_warns}")
+
+        bad_cmds = [
+            'git config user.name "Alice"',
+            'git config --local user.name "Alice"',
+            "git config --unset user.name",
+            "git config --unset-all user.name",
+            'git config --add user.name "Alice"',
+            'git config --replace-all user.name "Alice"',
+            "git config --edit",
+            "git config -e",
+            "git config --remove-section user",
+            "git config --rename-section old new",
+            "git config",
+            "git config --show-origin",
+            "git config user.name=Alice",
+            "git config set user.name Alice",
+            "git config --get --unset user.name",
+            "git stash",
+            "git stash -u",
+            "git stash push -m wip",
+            "git stash pop",
+            "git stash apply",
+            "git stash drop",
+            "git stash clear",
+            "git stash save wip",
+            "git stash store deadbeef",
+            "git stash branch new-br",
+            "git stash create",
+            "git branch -D tmp",
+            "git branch --delete tmp",
+            "git tag -a v1.0 -m release",
+            "git worktree add ../wt2 HEAD",
+            "git status; git reset --hard",
+            "git status && git reset --hard",
+            "git status || git checkout main",
+            "echo hi | git apply",
+            "echo $(git reset --hard)",
+            'echo "$(git commit -m oops)"',
+            'bash -c "git status; git reset --hard"',
+            "powershell -NoProfile -Command 'git reset --hard'",
+            'git -c alias.s="!echo pwn" s',
+            "& git.exe reset --hard",
+            "git status & git reset --hard",
+        ]
+        bad_events = [
+            {
+                "step_index": 100 + i,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd}}],
+            }
+            for i, cmd in enumerate(bad_cmds)
+        ]
+        bad_warns = core.detect_readonly_shell_write_warnings(bad_events, after_step=-1)
+        hit_steps = {w["step_index"] for w in bad_warns if "git_write_command" in w["reasons"]}
+        for i, cmd in enumerate(bad_cmds):
+            self.assertIn(100 + i, hit_steps, f"真实 Git 写命令/绕过未被拦截: {cmd}")
+
+    def test_l1_3_context_health_and_calibration_use_denoised_stateful_detection(self) -> None:
+        """L1-3: analyze_context_health 与 calibrate_from_local_history 均使用去噪版活状态检测，且保留旧导出兼容。"""
+        self.assertTrue(callable(core.detect_stateful_tools_in_calls))
+        noisy_events = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "MODEL_PLACEHOLDER_M532",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "a.py", "Content": "ego-browser playwright ssh docker"}},
+                    {"name": "write_file", "args": {"Path": "report.md", "Content": "调研 ego-browser 与 playwright"}},
+                    {"name": "run_command", "args": {"CommandLine": "Select-String -Pattern 'ego-browser|playwright|ssh' console.py"}},
+                    {"name": "run_command", "args": {"CommandLine": "rg 'docker ps' README.md"}},
+                ],
+            }
+        ]
+        health_noisy = core.analyze_context_health(noisy_events, os.path.join(self.brain_root, "noisy-c"), self.app_data)
+        self.assertEqual(health_noisy["recent_stateful_tools"], [])
+
+        real_events = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "MODEL_PLACEHOLDER_M532",
+                "tool_calls": [
+                    {"name": "mcp_playwright_click", "args": {"selector": "#btn"}},
+                    {"name": "run_command", "args": {"CommandLine": "ssh user@host 'docker ps'"}},
+                ],
+            }
+        ]
+        health_real = core.analyze_context_health(real_events, os.path.join(self.brain_root, "real-c"), self.app_data)
+        self.assertIn("playwright", health_real["recent_stateful_tools"])
+        self.assertIn("ssh", health_real["recent_stateful_tools"])
+        self.assertIn("docker", health_real["recent_stateful_tools"])
+
+        # 本地校准也应完全去噪（仅统计真实工具调用）
+        _write_jsonl(
+            os.path.join(self.brain_root, "cal-noisy", ".system_generated", "logs", "transcript_full.jsonl"),
+            noisy_events,
+        )
+        _write_jsonl(
+            os.path.join(self.brain_root, "cal-real", ".system_generated", "logs", "transcript_full.jsonl"),
+            real_events,
+        )
+        cal = core.calibrate_from_local_history(self.brain_root, self.app_data)
+        st_counts = cal["profile"]["stateful_tool_counts"]
+        self.assertEqual(st_counts.get("ego-browser", 0), 0)
+        self.assertEqual(st_counts.get("playwright", 0), 1)
+        self.assertEqual(st_counts.get("ssh", 0), 1)
+        self.assertEqual(st_counts.get("docker", 0), 1)
+
+    def test_l1_4_evolve_backlog_count_and_blocking_worker_status(self) -> None:
+        """L1-4: evolve 返回 unscanned_backlog_count 并在文本摘要提醒，同时为战报阻塞标注最新状态并剥离冗余前缀。"""
+        st = core.empty_state()
+        st["active_company_id"] = "evo-l1"
+        workers = {
+            "w-done": {
+                "worker_id": "w-done",
+                "conversation_id": "conv-w-done",
+                "status": "archived",
+                "last_report": {"status": "done"},
+            },
+            "w-arch": {
+                "worker_id": "w-arch",
+                "conversation_id": "conv-w-arch",
+                "status": "archived",
+                "last_report": {"status": "blocked"},
+            },
+            "w-blk": {
+                "worker_id": "w-blk",
+                "conversation_id": "conv-w-blk",
+                "status": "blocked",
+                "last_diagnosis": "STALLED_OR_BLOCKED",
+            },
+        }
+        # 补足到 34 个 worker + 1 个 console = 35 条未审会话，max_conversations=30 => backlog=5
+        for i in range(31):
+            wid = f"w-extra-{i:02d}"
+            cid = f"conv-extra-{i:02d}"
+            workers[wid] = {"worker_id": wid, "conversation_id": cid, "status": "idle"}
+            _write_jsonl(
+                os.path.join(self.brain_root, cid, ".system_generated", "logs", "transcript_full.jsonl"),
+                [{"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台工单】ok"}],
+            )
+        for cid in ("conv-w-done", "conv-w-arch", "conv-w-blk"):
+            _write_jsonl(
+                os.path.join(self.brain_root, cid, ".system_generated", "logs", "transcript_full.jsonl"),
+                [{"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台工单】ok"}],
+            )
+        # 控制台历史战报：含 <USER_REQUEST> 【项目控制台战报】项目：... 冗余前缀
+        ceo_tpath = os.path.join(self.brain_root, "ceo-evo-l1", ".system_generated", "logs", "transcript_full.jsonl")
+        _write_jsonl(
+            ceo_tpath,
+            [
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "content": (
+                        "<USER_REQUEST>\n"
+                        "【项目控制台战报】\n"
+                        "项目：测试项目（evo-l1）\n"
+                        "1. [阻塞/需人工] 员工 `w-done`：需要扫码登录后台\n"
+                        "</USER_REQUEST>"
+                    ),
+                },
+                {
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "content": (
+                        "<USER_REQUEST>\n"
+                        "【项目控制台战报】\n"
+                        "项目：测试项目（evo-l1）\n"
+                        "1. [阻塞/需人工] 员工 `w-arch`：等待人工审批权限\n"
+                        "</USER_REQUEST>"
+                    ),
+                },
+            ],
+        )
+        # 确保控制台与三条目标员工对话排在 mtime 最前面
+        import time as _time
+        now_t = _time.time()
+        for idx, cid in enumerate(("ceo-evo-l1", "conv-w-done", "conv-w-arch", "conv-w-blk")):
+            fp = os.path.join(self.brain_root, cid, ".system_generated", "logs", "transcript_full.jsonl")
+            os.utime(fp, (now_t + 100 - idx, now_t + 100 - idx))
+
+        st["companies"]["evo-l1"] = {
+            "company_id": "evo-l1",
+            "name": "EvoL1",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-evo-l1",
+            "workers": workers,
+        }
+        core.save_state(self.state_dir, st)
+
+        evo = core.analyze_console_evolve(
+            self.brain_root, self.app_data, self.state_dir, max_conversations=30, mark_reviewed=False
+        )
+        self.assertEqual(evo["unscanned_backlog_count"], 5)
+        blk_items = evo["signals"]["blocking_or_unawakened"]
+        by_wid = {x.get("worker_id"): x for x in blk_items}
+        self.assertIn("w-done", by_wid)
+        self.assertEqual(by_wid["w-done"]["worker_status"], "resolved_done")
+        self.assertIn("需要扫码登录后台", by_wid["w-done"]["detail"])
+        self.assertNotIn("<USER_REQUEST>", by_wid["w-done"]["detail"])
+        self.assertNotIn("【项目控制台战报】", by_wid["w-done"]["detail"])
+        self.assertIn("w-arch", by_wid)
+        self.assertEqual(by_wid["w-arch"]["worker_status"], "archived")
+        self.assertIn("等待人工审批权限", by_wid["w-arch"]["detail"])
+        self.assertIn("w-blk", by_wid)
+        self.assertEqual(by_wid["w-blk"]["worker_status"], "still_blocked")
+
+        # 文本模式摘要显式提示尚余未审数量
+        buf = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_evolve(Namespace(state_dir="", max_conversations=30, all=False, mark_reviewed=False, json=False))
+        self.assertEqual(rc, 0)
+        self.assertIn("尚余未审 5 个", "".join(buf))
+
 
 if __name__ == "__main__":
     unittest.main()

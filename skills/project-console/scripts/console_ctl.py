@@ -1582,6 +1582,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
     ]
     if violation:
         lines.append("[高危告警] 该员工为只读模式 (readonly)，但检测到本人存在文件写入/修改行为，请立即核查！")
+        if touched_recent_violations:
+            total_viol = len(touched_recent_violations)
+            preview_viol = ", ".join(touched_recent_violations[:5])
+            count_note = f"（共 {total_viol} 条，仅展示前 5 条）" if total_viol > 5 else f"（共 {total_viol} 条）"
+            lines.append(f"  越权触碰路径：{preview_viol} {count_note}")
     if readonly_shell_write_warnings:
         lines.append(f"[只读 Shell 写命令提醒] 检测到 {len(readonly_shell_write_warnings)} 条疑似修改/写操作命令，请复核：")
         for warn in readonly_shell_write_warnings[:5]:
@@ -2589,9 +2594,11 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         mark_reviewed=args.mark_reviewed,
     )
     sc = res["signal_counts"]
+    backlog = int(res.get("unscanned_backlog_count") or 0)
+    backlog_hint = f"，尚余未审 {backlog} 个" if backlog > 0 else ""
     lines = [
         f"=== 项目控制台自迭代体检（{'只读模式' if res['read_only'] else '已更新复盘游标'}） ===",
-        f"扫描新增会话：{res['scanned_count']} 个（控制台 {res['console_count']} / 员工 {res['worker_count']}，跳过已复盘 {res['skipped_reviewed_count']}）",
+        f"扫描新增会话：{res['scanned_count']} 个（控制台 {res['console_count']} / 员工 {res['worker_count']}，跳过已复盘 {res['skipped_reviewed_count']}{backlog_hint}）",
         f"信号汇总：用户纠偏={sc['user_corrections']} | 黑话/边界={sc['jargon_or_boundary']} | 阻塞/未唤醒={sc['blocking_or_unawakened']} | 高水位膨胀={sc['high_watermark_bloat']} | 工具摩擦={sc['tool_friction']}",
     ]
     advices = res.get("model_advices") or []
