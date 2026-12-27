@@ -79,9 +79,11 @@ _GIT_GLOBAL_OPTS_WITH_ARG = frozenset({
     "--work-tree",
     "--namespace",
     "--super-prefix",
-    "--config-env",
-    "--exec-path",
     "--attr-source",
+})
+_GIT_DANGEROUS_GLOBAL_OPTS = frozenset({
+    "--exec-path",
+    "--config-env",
 })
 _GIT_SAFE_CONFIG_OVERRIDE_KEYS = frozenset({
     "core.quotepath",
@@ -92,6 +94,8 @@ _GIT_WRITE_SUBCOMMANDS = frozenset({
     "add",
     "commit",
     "push",
+    "pull",
+    "fetch",
     "merge",
     "rebase",
     "reset",
@@ -113,6 +117,8 @@ _GIT_WRITE_SUBCOMMANDS = frozenset({
     "gc",
     "prune",
     "repack",
+    "pack-refs",
+    "format-patch",
     "filter-branch",
     "filter-repo",
 })
@@ -125,6 +131,33 @@ _GIT_WORKTREE_WRITE_SUBCMDS = frozenset({
     "unlock",
     "prune",
     "repair",
+})
+_GIT_NOTES_WRITE_SUBCMDS = frozenset({"add", "append", "edit", "remove", "copy", "merge", "prune"})
+_GIT_SUBMODULE_READONLY_SUBCMDS = frozenset({"status", "summary"})
+_GIT_MAINTENANCE_WRITE_SUBCMDS = frozenset({"run", "start", "stop", "register", "unregister"})
+_GIT_BUNDLE_WRITE_SUBCMDS = frozenset({"create", "unbundle"})
+_GIT_OUTPUT_OPT_RE = re.compile(r"^--out(?:p(?:u(?:t)?)?)?(?:=.*)?$", re.IGNORECASE)
+_GIT_BRANCH_READONLY_FLAGS = frozenset({
+    "--list",
+    "-l",
+    "--show-current",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+})
+_GIT_TAG_READONLY_FLAGS = frozenset({
+    "--list",
+    "-l",
+    "--verify",
+    "-v",
+    "-n",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
 })
 _SHELL_WRAPPER_NAMES = frozenset({
     "bash",
@@ -247,19 +280,31 @@ def is_readonly_safe_report_path(
     """判断只读员工触碰的路径是否属于允许的安全回报/临时摘要路径。
 
     仅放行：
-    1) state_dir/companies/<company_id>/tasks/ 与 tickets/ 下的文件，以及 reports/ 下的安全文本文件（.md/.txt/.json）；
-    2) brain_root/<conv_id>/ 下非 .system_generated 的安全文本摘要/报告（.txt/.md）；
+    1) state_dir/companies/<company_id>/tasks/、tickets/ 与 reports/ 下的安全文本文件（.md/.txt/.json）；
+    2) brain_root/<conv_id>/ 下非隐藏目录内的非隐藏安全文本摘要/报告（.txt/.md）；
     3) 系统临时目录（%TEMP%/TMP/TMPDIR/tempfile.gettempdir()//tmp）下的临时文件。
 
-    严格拒绝 state.json / constraints.md / .state.lock、worktrees/、插件源码目录、业务工作区文件、
-    可执行脚本、路径穿越 .. 以及跨项目/跨会话路径。
+    严格拒绝控制字符/NUL 字节、尾随空格/点、隐藏目录/文件、state.json / constraints.md / .state.lock、
+    worktrees/、插件源码目录、业务工作区文件、可执行脚本、路径穿越 .. 以及跨项目/跨会话路径。
     """
-    raw = str(file_path or "").strip().strip('"').strip("'")
-    if not raw or not os.path.isabs(raw):
+    raw_input = str(file_path or "")
+    # 严格拦截 NUL 字节及任何控制字符（在 strip/realpath 之前 fail-closed）
+    if any(ord(ch) < 32 for ch in raw_input):
         return False
 
-    # 拒绝 NTFS 备用数据流等带冒号伪装路径
-    if ":" in os.path.splitdrive(raw)[1]:
+    # 在 strip() 之前检查尾随空格/点与 ADS 冒号，防止 "a.md " 被 strip() 静默放行
+    raw_unstripped = raw_input
+    if len(raw_unstripped) >= 2 and raw_unstripped[0] == raw_unstripped[-1] and raw_unstripped[0] in ('"', "'"):
+        raw_unstripped = raw_unstripped[1:-1]
+    raw_rest_orig = os.path.splitdrive(raw_unstripped)[1]
+    if ":" in raw_rest_orig:
+        return False
+    raw_parts_orig = [p for p in re.split(r"[\\/]+", raw_rest_orig) if p]
+    if any(p not in (".", "..") and (p.endswith(" ") or p.endswith(".")) for p in raw_parts_orig):
+        return False
+
+    raw = raw_unstripped.strip()
+    if not raw or not os.path.isabs(raw):
         return False
 
     try:
@@ -268,6 +313,8 @@ def is_readonly_safe_report_path(
         return False
 
     base_name = os.path.basename(real_p).lower()
+    if not base_name or base_name.endswith(" ") or base_name.endswith("."):
+        return False
     if base_name in _READONLY_FORBIDDEN_BASENAMES:
         return False
 
@@ -286,8 +333,8 @@ def is_readonly_safe_report_path(
             if real_p == denied_real or _is_subpath(real_p, denied_real):
                 return False
 
-    # 3) 项目状态目录下仅放行当前项目的 tasks/、tickets/ 与 reports/（reports 仅限 .md/.txt/.json），
-    #    严禁 worktrees/ 及其他任何状态文件
+    # 3) 项目状态目录下仅放行当前项目的 tasks/、tickets/ 与 reports/（统一仅限 .md/.txt/.json，
+    #    严禁隐藏目录/隐藏文件、worktrees/ 及其他任何状态文件）
     if state_dir:
         state_real = _norm_real_abs(state_dir)
         if real_p == state_real or _is_subpath(real_p, state_real):
@@ -295,17 +342,17 @@ def is_readonly_safe_report_path(
             if not cid or os.sep in cid or "/" in cid or ".." in cid:
                 return False
             comp_real = os.path.join(state_real, "companies", os.path.normcase(cid))
-            tasks_real = _norm_real_abs(os.path.join(comp_real, "tasks"))
-            tickets_real = _norm_real_abs(os.path.join(comp_real, "tickets"))
-            reports_real = _norm_real_abs(os.path.join(comp_real, "reports"))
-            if _is_subpath(real_p, tasks_real) or _is_subpath(real_p, tickets_real):
-                return True
-            if _is_subpath(real_p, reports_real):
-                ext = os.path.splitext(base_name)[1].lower()
-                return ext in _READONLY_REPORT_ALLOWED_EXTS
+            for sub_name in ("tasks", "tickets", "reports"):
+                sub_real = _norm_real_abs(os.path.join(comp_real, sub_name))
+                if _is_subpath(real_p, sub_real):
+                    rel_parts = os.path.relpath(real_p, sub_real).replace("\\", "/").split("/")
+                    if any(part.startswith(".") or part.endswith(" ") or part.endswith(".") for part in rel_parts):
+                        return False
+                    ext = os.path.splitext(base_name)[1].lower()
+                    return ext in _READONLY_REPORT_ALLOWED_EXTS
             return False
 
-    # 4) 宿主会话产物目录下仅放行本会话非 .system_generated 的安全文本报告/摘要（.txt|.md）
+    # 4) 宿主会话产物目录下仅放行本会话非隐藏目录内的安全文本报告/摘要（.txt|.md）
     if brain_root:
         brain_real = _norm_real_abs(brain_root)
         if real_p == brain_real or _is_subpath(real_p, brain_real):
@@ -316,7 +363,7 @@ def is_readonly_safe_report_path(
             if not _is_subpath(real_p, conv_real):
                 return False
             rel_parts = os.path.relpath(real_p, conv_real).replace("\\", "/").split("/")
-            if any(part.lower() == ".system_generated" for part in rel_parts):
+            if any(part.startswith(".") or part.endswith(" ") or part.endswith(".") for part in rel_parts):
                 return False
             return bool(_BRAIN_REPORT_BASENAME_RE.match(os.path.basename(real_p)))
 
@@ -519,8 +566,15 @@ def run_git_audit(
     }
 
 
-def _split_shell_quote_aware(text: str, split_pipes: bool = False) -> List[str]:
-    """按语句分隔符（; / && / || / 换行，及可选 |）做引号与括号感知切分。"""
+def _split_shell_quote_aware(
+    text: str,
+    split_pipes: bool = False,
+    ps_backslash_literal: bool = False,
+) -> List[str]:
+    """按语句分隔符（; / && / || / 换行，及可选 |）做引号与括号感知切分。
+
+    当 `ps_backslash_literal=True` 时按 PowerShell 双引号规则解析（`\\` 为字面字符，仅 `` ` `` 转义）。
+    """
     parts: List[str] = []
     buf: List[str] = []
     quote = ""
@@ -539,12 +593,24 @@ def _split_shell_quote_aware(text: str, split_pipes: bool = False) -> List[str]:
                     continue
                 quote = ""
             elif quote == '"':
-                if ch == "\\" and i + 1 < n:
-                    buf.append(text[i + 1])
-                    i += 2
-                    continue
-                if ch == '"':
-                    quote = ""
+                if ps_backslash_literal:
+                    if ch == "`" and i + 1 < n:
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"' and i + 1 < n and text[i + 1] == '"':
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        quote = ""
+                else:
+                    if ch == "\\" and i + 1 < n:
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        quote = ""
             i += 1
             continue
 
@@ -595,8 +661,8 @@ def _split_shell_quote_aware(text: str, split_pipes: bool = False) -> List[str]:
     return parts
 
 
-def _tokenize_shell_args(text: str) -> List[str]:
-    """引号与括号感知的参数切分（用于 PowerShell/POSIX 临时路径检查）。"""
+def _tokenize_shell_args(text: str, ps_backslash_literal: bool = False) -> List[str]:
+    """引号与括号感知的参数切分（用于 PowerShell/POSIX 临时路径及 Git 命令检查）。"""
     tokens: List[str] = []
     buf: List[str] = []
     quote = ""
@@ -614,12 +680,24 @@ def _tokenize_shell_args(text: str) -> List[str]:
                     continue
                 quote = ""
             elif quote == '"':
-                if ch == "\\" and i + 1 < n:
-                    buf.append(text[i + 1])
-                    i += 2
-                    continue
-                if ch == '"':
-                    quote = ""
+                if ps_backslash_literal:
+                    if ch == "`" and i + 1 < n:
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"' and i + 1 < n and text[i + 1] == '"':
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        quote = ""
+                else:
+                    if ch == "\\" and i + 1 < n:
+                        buf.append(text[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        quote = ""
             i += 1
             continue
         if ch in ("'", '"'):
@@ -1245,6 +1323,11 @@ def _git_tokens_is_write(args: List[str]) -> bool:
         if tok == "--":
             i += 1
             break
+        tok_low = tok.lower()
+        if tok_low in _GIT_DANGEROUS_GLOBAL_OPTS or any(
+            tok_low.startswith(opt + "=") for opt in _GIT_DANGEROUS_GLOBAL_OPTS
+        ):
+            return True
         if tok in _GIT_GLOBAL_OPTS_WITH_ARG:
             if tok == "-c":
                 if i + 1 >= n:
@@ -1283,17 +1366,24 @@ def _git_tokens_is_write(args: List[str]) -> bool:
         return True
 
     if subcmd == "stash":
-        sub_action = ""
+        # 紧随 stash 后的首个参数必须直接为 list/show，此前出现任何选项（如 -m list / -u list）一律判写
+        if not rest:
+            return True
+        sub_action = rest[0].lower()
+        if sub_action not in _GIT_STASH_READONLY_SUBCMDS:
+            return True
+        if any(_GIT_OUTPUT_OPT_RE.match(t) for t in rest[1:]):
+            return True
+        return False
+
+    if subcmd in ("diff", "log", "show", "archive"):
         for t in rest:
-            if t == "--":
-                break
-            if t.startswith("-"):
-                continue
-            sub_action = t.lower()
-            break
-        if sub_action in _GIT_STASH_READONLY_SUBCMDS:
-            return False
-        return True
+            tl = t.lower()
+            if _GIT_OUTPUT_OPT_RE.match(tl):
+                return True
+            if subcmd == "archive" and (tl == "-o" or (tl.startswith("-o") and not tl.startswith("--"))):
+                return True
+        return False
 
     if subcmd == "config":
         return _git_config_args_is_write(rest)
@@ -1307,37 +1397,120 @@ def _git_tokens_is_write(args: List[str]) -> bool:
             return t.lower() in _GIT_WORKTREE_WRITE_SUBCMDS
         return False
 
-    if subcmd == "branch":
+    if subcmd == "notes":
         for t in rest:
             if t == "--":
                 break
-            if t in ("--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream", "--edit-description"):
+            if t.startswith("-"):
+                continue
+            return t.lower() in _GIT_NOTES_WRITE_SUBCMDS
+        return False
+
+    if subcmd == "submodule":
+        for t in rest:
+            if t == "--":
+                break
+            if t.startswith("-"):
+                continue
+            return t.lower() not in _GIT_SUBMODULE_READONLY_SUBCMDS
+        return False
+
+    if subcmd == "maintenance":
+        for t in rest:
+            if t == "--":
+                break
+            if t.startswith("-"):
+                continue
+            return t.lower() in _GIT_MAINTENANCE_WRITE_SUBCMDS
+        return False
+
+    if subcmd == "bundle":
+        for t in rest:
+            if t == "--":
+                break
+            if t.startswith("-"):
+                continue
+            return t.lower() in _GIT_BUNDLE_WRITE_SUBCMDS
+        return False
+
+    if subcmd == "branch":
+        has_readonly_flag = False
+        pos_args: List[str] = []
+        after_dd = False
+        for t in rest:
+            if after_dd:
+                pos_args.append(t)
+                continue
+            if t == "--":
+                after_dd = True
+                continue
+            tl = t.lower()
+            if tl in (
+                "--delete",
+                "--move",
+                "--copy",
+                "--force",
+                "--set-upstream-to",
+                "--unset-upstream",
+                "--edit-description",
+                "--create-reflog",
+            ) or tl.startswith("--set-upstream-to="):
                 return True
-            if t.startswith("--set-upstream-to="):
-                return True
+            if tl in _GIT_BRANCH_READONLY_FLAGS or any(
+                tl.startswith(f + "=") for f in ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at")
+            ):
+                has_readonly_flag = True
+                continue
             if t.startswith("-") and not t.startswith("--"):
-                if any(ch in "dDmMcC" for ch in t[1:]):
+                if any(ch in "dDmMcCf" for ch in t[1:]):
                     return True
+                if "l" in t[1:]:
+                    has_readonly_flag = True
+                continue
+            if not t.startswith("-"):
+                pos_args.append(t)
+        if pos_args and not has_readonly_flag:
+            return True
         return False
 
     if subcmd == "tag":
+        has_readonly_flag = False
+        pos_args = []
+        after_dd = False
         for t in rest:
+            if after_dd:
+                pos_args.append(t)
+                continue
             if t == "--":
-                break
-            if t in ("--annotate", "--delete", "--force", "--sign", "--message", "--file"):
+                after_dd = True
+                continue
+            tl = t.lower()
+            if tl in ("--annotate", "--delete", "--force", "--sign", "--message", "--file") or any(
+                tl.startswith(opt + "=") for opt in ("--message", "--file")
+            ):
                 return True
-            if any(t.startswith(opt + "=") for opt in ("--message", "--file")):
-                return True
+            if tl in _GIT_TAG_READONLY_FLAGS or any(
+                tl.startswith(f + "=") for f in ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at")
+            ):
+                has_readonly_flag = True
+                continue
             if t.startswith("-") and not t.startswith("--"):
                 if any(ch in "adfsumF" for ch in t[1:]):
                     return True
+                if any(ch in "lvn" for ch in t[1:]):
+                    has_readonly_flag = True
+                continue
+            if not t.startswith("-"):
+                pos_args.append(t)
+        if pos_args and not has_readonly_flag:
+            return True
         return False
 
     return False
 
 
-def _extract_embedded_subcommands(seg: str) -> List[str]:
-    """提取引号外 `(...)` / `{...}` 及非单引号内 `$(...)` / 反引号命令替换文本。"""
+def _extract_embedded_subcommands(seg: str, ps_backslash_literal: bool = False) -> List[str]:
+    """提取引号外 `(...)` / `{...}` 及非单引号内 `$(...)` / POSIX 反引号命令替换文本。"""
     found: List[str] = []
     quote = ""
     i = 0
@@ -1354,13 +1527,40 @@ def _extract_embedded_subcommands(seg: str) -> List[str]:
             continue
 
         if quote == '"':
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == '"':
-                quote = ""
-                i += 1
-                continue
+            if ps_backslash_literal:
+                if ch == "`" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"' and i + 1 < n and seg[i + 1] == '"':
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+                    i += 1
+                    continue
+            else:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = ""
+                    i += 1
+                    continue
+                if ch == "`":
+                    j = i + 1
+                    while j < n:
+                        if seg[j] == "\\" and j + 1 < n:
+                            j += 2
+                            continue
+                        if seg[j] == "`":
+                            break
+                        j += 1
+                    if j < n:
+                        inner = seg[i + 1 : j].strip()
+                        if inner:
+                            found.append(inner)
+                        i = j + 1
+                        continue
             if ch == "$" and i + 1 < n and seg[i + 1] == "(":
                 depth = 1
                 j = i + 2
@@ -1429,7 +1629,7 @@ def _extract_embedded_subcommands(seg: str) -> List[str]:
     return found
 
 
-def _split_single_amp_outside_quotes(seg: str) -> List[str]:
+def _split_single_amp_outside_quotes(seg: str, ps_backslash_literal: bool = False) -> List[str]:
     """切分 cmd 风格的 `cmd1 & cmd2`（保留段首 `&` 调用符与 `>&1` / `&&`）。"""
     parts: List[str] = []
     buf: List[str] = []
@@ -1448,12 +1648,24 @@ def _split_single_amp_outside_quotes(seg: str) -> List[str]:
                     continue
                 quote = ""
             elif quote == '"':
-                if ch == "\\" and i + 1 < n:
-                    buf.append(seg[i + 1])
-                    i += 2
-                    continue
-                if ch == '"':
-                    quote = ""
+                if ps_backslash_literal:
+                    if ch == "`" and i + 1 < n:
+                        buf.append(seg[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"' and i + 1 < n and seg[i + 1] == '"':
+                        buf.append(seg[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        quote = ""
+                else:
+                    if ch == "\\" and i + 1 < n:
+                        buf.append(seg[i + 1])
+                        i += 2
+                        continue
+                    if ch == '"':
+                        quote = ""
             i += 1
             continue
         if ch in ("'", '"'):
@@ -1488,18 +1700,18 @@ def _split_single_amp_outside_quotes(seg: str) -> List[str]:
     return parts
 
 
-def _stmt_has_git_write(stmt: str, _depth: int = 0) -> bool:
-    """引号感知地解析语句与管道段头，精准识别真实 `git` 写操作并避免搜索/打印参数误报。"""
+def _stmt_has_git_write_track(stmt: str, ps_backslash_literal: bool, _depth: int = 0) -> bool:
+    """按指定引号规则单轨解析语句与管道段头，识别真实 `git` 写操作。"""
     if not stmt or _depth > 4:
         return False
-    for raw_pipe_seg in _split_shell_quote_aware(stmt, split_pipes=True):
-        for seg in _split_single_amp_outside_quotes(raw_pipe_seg):
+    for raw_pipe_seg in _split_shell_quote_aware(stmt, split_pipes=True, ps_backslash_literal=ps_backslash_literal):
+        for seg in _split_single_amp_outside_quotes(raw_pipe_seg, ps_backslash_literal=ps_backslash_literal):
             if not seg:
                 continue
-            for inner in _extract_embedded_subcommands(seg):
+            for inner in _extract_embedded_subcommands(seg, ps_backslash_literal=ps_backslash_literal):
                 if _stmt_has_git_write(inner, _depth + 1):
                     return True
-            tokens = _tokenize_shell_args(seg)
+            tokens = _tokenize_shell_args(seg, ps_backslash_literal=ps_backslash_literal)
             if not tokens:
                 continue
             idx = 0
@@ -1513,8 +1725,30 @@ def _stmt_has_git_write(stmt: str, _depth: int = 0) -> bool:
                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
                     idx += 1
                     continue
-                if tok_base in ("env", "command", "exec", "time"):
+                if tok_base in ("command", "exec", "time", "call", "builtin"):
                     idx += 1
+                    continue
+                if tok_base == "env":
+                    idx += 1
+                    while idx < len(tokens):
+                        opt = _strip_single_outer_pair(tokens[idx])
+                        if opt == "--":
+                            idx += 1
+                            break
+                        if opt in ("-u", "--unset", "-C", "--chdir"):
+                            idx += 2
+                            continue
+                        if opt in ("-S", "--split-string"):
+                            if idx + 1 < len(tokens):
+                                split_cmd = _strip_single_outer_pair(tokens[idx + 1])
+                                if _stmt_has_git_write(split_cmd, _depth + 1):
+                                    return True
+                            idx += 2
+                            continue
+                        if opt.startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", opt):
+                            idx += 1
+                            continue
+                        break
                     continue
                 if tok_base in ("sudo", "nice"):
                     idx += 1
@@ -1535,15 +1769,56 @@ def _stmt_has_git_write(stmt: str, _depth: int = 0) -> bool:
             if cmd_name in ("git", "git.exe"):
                 if _git_tokens_is_write(tokens[idx + 1 :]):
                     return True
+            elif cmd_name in ("iex", "invoke-expression"):
+                tail_tokens = tokens[idx + 1 :]
+                if tail_tokens and _strip_single_outer_pair(tail_tokens[0]).lower() == "-command":
+                    tail_tokens = tail_tokens[1:]
+                if tail_tokens:
+                    if _stmt_has_git_write(_strip_single_outer_pair(tail_tokens[0]), _depth + 1):
+                        return True
+                    if len(tail_tokens) > 1 and _stmt_has_git_write(" ".join(tail_tokens), _depth + 1):
+                        return True
             elif cmd_name in _SHELL_WRAPPER_NAMES:
-                for j in range(idx + 1, len(tokens) - 1):
+                is_posix_sh = cmd_name in ("bash", "sh", "zsh")
+                is_cmd_sh = cmd_name in ("cmd", "cmd.exe")
+                for j in range(idx + 1, len(tokens)):
                     flag = _strip_single_outer_pair(tokens[j]).lower()
-                    if flag in ("-c", "/c", "-command", "-encodedcommand"):
-                        inner_cmd = _strip_single_outer_pair(tokens[j + 1])
-                        if _stmt_has_git_write(inner_cmd, _depth + 1):
+                    matched_exec_flag = (
+                        (is_posix_sh and (flag == "-c" or bool(re.fullmatch(r"-[a-z]*c[a-z]*", flag))))
+                        or (is_cmd_sh and flag in ("/c", "/k", "-c", "-k"))
+                        or (not is_posix_sh and not is_cmd_sh and flag in ("-c", "-command", "-encodedcommand", "-enc"))
+                    )
+                    if not matched_exec_flag:
+                        continue
+                    tail_tokens = tokens[j + 1 :]
+                    if not tail_tokens:
+                        break
+                    if flag in ("-encodedcommand", "-enc") and not is_posix_sh and not is_cmd_sh:
+                        import base64
+                        raw_b64 = _strip_single_outer_pair(tail_tokens[0])
+                        try:
+                            decoded = base64.b64decode(raw_b64, validate=True).decode("utf-16le", errors="strict")
+                        except Exception:
+                            decoded = ""
+                        if decoded and _stmt_has_git_write(decoded, _depth + 1):
                             return True
                         break
+                    # 统一递归检测剩余整段（修复无引号 -Command git reset --hard / cmd /c git add . 截断）
+                    if _stmt_has_git_write(_strip_single_outer_pair(tail_tokens[0]), _depth + 1):
+                        return True
+                    if len(tail_tokens) > 1 and _stmt_has_git_write(" ".join(tail_tokens), _depth + 1):
+                        return True
+                    break
     return False
+
+
+def _stmt_has_git_write(stmt: str, _depth: int = 0) -> bool:
+    """fail-closed 双轨扫描：同时按 POSIX 与 PowerShell 双引号规则检测真实 `git` 写操作。"""
+    if not stmt or _depth > 4:
+        return False
+    return _stmt_has_git_write_track(stmt, ps_backslash_literal=False, _depth=_depth) or _stmt_has_git_write_track(
+        stmt, ps_backslash_literal=True, _depth=_depth
+    )
 
 
 def detect_readonly_shell_write_warnings(

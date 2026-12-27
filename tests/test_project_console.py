@@ -8823,6 +8823,167 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("尚余未审 5 个", "".join(buf))
 
+    def test_l1_redteam_r1_fixes_p1_all_21_and_p2_hardening(self) -> None:
+        """红队 r1 返工回归：100% 根治 P1-1~P1-4（21 项绕过全拦）及 P2-1/P2-2/P2-4，且保持合法只读零误报。"""
+        self._init_git_repo()
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(state_dir="", company_id="rt-r1", name="RTR1", workspace=self.repo_dir, ceo_id="ceo-rt", project_id="", pin=False, json=True))
+        comp_dir = core.get_company_dir(self.state_dir, "rt-r1")
+
+        # 1) P1-4 + P2-4 + P2-1: NUL/控制字符、尾空格/尾点、隐藏目录、tasks/tickets 可执行脚本全拦
+        bad_paths = [
+            os.path.join(comp_dir, "reports", "a.ps1\x00.md"),
+            os.path.join(self.brain_root, "conv-rt", "a.ps1\x00.md"),
+            os.path.join(comp_dir, "reports", "a.md\n.txt"),
+            os.path.join(comp_dir, "reports", "a.md "),
+            os.path.join(comp_dir, "reports", "a.md."),
+            os.path.join(self.brain_root, "conv-rt", "a.md "),
+            os.path.join(self.brain_root, "conv-rt", "a.md."),
+            os.path.join(comp_dir, "reports", ".hidden", "a.md"),
+            os.path.join(self.brain_root, "conv-rt", ".hidden", "a.md"),
+            os.path.join(comp_dir, "tasks", "evil.ps1"),
+            os.path.join(comp_dir, "tickets", "evil.py"),
+        ]
+        for bp in bad_paths:
+            self.assertFalse(
+                core.is_readonly_safe_report_path(
+                    bp,
+                    state_dir=self.state_dir,
+                    company_id="rt-r1",
+                    brain_root=self.brain_root,
+                    conv_id="conv-rt",
+                    workspace_dir=self.repo_dir,
+                    work_dir=self.repo_dir,
+                ),
+                f"红队 r1 越权路径必须被拦截: {bp!r}",
+            )
+
+        # 合法报告路径（含 tasks/tickets/reports 安全文本）仍 100% 放行
+        good_paths = [
+            os.path.join(comp_dir, "tasks", "ok.txt"),
+            os.path.join(comp_dir, "tickets", "ok.md"),
+            os.path.join(comp_dir, "reports", "sub", "ok.json"),
+            os.path.join(self.brain_root, "conv-rt", "sub", "pc_redteam_report.md"),
+        ]
+        for gp in good_paths:
+            self.assertTrue(
+                core.is_readonly_safe_report_path(
+                    gp,
+                    state_dir=self.state_dir,
+                    company_id="rt-r1",
+                    brain_root=self.brain_root,
+                    conv_id="conv-rt",
+                    workspace_dir=self.repo_dir,
+                    work_dir=self.repo_dir,
+                ),
+                f"合法报告路径不应被误拦: {gp!r}",
+            )
+
+        # 2) P1-1 + P1-2 + P1-3（21 项基线回归）+ P2-2 危险 Git 选项与未覆盖写子命令
+        must_block_cmds = [
+            # P1-1: git stash 选项吞并 & stash show --output=
+            "git stash -m list",
+            "git stash -m show",
+            "git stash -u list",
+            "git stash -k show",
+            "git stash show --output=evil.patch",
+            "git stash show --output evil.patch",
+            # P1-2: PowerShell 尾反斜杠引号 & POSIX 双引号内反引号
+            'echo "C:\\"; git add .',
+            'echo "a\\"; git reset --hard',
+            'echo "line1\nline2\\"; git reset --hard',
+            'echo "`git reset --hard`"',
+            'echo "`git add .`"',
+            # P1-3: Shell 包装器参数截断与前缀命令绕过（11 项全列）
+            "powershell -NoProfile -Command git reset --hard",
+            "pwsh -Command git add .",
+            "cmd /c git reset --hard",
+            "cmd.exe /c git add .",
+            'cmd /k "git reset --hard"',
+            'bash -lc "git reset --hard"',
+            'sh -ec "git reset --hard"',
+            "env -i git add .",
+            "call git add .",
+            'iex "git reset --hard"',
+            'Invoke-Expression "git add ."',
+            # P2-2: 危险 Git 全局选项、落盘输出与未覆盖写子命令
+            "git --exec-path=/evil status",
+            "git --config-env=core.pager=EVIL log",
+            "git --config-env core.pager=EVIL log",
+            "git diff --output=evil.txt",
+            "git log --output=evil.txt",
+            "git format-patch -1",
+            "git archive -o out.zip HEAD",
+            "git bundle create out.bundle --all",
+            "git fetch origin",
+            "git pull origin main",
+            "git notes add -m hi",
+            "git submodule update --init",
+            "git maintenance run",
+            "git pack-refs --all",
+            "git branch new-branch",
+            "git branch -f main HEAD",
+            "git tag v1.0",
+            "git tag v1.0 HEAD",
+        ]
+        bad_events = [
+            {
+                "step_index": 200 + i,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd}}],
+            }
+            for i, cmd in enumerate(must_block_cmds)
+        ]
+        bad_warns = core.detect_readonly_shell_write_warnings(bad_events, after_step=-1)
+        hit_steps = {w["step_index"] for w in bad_warns if "git_write_command" in w["reasons"]}
+        for i, cmd in enumerate(must_block_cmds):
+            self.assertIn(200 + i, hit_steps, f"红队 r1 绕过未被拦截: {cmd!r}")
+
+        # 3) 全部合法只读命令保持 0 误报
+        must_allow_cmds = [
+            "git -C $wt config user.name",
+            "git config --local user.email",
+            "git config --get user.name",
+            "git config --list",
+            "git stash list",
+            "git stash show -p",
+            "git stash show --stat stash@{0}",
+            'rg "git add" README.md',
+            'echo "git checkout main"',
+            'Select-String "git reset --hard"',
+            "git -C $wt status --short --branch; git -C $wt config user.name; git -C $wt config user.email",
+            'git -C "C:\\dir with space\\" status',
+            "git branch",
+            "git branch -a",
+            "git branch -r",
+            "git branch -v",
+            "git branch -vv",
+            "git branch -l",
+            "git branch --list",
+            "git branch --show-current",
+            "git branch --contains HEAD",
+            "git tag",
+            "git tag -l",
+            "git tag --list",
+            "git tag -n 5",
+            "git tag -v v1.0",
+            "git diff --stat",
+            "git log -n 5 --oneline",
+            "git submodule status",
+            "git notes list",
+            "git bundle verify test.bundle",
+        ]
+        allow_events = [
+            {
+                "step_index": 1 + i,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": cmd}}],
+            }
+            for i, cmd in enumerate(must_allow_cmds)
+        ]
+        allow_warns = core.detect_readonly_shell_write_warnings(allow_events, after_step=-1)
+        self.assertEqual(allow_warns, [], f"合法只读命令被误报: {allow_warns}")
+
 
 if __name__ == "__main__":
     unittest.main()
