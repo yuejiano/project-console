@@ -494,9 +494,9 @@ def classify_model_family(raw_model: str) -> Tuple[str, str]:
         return "neon", "Gemini Neon"
     if any(tok in norm for tok in ("helium", "m556", "m557", "m558", "m559")):
         return "helium", "Gemini Helium"
-    if any(tok in norm for tok in ("carbon", "m427", "m437", "m438", "m667")):
+    if any(tok in norm for tok in ("carbon", "m427", "m437", "m438", "m667")) or norm == "geminiproorchestrator":
         return "carbon", "Gemini Carbon"
-    if any(tok in norm for tok in ("hydrogen", "m525", "m528")):
+    if any(tok in norm for tok in ("hydrogen", "m525", "m526", "m527", "m528")):
         return "hydrogen", "Gemini Hydrogen"
     return "other", str(raw_model).strip()
 
@@ -758,7 +758,7 @@ def recommend_console_model(
     complex_ratio = round(complex_turns / window_size, 3) if window_size > 0 else 0.0
     complex_call_ratio = round(complex_calls / total_calls, 3) if total_calls > 0 else 0.0
 
-    # 按近 6 轮窗口过滤活跃员工，并区分只读例行运维 vs 高危写运维变更
+    # 按近 6 轮窗口过滤活跃/当前班次员工（跳过已 archived 的前序旧班历史员工），并区分只读例行运维 vs 高危写运维变更
     workers = comp.get("workers") if isinstance(comp.get("workers"), dict) else {}
     relevant_workers: Dict[str, Any] = {}
     all_workers_idle = True
@@ -767,9 +767,11 @@ def recommend_console_model(
         if not isinstance(w, dict):
             continue
         w_status = str(w.get("status") or "")
+        if w_status == "archived":
+            continue
         if w_status in ("working", "review", "blocked"):
             has_active_workers = True
-        if w_status != "archived" and w_status != "idle":
+        if w_status != "idle":
             all_workers_idle = False
         if window_start_ts is not None:
             end_ts: Optional[float] = None
@@ -854,6 +856,8 @@ def recommend_console_model(
             continue
         if wid in relevant_workers:
             continue
+        if str(w.get("status") or "") == "archived":
+            continue
         rec_rework = _recent_accepted_rework(w)
         if rec_rework > 0:
             rework_total += rec_rework
@@ -897,7 +901,7 @@ def recommend_console_model(
     in_same_or_recent_switch_gen = last_switch_gen is None or last_switch_gen == current_gen
     upgrade_cooldown_active = False
     upgrade_cooldown_reason = ""
-    if model_family == "neon" and switch_to_family == "neon" and in_same_or_recent_switch_gen:
+    if model_family in ("neon", "carbon") and switch_to_family == model_family and in_same_or_recent_switch_gen:
         turns_too_few = total_turns < AUTO_SWITCH_UPGRADE_COOLDOWN_TURNS
         too_recent_and_light = (
             switch_elapsed_minutes is not None
@@ -959,6 +963,7 @@ def recommend_console_model(
         "avg_tokens_per_call_recent": health.get("avg_tokens_per_call_recent"),
         "mixed_orchestrator": mixed_orchestrator,
         "user_turns_total": int(health.get("user_turns_total") or total_turns),
+        "current_model_tier": _rpc.get_model_tier_rank(latest_model),
     }
 
     verdict = MODEL_ADVICE_KEEP
@@ -984,6 +989,22 @@ def recommend_console_model(
         verdict = MODEL_ADVICE_INSUFFICIENT
         reasons.append(f"有效轮次仅 {total_turns} 轮（不满 {MODEL_ADVICE_MIN_TURNS} 轮），样本暂不足")
         advice_text = "当前对话轮次还不多，样本不足以给出升降级建议，先维持当前模型即可。"
+    elif model_family == "carbon":
+        # Carbon 为顶配规划家族（档位高于 Neon），绝不误判为低阶模型或建议升级到 Neon，也不贸然自动降级
+        verdict = MODEL_ADVICE_KEEP
+        if (
+            peak_concurrency >= 3
+            or high_risk_prod_ops
+            or user_corrections > 0
+            or rework_max >= 2
+            or pollution_level == "HIGH"
+            or routine_ratio < 0.65
+        ):
+            reasons.append("当前已是顶配规划模型 Gemini Carbon（档位高于 Neon），适合继续攻坚把关")
+            advice_text = "当前控制台运行在顶配规划模型 Gemini Carbon（高于 Neon），继续保持当前顶配稳住复杂决策与质量。"
+        else:
+            reasons.append("当前已是顶配规划模型 Gemini Carbon（档位高于 Neon），暂维持现状")
+            advice_text = "当前控制台运行在顶配规划模型 Gemini Carbon（高于 Neon），暂维持现状即可（如需省额可手动切换）。"
     elif model_family == "neon":
         if upgrade_cooldown_active:
             verdict = MODEL_ADVICE_KEEP
@@ -1866,6 +1887,7 @@ def calibrate_from_local_history(
 
     profile_path = get_profile_path(app_data_dir)
     existing_default_worker_model = ""
+    existing_role_worker_models: Dict[str, str] = {}
     existing_stateful_tools: List[str] = []
     existing_auto_model_switch: Optional[bool] = None
     if os.path.isfile(profile_path):
@@ -1876,6 +1898,12 @@ def calibrate_from_local_history(
                 raw_dwm = old_prof.get("default_worker_model")
                 if isinstance(raw_dwm, str) and raw_dwm.strip():
                     existing_default_worker_model = raw_dwm.strip()
+                raw_rwm = old_prof.get("role_worker_models")
+                if isinstance(raw_rwm, dict):
+                    for rk, rv in raw_rwm.items():
+                        rk_clean = str(rk or "").strip().lower()
+                        if rk_clean and isinstance(rv, str) and rv.strip():
+                            existing_role_worker_models[rk_clean] = rv.strip()
                 raw_st = old_prof.get("stateful_tools")
                 if isinstance(raw_st, list):
                     existing_stateful_tools = [str(x).strip() for x in raw_st if str(x).strip()]
@@ -1896,6 +1924,8 @@ def calibrate_from_local_history(
     }
     if existing_default_worker_model:
         profile["default_worker_model"] = existing_default_worker_model
+    if existing_role_worker_models:
+        profile["role_worker_models"] = existing_role_worker_models
     if existing_auto_model_switch is not None:
         profile["auto_model_switch"] = existing_auto_model_switch
     _atomic_write_json(profile_path, profile, prefix=".profile_")

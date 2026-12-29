@@ -29,6 +29,18 @@ DEFAULT_WORKER_MODEL = "gemini-helium-high"
 DEFAULT_WORKER_MODEL_ENUM = "MODEL_PLACEHOLDER_M556"
 DEFAULT_WORKER_MODEL_LABEL = "Gemini Helium (High)"
 
+HIGH_TIER_WORKER_ROLES = frozenset({"reviewer", "architect"})
+HIGH_TIER_WORKER_MODEL = "gemini-4-neon-high"
+HIGH_TIER_WORKER_MODEL_ENUM = "MODEL_PLACEHOLDER_M532"
+HIGH_TIER_WORKER_MODEL_LABEL = "Gemini Neon (High)"
+
+MODEL_TIER_RANK: Dict[str, int] = {
+    "hydrogen": 1,
+    "helium": 2,
+    "neon": 3,
+    "carbon": 4,
+}
+
 # 常用模型静态兜底映射表（当 GetCascadeModelConfigData 不可用或未命中时使用）
 STATIC_MODEL_SPECS: Tuple[Dict[str, Any], ...] = (
     {
@@ -83,7 +95,7 @@ STATIC_MODEL_SPECS: Tuple[Dict[str, Any], ...] = (
         "enum": "MODEL_PLACEHOLDER_M427",
         "model_id": "gemini-4-carbon-high",
         "label": "Gemini Carbon (High)",
-        "aliases": ("carbon-high", "gemini-carbon-high", "gemini-4-carbon-high"),
+        "aliases": ("carbon", "carbon-high", "gemini-carbon-high", "gemini-4-carbon-high"),
     },
     {
         "enum": "MODEL_PLACEHOLDER_M437",
@@ -1174,8 +1186,24 @@ def _normalize_model_key(raw: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(raw or "").strip().lower())
 
 
+def get_model_tier_rank(raw_model: str) -> int:
+    """返回模型家族档位序（Hydrogen=1 < Helium=2 < Neon=3 < Carbon=4，未知/自定义返回 0）。"""
+    norm = _normalize_model_key(raw_model)
+    if not norm or norm == "inherit":
+        return 0
+    if any(tok in norm for tok in ("carbon", "m427", "m437", "m438", "m667")) or norm == "geminiproorchestrator":
+        return MODEL_TIER_RANK["carbon"]
+    if any(tok in norm for tok in ("neon", "m532", "m533", "m534", "m535", "m537")):
+        return MODEL_TIER_RANK["neon"]
+    if any(tok in norm for tok in ("helium", "m556", "m557", "m558", "m559")):
+        return MODEL_TIER_RANK["helium"]
+    if any(tok in norm for tok in ("hydrogen", "m525", "m526", "m527", "m528")):
+        return MODEL_TIER_RANK["hydrogen"]
+    return 0
+
+
 def _model_short_alias_keys(model_id: str, label: str) -> List[str]:
-    """为动态模型项派生短别名（如 Gemini Neon (High) -> neonhigh）。"""
+    """为动态模型项派生短别名（如 Gemini Neon (High) -> neonhigh，Gemini Carbon (High) -> carbonhigh/carbon）。"""
     keys: List[str] = []
     for raw in (model_id, label):
         nk = _normalize_model_key(raw)
@@ -1184,7 +1212,10 @@ def _model_short_alias_keys(model_id: str, label: str) -> List[str]:
         keys.append(nk)
         for prefix in ("gemini4", "geminipro", "gemini"):
             if nk.startswith(prefix) and len(nk) > len(prefix):
-                keys.append(nk[len(prefix):])
+                short_k = nk[len(prefix):]
+                keys.append(short_k)
+                if short_k == "carbonhigh":
+                    keys.append("carbon")
     return keys
 
 
@@ -1192,20 +1223,46 @@ def resolve_worker_model_spec(
     raw_model: Optional[str] = None,
     profile: Optional[Dict[str, Any]] = None,
     model_configs: Optional[List[Dict[str, Any]]] = None,
+    role: Optional[str] = None,
 ) -> Dict[str, Any]:
     """解析员工模型配置：inherit 或精确单模型枚举/ID/标签。
 
+    解析优先级（显式参数 > 角色映射 > 角色保底升档/全局默认 > 系统默认）：
+    1. 显式传入 raw_model 时 100% 优先采用；
+    2. 未显式指定时，若 profile.role_worker_models 为当前 role（小写归一化）配置了非空模型，优先采用；
+    3. 对于内置把关角色 reviewer / architect，按模型档位序（Hydrogen < Helium < Neon < Carbon）取
+       max_tier(default_worker_model, Gemini Neon (High))，既实现保底升档至 Neon，又防止全局已配 Carbon 时反降；
+    4. 普通角色优先采用 profile.default_worker_model，未配置时默认 Gemini Helium (High)。
+
     兼容性与开源账号零门槛保障：
-    - 当动态 GetCascadeModelConfigData 成功且返回非空列表时，若未显式指定模型（即使用默认员工模型）且未命中动态列表，
+    - 当动态 GetCascadeModelConfigData 成功且返回非空列表时，若使用系统内置默认/保底模型且未命中动态列表，
       安全降级为 inherit（跟随当前控制台/宿主默认模型，不返回死枚举），并附带可读 fallback_reason。
     - 当动态列表不可用或为空时，继续回退到 STATIC_MODEL_SPECS，保持离线/旧行为 100% 兼容。
     - 当显式指定的模型无法识别时，抛 ValueError 拒绝盲发。
     """
     explicit_raw = str(raw_model or "").strip()
+    norm_role = str(role or "").strip().lower()
     profile_default = str(profile.get("default_worker_model") or "").strip() if isinstance(profile, dict) else ""
+    role_configured = ""
+    if norm_role and isinstance(profile, dict):
+        raw_role_map = profile.get("role_worker_models")
+        if isinstance(raw_role_map, dict):
+            for rk, rv in raw_role_map.items():
+                if str(rk or "").strip().lower() == norm_role and isinstance(rv, str) and rv.strip():
+                    role_configured = rv.strip()
+                    break
+
     used_implicit_default = False
     if explicit_raw:
         candidate = explicit_raw
+    elif role_configured:
+        candidate = role_configured
+    elif norm_role in HIGH_TIER_WORKER_ROLES:
+        if profile_default and get_model_tier_rank(profile_default) >= MODEL_TIER_RANK["neon"]:
+            candidate = profile_default
+        else:
+            candidate = HIGH_TIER_WORKER_MODEL
+            used_implicit_default = True
     elif profile_default:
         candidate = profile_default
     else:
@@ -1267,10 +1324,12 @@ def resolve_worker_model_spec(
 
         # 动态列表成功且非空，但隐式默认模型未命中：安全降级为 inherit，避免回退到陌生账号报错的死枚举
         if used_implicit_default:
+            target_label = HIGH_TIER_WORKER_MODEL_LABEL if candidate == HIGH_TIER_WORKER_MODEL else DEFAULT_WORKER_MODEL_LABEL
+            role_hint = f"（角色 {norm_role}）" if (norm_role and candidate == HIGH_TIER_WORKER_MODEL) else ""
             fallback_reason = (
-                f"当前账号可用模型列表未包含默认员工模型 {DEFAULT_WORKER_MODEL_LABEL}（{candidate}），"
+                f"当前账号可用模型列表未包含默认员工模型{role_hint} {target_label}（{candidate}），"
                 "已安全降级为 inherit（跟随当前控制台/宿主默认模型）；"
-                "可在 project-console-profile.json 中配置 default_worker_model 指定默认员工模型。"
+                "可在 project-console-profile.json 中配置 default_worker_model 或 role_worker_models 指定默认员工模型。"
             )
             return {
                 "mode": "inherit",

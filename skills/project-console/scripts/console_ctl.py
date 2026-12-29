@@ -692,7 +692,7 @@ def cmd_hire(args: argparse.Namespace) -> int:
     explicit_from_ceo = bool(getattr(args, "model_from_ceo", False))
     raw_model_arg = cli_model if (cli_model is not None and str(cli_model).strip()) else ("inherit" if explicit_from_ceo else None)
     try:
-        model_spec = core.resolve_worker_model_spec(raw_model=raw_model_arg, profile=profile)
+        model_spec = core.resolve_worker_model_spec(raw_model=raw_model_arg, profile=profile, role=args.role)
     except ValueError as exc:
         _print_output({"ok": False, "error": str(exc)}, args.json)
         return 1
@@ -3742,7 +3742,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hire.add_argument("--task-title", default="")
     p_hire.add_argument("--prompt", default=None)
     p_hire.add_argument("--prompt-file", default=None)
-    p_hire.add_argument("--model", "--worker-model", dest="model", default=None, help="指定员工模型（默认 Gemini Helium (High)，传 inherit 继承控制台）")
+    p_hire.add_argument("--model", "--worker-model", dest="model", default=None, help="指定员工模型（默认常规角色 Gemini Helium (High)，reviewer/architect 保底升档 Gemini Neon (High)，支持 carbon-high / neon-high / helium-high / inherit）")
     p_hire.add_argument("--model-from-ceo", dest="model_from_ceo", action="store_true", default=False, help="向后兼容：等价于 --model inherit")
     p_hire.add_argument("--no-model-from-ceo", dest="model_from_ceo", action="store_false")
     p_hire.add_argument("--replace", action="store_true")
@@ -3789,7 +3789,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hceo.add_argument("--summary-file", default=None)
     p_hceo.add_argument("--title", default="", help="可选覆盖标题（默认硬锁统一格式“[项目控制台] 项目名 #N”；未加 --allow-custom-title 时非标标题会被自动忽略，防止旧会话破坏对齐）")
     p_hceo.add_argument("--allow-custom-title", action="store_true", help="显式允许使用自定义 --title 覆盖统一标准标题“[项目控制台] 项目名 #N”")
-    p_hceo.add_argument("--model", default=None, help="可选切换新控制台单模型（如 helium-high / neon-high，或 recommended 按最新建议自动切换；不传则 100%% 保留原模型）")
+    p_hceo.add_argument("--model", default=None, help="可选切换新控制台单模型（如 helium-high / neon-high / carbon-high，或 recommended 按最新建议自动切换；不传则 100%% 保留原模型）")
     p_hceo.add_argument("--apply-advice", action="store_true", help="等价于 --model recommended，按当前升降级建议一键切换")
     p_hceo.add_argument("--archive-old", dest="archive_old", action="store_true", default=True, help="交班后自动归档旧控制台（默认开启）")
     p_hceo.add_argument("--no-archive-old", dest="archive_old", action="store_false", help="跳过旧控制台自动归档")

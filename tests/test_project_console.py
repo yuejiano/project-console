@@ -8984,6 +8984,361 @@ class TestProjectConsolePlugin(unittest.TestCase):
         allow_warns = core.detect_readonly_shell_write_warnings(allow_events, after_step=-1)
         self.assertEqual(allow_warns, [], f"合法只读命令被误报: {allow_warns}")
 
+    def test_role_tiered_default_models_and_anti_inversion(self) -> None:
+        dynamic_cfgs = [
+            {"label": "Gemini Hydrogen (High)", "modelId": "gemini-4-hydrogen-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M525"}},
+            {"label": "Gemini Helium (High)", "modelId": "gemini-helium-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M556"}},
+            {"label": "Gemini Helium (Medium)", "modelId": "gemini-helium-medium", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M557"}},
+            {"label": "Gemini Neon (High)", "modelId": "gemini-4-neon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+            {"label": "Gemini Neon (XHigh)", "modelId": "gemini-4-neon-xhigh", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M535"}},
+            {"label": "Gemini Carbon (High)", "modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+            {"label": "Custom Dynamic (Fast)", "modelId": "custom-dyn-fast", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M999"}},
+        ]
+
+        # 1) 档位序严格递增：Hydrogen < Helium < Neon < Carbon
+        self.assertLess(core.get_model_tier_rank("hydrogen-high"), core.get_model_tier_rank("helium-high"))
+        self.assertLess(core.get_model_tier_rank("helium-high"), core.get_model_tier_rank("neon-high"))
+        self.assertLess(core.get_model_tier_rank("neon-high"), core.get_model_tier_rank("carbon-high"))
+        self.assertEqual(core.get_model_tier_rank("custom-dyn-fast"), 0)
+
+        # 2) 无 profile 时：普通角色默认 Helium High，reviewer/architect（大小写不敏感）保底升档 Neon High
+        for normal_role in ("dev", "tester", "researcher", "worker", None):
+            s_norm = core.resolve_worker_model_spec(None, profile=None, model_configs=dynamic_cfgs, role=normal_role)
+            self.assertEqual(s_norm["enum"], "MODEL_PLACEHOLDER_M556", f"role={normal_role}")
+        for gate_role in ("reviewer", "architect", "Reviewer", "ARCHITECT"):
+            s_gate = core.resolve_worker_model_spec(None, profile=None, model_configs=dynamic_cfgs, role=gate_role)
+            self.assertEqual(s_gate["enum"], "MODEL_PLACEHOLDER_M532", f"role={gate_role}")
+
+        # 3) 防倒挂保护：全局 default_worker_model >= Neon 时不反降；低于 Neon 时保底升至 Neon
+        prof_carbon = {"default_worker_model": "Gemini Carbon (High)"}
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_carbon, model_configs=dynamic_cfgs, role="dev")["enum"],
+            "MODEL_PLACEHOLDER_M427",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_carbon, model_configs=dynamic_cfgs, role="reviewer")["enum"],
+            "MODEL_PLACEHOLDER_M427",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile={"default_worker_model": "neon-xhigh"}, model_configs=dynamic_cfgs, role="architect")["enum"],
+            "MODEL_PLACEHOLDER_M535",
+        )
+        prof_low = {"default_worker_model": "helium-medium"}
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_low, model_configs=dynamic_cfgs, role="dev")["enum"],
+            "MODEL_PLACEHOLDER_M557",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_low, model_configs=dynamic_cfgs, role="reviewer")["enum"],
+            "MODEL_PLACEHOLDER_M532",
+        )
+        prof_custom = {"default_worker_model": "custom-dyn-fast"}
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_custom, model_configs=dynamic_cfgs, role="dev")["enum"],
+            "MODEL_PLACEHOLDER_M999",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_custom, model_configs=dynamic_cfgs, role="architect")["enum"],
+            "MODEL_PLACEHOLDER_M532",
+        )
+
+        # 4) role_worker_models 优先级（大小写归一化）高于 default_worker_model 和内置保底，但低于显式 --model
+        prof_role_map = {
+            "default_worker_model": "helium-high",
+            "role_worker_models": {
+                "Reviewer": "carbon-high",
+                "architect": "Gemini Neon (XHigh)",
+                "researcher": "helium-medium",
+            },
+        }
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_role_map, model_configs=dynamic_cfgs, role="reviewer")["enum"],
+            "MODEL_PLACEHOLDER_M427",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_role_map, model_configs=dynamic_cfgs, role="architect")["enum"],
+            "MODEL_PLACEHOLDER_M535",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile=prof_role_map, model_configs=dynamic_cfgs, role="researcher")["enum"],
+            "MODEL_PLACEHOLDER_M557",
+        )
+        # 显式参数最高优先级
+        self.assertEqual(
+            core.resolve_worker_model_spec("helium-high", profile=prof_role_map, model_configs=dynamic_cfgs, role="reviewer")["enum"],
+            "MODEL_PLACEHOLDER_M556",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec("inherit", profile=prof_role_map, model_configs=dynamic_cfgs, role="reviewer")["mode"],
+            "inherit",
+        )
+
+        # 5) 陌生账号动态列表不含 Neon 时，reviewer 保底升档安全降级为 inherit，绝不返回死枚举
+        other_cfgs = [
+            {"label": "Other Model", "modelId": "other-fast", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M901"}},
+        ]
+        s_deg = core.resolve_worker_model_spec(None, profile=None, model_configs=other_cfgs, role="reviewer")
+        self.assertEqual(s_deg["mode"], "inherit")
+        self.assertEqual(s_deg["enum"], "")
+        self.assertIn("role_worker_models", s_deg["fallback_reason"])
+
+        # 6) 端到端 cmd_hire 验证普通角色 / reviewer / architect / 显式 --model carbon-high
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(
+                state_dir="", company_id="rtm", name="RoleTierCo",
+                workspace=self.repo_dir, ceo_id="ceo-rtm", project_id="", pin=False, json=True,
+            ))
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", side_effect=[
+                 {"ok": True, "new_conversation_id": "w-dev-1", "via": "StartCascade"},
+                 {"ok": True, "new_conversation_id": "w-rev-1", "via": "StartCascade"},
+                 {"ok": True, "new_conversation_id": "w-arch-1", "via": "StartCascade"},
+                 {"ok": True, "new_conversation_id": "w-carb-1", "via": "StartCascade"},
+             ]) as m_create:
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rtm", worker_id="dev1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="常规开发",
+                prompt="写代码", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            )), 0)
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rtm", worker_id="rev1", role="reviewer", display_role="审查",
+                mode="readonly", workspace="", branch="", task_title="代码审查",
+                prompt="做审查", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            )), 0)
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rtm", worker_id="arch1", role="architect", display_role="架构师",
+                mode="readonly", workspace="", branch="", task_title="架构评审",
+                prompt="审架构", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
+            )), 0)
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rtm", worker_id="hard1", role="dev", display_role="核心攻坚",
+                mode="readonly", workspace="", branch="", task_title="攻坚",
+                prompt="解难题", prompt_file=None, model="carbon-high", model_from_ceo=False, replace=False, json=True,
+            )), 0)
+        ws = core.load_state(self.state_dir)["companies"]["rtm"]["workers"]
+        self.assertEqual(ws["dev1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M556")
+        self.assertEqual(ws["rev1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M532")
+        self.assertEqual(ws["arch1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M532")
+        self.assertEqual(ws["hard1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M427")
+        self.assertEqual(m_create.call_args_list[1].kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+        self.assertEqual(m_create.call_args_list[3].kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
+
+    def test_calibrate_preserves_role_worker_models(self) -> None:
+        prof_path = core.get_profile_path(self.app_data)
+        os.makedirs(os.path.dirname(prof_path), exist_ok=True)
+        with open(prof_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "default_worker_model": "helium-high",
+                "role_worker_models": {
+                    "Reviewer": "Gemini Carbon (High)",
+                    "architect": "neon-high",
+                    "empty_role": "   ",
+                },
+                "auto_model_switch": False,
+                "stateful_tools": ["custom-db-tunnel"],
+            }, fh)
+
+        res = core.calibrate_from_local_history(self.brain_root, self.app_data, max_conversations=10)
+        self.assertTrue(res["ok"])
+        prof = res["profile"]
+        self.assertEqual(prof.get("default_worker_model"), "helium-high")
+        self.assertEqual(prof.get("role_worker_models"), {
+            "reviewer": "Gemini Carbon (High)",
+            "architect": "neon-high",
+        })
+        self.assertIs(prof.get("auto_model_switch"), False)
+        self.assertEqual(prof.get("stateful_tools"), ["custom-db-tunnel"])
+
+    def test_carbon_aliases_and_console_model_advice_no_false_upgrade(self) -> None:
+        dynamic_cfgs = [
+            {"label": "Gemini Carbon (High)", "modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
+            {"label": "Gemini Carbon (Medium)", "modelId": "gemini-4-carbon-medium", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M437"}},
+            {"label": "Gemini Neon (High)", "modelId": "gemini-4-neon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+        ]
+        # 1) Carbon 短别名在动态与静态路径均精确映射至 Gemini Carbon (High)
+        for alias in ("carbon-high", "carbon", "gemini-carbon-high", "gemini-4-carbon-high", "Gemini Carbon (High)", "MODEL_PLACEHOLDER_M427"):
+            s_dyn = core.resolve_worker_model_spec(alias, model_configs=dynamic_cfgs)
+            self.assertEqual(s_dyn["enum"], "MODEL_PLACEHOLDER_M427", f"dynamic alias={alias}")
+            s_sta = core.resolve_worker_model_spec(alias, model_configs=[])
+            self.assertEqual(s_sta["enum"], "MODEL_PLACEHOLDER_M427", f"static alias={alias}")
+
+        # 2) classify_model_family 正确识别 Carbon 各写法（含 Orchestrator (Carbon)）
+        for raw in ("Gemini Carbon (High)", "gemini-carbon-high", "gemini-4-carbon-high", "MODEL_PLACEHOLDER_M427", "gemini-pro-orchestrator"):
+            fam, lbl = core.classify_model_family(raw)
+            self.assertEqual(fam, "carbon", f"raw={raw}")
+            self.assertEqual(lbl, "Gemini Carbon", f"raw={raw}")
+
+        # 3) handoff-ceo / dispatch / rotate-worker 均支持 --model carbon-high
+        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+            ctl.cmd_init(Namespace(
+                state_dir="", company_id="carb", name="CarbonCo",
+                workspace=self.repo_dir, ceo_id="ceo-c1", project_id="", pin=False, json=True,
+            ))
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-c2", "via": "StartCascade"}) as m_ho, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
+            rc_ho = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="carb", summary="切换顶配", summary_file=None,
+                title="", model="carbon-high", dry_run=False, json=True,
+            ))
+        self.assertEqual(rc_ho, 0)
+        self.assertEqual(m_ho.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
+
+        # 3b) hire / dispatch / rotate-worker 均支持 --model carbon-high
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-carb-hire", "via": "StartCascade"}):
+            rc_h_c = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="carb", worker_id="cw1", role="dev", display_role="攻坚研发",
+                mode="readonly", workspace="", branch="", task_title="初派",
+                prompt="开始", prompt_file=None, model="helium-high", model_from_ceo=False, replace=False, json=True,
+            ))
+        self.assertEqual(rc_h_c, 0)
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_disp_c:
+            rc_d_c = ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="carb", worker_id="cw1", task_title="升配续派",
+                prompt="攻坚", prompt_file=None, model="carbon-high", rework=False, force=False, json=True,
+            ))
+        self.assertEqual(rc_d_c, 0)
+        self.assertEqual(m_disp_c.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-carb-rot", "via": "StartCascade"}) as m_rot_c, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
+            rc_r_c = ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="carb", worker_id="cw1", task_title="顶配轮岗",
+                handoff="接力", handoff_file=None, model="carbon-high", archive_old=True, json=True,
+            ))
+        self.assertEqual(rc_r_c, 0)
+        self.assertEqual(m_rot_c.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
+
+        # 4) Carbon 控制台在高负载、纠偏、返工、不满 6 轮或轻负载下，绝不误判为低阶模型而建议升级 Neon
+        def _make_carbon_events(model_raw: str, turns: int, complex_flag: bool = False):
+            evs = []
+            for i in range(turns):
+                text = f"不对，搞错了，请重新设计架构并发隔离方案 {i}" if complex_flag else f"查看第 {i} 项进度"
+                evs.append({"step_index": i * 2, "type": "USER_INPUT", "content": text})
+                evs.append({
+                    "step_index": i * 2 + 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": model_raw,
+                    "input_tokens": 220000,
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python console_ctl.py check --all"}}],
+                })
+            return evs
+
+        comp_heavy = {
+            "company_id": "carb-heavy",
+            "name": "CarbonHeavy",
+            "ceo_conversation_id": "ceo-ch",
+            "workers": {
+                "w1": {"status": "working", "mode": "write-shared", "rework_round": 2, "real_stateful_tools": ["ssh"]},
+                "w2": {"status": "working", "mode": "worktree"},
+                "w3": {"status": "working", "mode": "worktree"},
+            },
+        }
+        # 4a) 少于 6 轮且带重返工/纠偏 -> INSUFFICIENT_DATA，绝不误升 Neon
+        adv_short = core.recommend_console_model(
+            comp_heavy,
+            events=_make_carbon_events("Gemini Carbon (High)", 3, complex_flag=True),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_short["current_model_family"], "carbon")
+        self.assertEqual(adv_short["verdict"], core.MODEL_ADVICE_INSUFFICIENT)
+        self.assertNotEqual(adv_short["verdict"], core.MODEL_ADVICE_UPGRADE_NEON)
+        self.assertFalse(adv_short["auto_eligible"])
+
+        # 4b) 满 6 轮重负载 -> KEEP_CURRENT，绝不建议升级 Neon
+        adv_heavy = core.recommend_console_model(
+            comp_heavy,
+            events=_make_carbon_events("gemini-carbon-high", 6, complex_flag=True),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_heavy["current_model_family"], "carbon")
+        self.assertEqual(adv_heavy["verdict"], core.MODEL_ADVICE_KEEP)
+        self.assertEqual(adv_heavy["recommended_model"], "")
+        self.assertFalse(adv_heavy["auto_eligible"])
+        self.assertEqual(adv_heavy["metrics"]["current_model_tier"], 4)
+
+        # 4c) 满 6 轮轻负载 -> KEEP_CURRENT，不误报升级也不自动降级掉顶配 Carbon
+        adv_light = core.recommend_console_model(
+            {"company_id": "carb-light", "name": "CarbonLight", "ceo_conversation_id": "ceo-cl", "workers": {}},
+            events=_make_carbon_events("MODEL_PLACEHOLDER_M427", 8, complex_flag=False),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_light["current_model_family"], "carbon")
+        self.assertEqual(adv_light["verdict"], core.MODEL_ADVICE_KEEP)
+        self.assertFalse(adv_light["auto_eligible"])
+
+    def test_model_advice_ignores_archived_workers_prevents_false_hard_upgrade(self) -> None:
+        now_dt = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+        now_iso_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        _write_jsonl(
+            os.path.join(self.brain_root, "w-old-arch-ssh", ".system_generated", "logs", "transcript_full.jsonl"),
+            [{"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ssh admin@prod-1 docker restart app"}}]}],
+        )
+        # 刚降档到 Helium 接班（仅 2 轮常规互动，0 名在途员工），但历史旧班留有 3 名已 archived 员工（含真实 ssh 写运维与返工记录）
+        comp_fresh_helium = {
+            "company_id": "arch-clean",
+            "name": "ArchivedCleanCo",
+            "ceo_conversation_id": "ceo-ac-2",
+            "ceo_generation": 2,
+            "workers": {
+                "old-w1": {
+                    "conversation_id": "w-old-arch-ssh",
+                    "mode": "write-shared",
+                    "status": "archived",
+                    "rework_round": 2,
+                    "last_accepted_rework_round": 2,
+                    "last_accepted_rework_at": now_iso_str,
+                    "dispatched_at": now_iso_str,
+                    "updated_at": now_iso_str,
+                },
+                "old-w2": {
+                    "conversation_id": "w-old-arch-2",
+                    "mode": "worktree",
+                    "status": "archived",
+                    "dispatched_at": now_iso_str,
+                    "updated_at": now_iso_str,
+                },
+                "old-w3": {
+                    "conversation_id": "w-old-arch-3",
+                    "mode": "worktree",
+                    "status": "archived",
+                    "dispatched_at": now_iso_str,
+                    "updated_at": now_iso_str,
+                },
+            },
+            "write_locks": {},
+        }
+        evs_2 = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "看看看板状态", "created_at": now_iso_str},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "MODEL_PLACEHOLDER_M556", "input_tokens": 30000, "tool_calls": []},
+            {"step_index": 2, "type": "USER_INPUT", "content": "继续等待新需求", "created_at": now_iso_str},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "MODEL_PLACEHOLDER_M556", "input_tokens": 32000, "tool_calls": []},
+        ]
+        adv = core.recommend_console_model(
+            comp_fresh_helium,
+            events=evs_2,
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+            now_ts=now_dt.timestamp() + 60,
+        )
+        self.assertEqual(adv["metrics"]["real_stateful_worker_count"], 0)
+        self.assertEqual(adv["metrics"]["prod_write_worker_count"], 0)
+        self.assertEqual(adv["metrics"]["peak_concurrency"], 0)
+        self.assertEqual(adv["metrics"]["rework_max"], 0)
+        self.assertFalse(adv["metrics"]["high_risk_prod_ops"])
+        self.assertEqual(adv["verdict"], core.MODEL_ADVICE_INSUFFICIENT)
+        self.assertFalse(adv["auto_eligible"])
+
 
 if __name__ == "__main__":
     unittest.main()
