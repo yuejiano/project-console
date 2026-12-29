@@ -34,6 +34,10 @@ HIGH_TIER_WORKER_MODEL = "gemini-4-neon-high"
 HIGH_TIER_WORKER_MODEL_ENUM = "MODEL_PLACEHOLDER_M532"
 HIGH_TIER_WORKER_MODEL_LABEL = "Gemini Neon (High)"
 
+CARBON_CAP_MODEL = HIGH_TIER_WORKER_MODEL
+CARBON_CAP_MODEL_ENUM = HIGH_TIER_WORKER_MODEL_ENUM
+CARBON_CAP_MODEL_LABEL = HIGH_TIER_WORKER_MODEL_LABEL
+
 MODEL_TIER_RANK: Dict[str, int] = {
     "hydrogen": 1,
     "helium": 2,
@@ -1202,6 +1206,53 @@ def get_model_tier_rank(raw_model: str) -> int:
     return 0
 
 
+def resolve_allow_carbon(profile: Optional[Dict[str, Any]] = None) -> bool:
+    """解析 Carbon 逃生舱开关：仅在 profile 显式设置 allow_carbon=True 时放行，缺省严格为 False。"""
+    return bool(isinstance(profile, dict) and profile.get("allow_carbon") is True)
+
+
+def is_carbon_model(raw_model: Any) -> bool:
+    """判断给定模型字符串或对象是否属于 Carbon 家族（含 Carbon High/Medium/Low 及 Orchestrator (Carbon)）。"""
+    if isinstance(raw_model, dict):
+        for k in ("model", "enum", "model_id", "modelId", "label"):
+            v = raw_model.get(k)
+            if v and is_carbon_model(v):
+                return True
+        return False
+    return get_model_tier_rank(str(raw_model or "")) >= MODEL_TIER_RANK["carbon"]
+
+
+def is_carbon_execution_config(source_cfg: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
+    """检测源会话执行配置（如 CEO 会话）是否挂载任何 Carbon 家族模型，返回 (hit, hit_model_str)。"""
+    if not isinstance(source_cfg, dict):
+        return False, ""
+    candidates: List[Any] = [
+        source_cfg.get("plan_model"),
+        source_cfg.get("execution_model"),
+        source_cfg.get("fallback_model_name"),
+        source_cfg.get("requested_model"),
+    ]
+    user_cfg = source_cfg.get("user_config")
+    if isinstance(user_cfg, dict):
+        pc = user_cfg.get("plannerConfig")
+        if isinstance(pc, dict):
+            candidates.append(pc.get("planModel"))
+            candidates.append(pc.get("requestedModel"))
+            pe = pc.get("planExecuteConfig")
+            if isinstance(pe, dict):
+                candidates.append(pe.get("executionModel"))
+    for item in candidates:
+        if not item:
+            continue
+        if is_carbon_model(item):
+            if isinstance(item, dict):
+                label = str(item.get("model") or item.get("modelId") or item.get("label") or item)
+            else:
+                label = str(item)
+            return True, label.strip()
+    return False, ""
+
+
 def _model_short_alias_keys(model_id: str, label: str) -> List[str]:
     """为动态模型项派生短别名（如 Gemini Neon (High) -> neonhigh，Gemini Carbon (High) -> carbonhigh/carbon）。"""
     keys: List[str] = []
@@ -1231,8 +1282,13 @@ def resolve_worker_model_spec(
     1. 显式传入 raw_model 时 100% 优先采用；
     2. 未显式指定时，若 profile.role_worker_models 为当前 role（小写归一化）配置了非空模型，优先采用；
     3. 对于内置把关角色 reviewer / architect，按模型档位序（Hydrogen < Helium < Neon < Carbon）取
-       max_tier(default_worker_model, Gemini Neon (High))，既实现保底升档至 Neon，又防止全局已配 Carbon 时反降；
+       max_tier(default_worker_model, Gemini Neon (High))，实现保底升档至 Neon；
     4. 普通角色优先采用 profile.default_worker_model，未配置时默认 Gemini Helium (High)。
+
+    成本硬封顶护栏（默认禁用 Carbon）：
+    - 缺省 allow_carbon=False 时，任何入口解析/命中 Carbon 家族模型均被强制拦截并自动降档封顶为
+      Gemini Neon (High)，并附带 carbon_capped=True 与 carbon_cap_reason 提示；
+    - 仅当 profile 显式配置 "allow_carbon": true 时才解除 Carbon 拦截。
 
     兼容性与开源账号零门槛保障：
     - 当动态 GetCascadeModelConfigData 成功且返回非空列表时，若使用系统内置默认/保底模型且未命中动态列表，
@@ -1240,6 +1296,7 @@ def resolve_worker_model_spec(
     - 当动态列表不可用或为空时，继续回退到 STATIC_MODEL_SPECS，保持离线/旧行为 100% 兼容。
     - 当显式指定的模型无法识别时，抛 ValueError 拒绝盲发。
     """
+    allow_carbon = resolve_allow_carbon(profile)
     explicit_raw = str(raw_model or "").strip()
     norm_role = str(role or "").strip().lower()
     profile_default = str(profile.get("default_worker_model") or "").strip() if isinstance(profile, dict) else ""
@@ -1272,6 +1329,27 @@ def resolve_worker_model_spec(
     if candidate.lower() == "inherit":
         return {"mode": "inherit"}
 
+    carbon_capped = False
+    carbon_cap_reason = ""
+    carbon_original_model = ""
+    if not allow_carbon and is_carbon_model(candidate):
+        carbon_capped = True
+        carbon_original_model = candidate
+        candidate = CARBON_CAP_MODEL
+        used_implicit_default = True
+        carbon_cap_reason = (
+            f"已启用成本封顶保护（默认禁用 Carbon，拦截 `{carbon_original_model}`），"
+            f"自动降档为 {CARBON_CAP_MODEL_LABEL}"
+        )
+
+    def _attach_cap_meta(res: Dict[str, Any]) -> Dict[str, Any]:
+        if carbon_capped:
+            res["carbon_capped"] = True
+            res["carbon_cap_reason"] = carbon_cap_reason
+            res["requested_model"] = carbon_original_model
+            print(f"[project-console] {carbon_cap_reason}", file=sys.stderr)
+        return res
+
     norm_target = _normalize_model_key(candidate)
     if not norm_target:
         raise ValueError(f"无法识别的员工模型: {candidate!r}")
@@ -1285,9 +1363,8 @@ def resolve_worker_model_spec(
         else:
             configs = []
 
-    # 1) 优先动态匹配 GetCascadeModelConfigData
-    if configs:
-        for entry in configs:
+    def _match_in_configs(target_key: str, cfg_list: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        for entry in cfg_list:
             if not isinstance(entry, dict):
                 continue
             moa = entry.get("modelOrAlias")
@@ -1297,14 +1374,14 @@ def resolve_worker_model_spec(
             mid = str(entry.get("modelId") or "").strip()
             lbl = str(entry.get("label") or "").strip()
             exact_keys = {_normalize_model_key(v) for v in (enum_val, mid, lbl) if v}
-            if norm_target in exact_keys:
+            if target_key in exact_keys:
                 return {
                     "mode": "single",
                     "enum": enum_val,
                     "model_id": mid or candidate,
                     "label": lbl or mid or enum_val,
                 }
-        for entry in configs:
+        for entry in cfg_list:
             if not isinstance(entry, dict):
                 continue
             moa = entry.get("modelOrAlias")
@@ -1314,32 +1391,53 @@ def resolve_worker_model_spec(
             mid = str(entry.get("modelId") or "").strip()
             lbl = str(entry.get("label") or "").strip()
             alias_keys = set(_model_short_alias_keys(mid, lbl))
-            if norm_target in alias_keys:
+            if target_key in alias_keys:
                 return {
                     "mode": "single",
                     "enum": enum_val,
                     "model_id": mid or candidate,
                     "label": lbl or mid or enum_val,
                 }
+        return None
 
-        # 动态列表成功且非空，但隐式默认模型未命中：安全降级为 inherit，避免回退到陌生账号报错的死枚举
+    # 1) 优先动态匹配 GetCascadeModelConfigData
+    if configs:
+        matched = _match_in_configs(norm_target, configs)
+        if matched is not None:
+            # 后置兜底拦截：防止动态自定义别名映射到 Carbon 家族
+            if not allow_carbon and is_carbon_model(matched):
+                carbon_capped = True
+                carbon_original_model = candidate
+                candidate = CARBON_CAP_MODEL
+                used_implicit_default = True
+                carbon_cap_reason = (
+                    f"已启用成本封顶保护（默认禁用 Carbon，拦截 `{carbon_original_model}`），"
+                    f"自动降档为 {CARBON_CAP_MODEL_LABEL}"
+                )
+                matched = _match_in_configs(_normalize_model_key(CARBON_CAP_MODEL), configs)
+                if matched is not None:
+                    return _attach_cap_meta(matched)
+            else:
+                return _attach_cap_meta(matched)
+
+        # 动态列表成功且非空，但隐式默认/封顶模型未命中：安全降级为 inherit，避免回退到陌生账号报错的死枚举
         if used_implicit_default:
             target_label = HIGH_TIER_WORKER_MODEL_LABEL if candidate == HIGH_TIER_WORKER_MODEL else DEFAULT_WORKER_MODEL_LABEL
-            role_hint = f"（角色 {norm_role}）" if (norm_role and candidate == HIGH_TIER_WORKER_MODEL) else ""
+            role_hint = f"（角色 {norm_role}）" if (norm_role and candidate == HIGH_TIER_WORKER_MODEL and not carbon_capped) else ""
             fallback_reason = (
                 f"当前账号可用模型列表未包含默认员工模型{role_hint} {target_label}（{candidate}），"
                 "已安全降级为 inherit（跟随当前控制台/宿主默认模型）；"
                 "可在 project-console-profile.json 中配置 default_worker_model 或 role_worker_models 指定默认员工模型。"
             )
-            return {
+            return _attach_cap_meta({
                 "mode": "inherit",
                 "enum": "",
                 "model_enum": "",
                 "model_id": "inherit",
                 "label": "inherit (安全降级)",
                 "fallback_reason": fallback_reason,
-                "requested_model": candidate,
-            }
+                "requested_model": carbon_original_model or candidate,
+            })
 
     # 2) 动态不可用/为空（或显式指定模型未在动态列表中命中）时回退静态兜底表
     for spec in STATIC_MODEL_SPECS:
@@ -1350,12 +1448,26 @@ def resolve_worker_model_spec(
             *(_normalize_model_key(a) for a in spec.get("aliases") or ()),
         }
         if norm_target in keys:
-            return {
+            static_res = {
                 "mode": "single",
                 "enum": spec["enum"],
                 "model_id": spec["model_id"],
                 "label": spec["label"],
             }
+            if not allow_carbon and is_carbon_model(static_res):
+                carbon_capped = True
+                carbon_original_model = candidate
+                carbon_cap_reason = (
+                    f"已启用成本封顶保护（默认禁用 Carbon，拦截 `{carbon_original_model}`），"
+                    f"自动降档为 {CARBON_CAP_MODEL_LABEL}"
+                )
+                return _attach_cap_meta({
+                    "mode": "single",
+                    "enum": CARBON_CAP_MODEL_ENUM,
+                    "model_id": CARBON_CAP_MODEL,
+                    "label": CARBON_CAP_MODEL_LABEL,
+                })
+            return _attach_cap_meta(static_res)
 
     raise ValueError(f"无法识别的员工模型: {candidate}（请检查模型名、modelId、枚举，或使用 inherit 继承控制台）")
 

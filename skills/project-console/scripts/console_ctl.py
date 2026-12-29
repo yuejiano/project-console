@@ -266,6 +266,48 @@ def _ensure_company(state_dir: str, company_id: Optional[str]):
     return state, cid, comp
 
 
+def _detect_carbon_in_source(
+    src_cfg: Optional[Dict[str, Any]],
+    *extra_models: Any,
+) -> Tuple[bool, str]:
+    """检测源会话配置或账本模型字段是否挂在 Carbon 家族。"""
+    hit, hit_model = core.is_carbon_execution_config(src_cfg)
+    if hit:
+        return True, hit_model
+    for m in extra_models:
+        if m and core.is_carbon_model(m):
+            return True, str(m).strip()
+    return False, ""
+
+
+def _cap_carbon_to_neon_single(
+    profile: Optional[Dict[str, Any]],
+    base_source_cfg: Optional[Dict[str, Any]],
+    hit_model: str,
+    source_desc: str,
+) -> Tuple[str, str, Dict[str, Any], Dict[str, Any], str]:
+    """当 allow_carbon=False 且继承/源会话命中 Carbon 时，强制降档封顶为 Gemini Neon (High) 纯单模型。"""
+    cap_spec = core.resolve_worker_model_spec(raw_model=core.CARBON_CAP_MODEL, profile=profile)
+    if cap_spec.get("mode") == "single" and cap_spec.get("enum"):
+        cap_model_id = str(cap_spec["model_id"])
+        cap_enum = str(cap_spec["enum"])
+        cap_label = str(cap_spec.get("label") or core.CARBON_CAP_MODEL_LABEL)
+    else:
+        cap_model_id = core.CARBON_CAP_MODEL
+        cap_enum = core.CARBON_CAP_MODEL_ENUM
+        cap_label = core.CARBON_CAP_MODEL_LABEL
+    custom_spec, cascade_cfg = core.build_single_model_cascade_config(
+        cap_enum,
+        base_source_cfg=base_source_cfg,
+    )
+    reason = (
+        f"已启用成本封顶保护（默认禁用 Carbon，检测到{source_desc}运行在 `{hit_model}`），"
+        f"自动降档为 {cap_label}"
+    )
+    print(f"[project-console] {reason}", file=sys.stderr)
+    return cap_model_id, cap_enum, custom_spec, cascade_cfg, reason
+
+
 # ==============================================================================
 # 子命令实现
 # ==============================================================================
@@ -782,6 +824,8 @@ def cmd_hire(args: argparse.Namespace) -> int:
         )
 
         ceo_id = str(comp.get("ceo_conversation_id") or "")
+        allow_carbon = core.resolve_allow_carbon(profile)
+        carbon_cap_reason = str(model_spec.get("carbon_cap_reason") or "").strip()
         custom_agent_spec = None
         cascade_config = None
         plan_execute = False
@@ -792,9 +836,26 @@ def cmd_hire(args: argparse.Namespace) -> int:
         if model_spec.get("mode") == "inherit":
             worker_model_id = "inherit"
             fallback_model = "pro"
+            src_cfg: Dict[str, Any] = {}
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+            hit_carbon, hit_model = (
+                _detect_carbon_in_source(src_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
+                if not allow_carbon
+                else (False, "")
+            )
+            if hit_carbon:
+                (
+                    worker_model_id,
+                    worker_model_enum,
+                    custom_agent_spec,
+                    cascade_config,
+                    carbon_cap_reason,
+                ) = _cap_carbon_to_neon_single(profile, src_cfg, hit_model, "控制台")
+                fallback_model = worker_model_id
+                plan_execute = False
+            elif ceo_id:
                 plan_execute = bool(src_cfg.get("plan_execute"))
                 fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
                 custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
@@ -970,6 +1031,11 @@ def cmd_hire(args: argparse.Namespace) -> int:
     if model_fallback_reason:
         out["model_fallback_reason"] = model_fallback_reason
         lines.append(f"- 模型提示：{model_fallback_reason}")
+    if carbon_cap_reason:
+        out["carbon_capped"] = True
+        out["carbon_cap_reason"] = carbon_cap_reason
+        out["warnings"].append(carbon_cap_reason)
+        lines.append(f"- 成本封顶提示：{carbon_cap_reason}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -1078,6 +1144,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         is_followup=True,
     )
 
+    allow_carbon = core.resolve_allow_carbon(profile)
+    carbon_cap_reason = str(cli_model_spec.get("carbon_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
     custom_agent_spec = None
     cascade_config = None
     updated_worker_model: Optional[str] = None
@@ -1088,11 +1156,26 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     if cli_model_spec is not None:
         if cli_model_spec.get("mode") == "inherit":
-            updated_worker_model = "inherit"
-            updated_worker_enum = ""
+            ceo_cfg: Dict[str, Any] = {}
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+            hit_carbon, hit_model = (
+                _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
+                if not allow_carbon
+                else (False, "")
+            )
+            if hit_carbon:
+                (
+                    updated_worker_model,
+                    updated_worker_enum,
+                    custom_agent_spec,
+                    cascade_config,
+                    carbon_cap_reason,
+                ) = _cap_carbon_to_neon_single(profile, ceo_cfg or src_cfg, hit_model, "控制台")
+            else:
+                updated_worker_model = "inherit"
+                updated_worker_enum = ""
                 if core._has_effective_execution_config(ceo_cfg):
                     custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
                     updated_worker_enum = str(ceo_cfg.get("plan_model") or "").strip()
@@ -1104,15 +1187,39 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 base_source_cfg=src_cfg,
             )
     elif core._has_effective_execution_config(src_cfg):
-        custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+        hit_carbon, hit_model = _detect_carbon_in_source(src_cfg) if not allow_carbon else (False, "")
+        if hit_carbon:
+            (
+                updated_worker_model,
+                updated_worker_enum,
+                custom_agent_spec,
+                cascade_config,
+                carbon_cap_reason,
+            ) = _cap_carbon_to_neon_single(profile, src_cfg, hit_model, "历史员工会话")
+        else:
+            custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
     else:
         saved_model = str(w.get("worker_model") or "").strip()
         if saved_model.lower() == "inherit":
+            ceo_cfg = {}
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-                if core._has_effective_execution_config(ceo_cfg):
-                    custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+            hit_carbon, hit_model = (
+                _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
+                if not allow_carbon
+                else (False, "")
+            )
+            if hit_carbon:
+                (
+                    updated_worker_model,
+                    updated_worker_enum,
+                    custom_agent_spec,
+                    cascade_config,
+                    carbon_cap_reason,
+                ) = _cap_carbon_to_neon_single(profile, ceo_cfg or src_cfg, hit_model, "控制台")
+            elif core._has_effective_execution_config(ceo_cfg):
+                custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
         else:
             try:
                 fb_spec = core.resolve_worker_model_spec(raw_model=saved_model or None, profile=profile)
@@ -1131,13 +1238,30 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     "fallback_reason": fb_reason,
                 }
             model_fallback_reason = str(fb_spec.get("fallback_reason") or "").strip()
+            if not carbon_cap_reason:
+                carbon_cap_reason = str(fb_spec.get("carbon_cap_reason") or "").strip()
             if fb_spec.get("mode") == "inherit":
-                if model_fallback_reason:
-                    updated_worker_model = "inherit"
-                    updated_worker_enum = ""
+                ceo_cfg = {}
                 if ceo_id:
                     ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                     ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
+                hit_carbon, hit_model = (
+                    _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
+                    if not allow_carbon
+                    else (False, "")
+                )
+                if hit_carbon:
+                    (
+                        updated_worker_model,
+                        updated_worker_enum,
+                        custom_agent_spec,
+                        cascade_config,
+                        carbon_cap_reason,
+                    ) = _cap_carbon_to_neon_single(profile, ceo_cfg or src_cfg, hit_model, "控制台")
+                else:
+                    if model_fallback_reason:
+                        updated_worker_model = "inherit"
+                        updated_worker_enum = ""
                     if core._has_effective_execution_config(ceo_cfg):
                         custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
                         if model_fallback_reason:
@@ -1209,6 +1333,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     if model_fallback_reason:
         out["model_fallback_reason"] = model_fallback_reason
         disp_lines.append(f"- 模型提示：{model_fallback_reason}")
+    if carbon_cap_reason:
+        out["carbon_capped"] = True
+        out["carbon_cap_reason"] = carbon_cap_reason
+        disp_lines.append(f"- 成本封顶提示：{carbon_cap_reason}")
     _print_output(out, args.json, disp_lines)
     return 0
 
@@ -1661,6 +1789,8 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
             _print_output({"ok": False, "error": str(exc)}, args.json)
             return 1
 
+    allow_carbon = core.resolve_allow_carbon(profile)
+    carbon_cap_reason = str(cli_model_spec.get("carbon_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
     custom_agent_spec = None
     cascade_config = None
     plan_execute = False
@@ -1679,16 +1809,34 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
 
     if cli_model_spec is not None:
         if cli_model_spec.get("mode") == "inherit":
-            worker_model_id = "inherit"
-            worker_model_enum = ""
-            fallback_model = "pro"
+            ceo_cfg: Dict[str, Any] = {}
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-                plan_execute = bool(ceo_cfg.get("plan_execute"))
-                fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
-                custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
-                worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
+            hit_carbon, hit_model = (
+                _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
+                if not allow_carbon
+                else (False, "")
+            )
+            if hit_carbon:
+                (
+                    worker_model_id,
+                    worker_model_enum,
+                    custom_agent_spec,
+                    cascade_config,
+                    carbon_cap_reason,
+                ) = _cap_carbon_to_neon_single(profile, ceo_cfg or old_src_cfg, hit_model, "控制台")
+                fallback_model = worker_model_id
+                plan_execute = False
+            else:
+                worker_model_id = "inherit"
+                worker_model_enum = ""
+                fallback_model = "pro"
+                if ceo_id:
+                    plan_execute = bool(ceo_cfg.get("plan_execute"))
+                    fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
+                    custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+                    worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
         else:
             worker_model_id = str(cli_model_spec["model_id"])
             worker_model_enum = str(cli_model_spec["enum"])
@@ -1699,20 +1847,50 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
                 base_source_cfg=old_src_cfg,
             )
     elif core._has_effective_execution_config(old_src_cfg):
-        plan_execute = bool(old_src_cfg.get("plan_execute"))
-        fallback_model = str(old_src_cfg.get("fallback_model_name") or "").strip() or worker_model_id or core.DEFAULT_WORKER_MODEL
-        custom_agent_spec, cascade_config = core.build_cascade_message_config(old_src_cfg)
-        if not worker_model_enum:
-            worker_model_enum = str(old_src_cfg.get("plan_model") or "").strip()
+        hit_carbon, hit_model = _detect_carbon_in_source(old_src_cfg) if not allow_carbon else (False, "")
+        if hit_carbon:
+            (
+                worker_model_id,
+                worker_model_enum,
+                custom_agent_spec,
+                cascade_config,
+                carbon_cap_reason,
+            ) = _cap_carbon_to_neon_single(profile, old_src_cfg, hit_model, "上一任员工会话")
+            fallback_model = worker_model_id
+            plan_execute = False
+        else:
+            plan_execute = bool(old_src_cfg.get("plan_execute"))
+            fallback_model = str(old_src_cfg.get("fallback_model_name") or "").strip() or worker_model_id or core.DEFAULT_WORKER_MODEL
+            custom_agent_spec, cascade_config = core.build_cascade_message_config(old_src_cfg)
+            if not worker_model_enum:
+                worker_model_enum = str(old_src_cfg.get("plan_model") or "").strip()
     elif worker_model_id.lower() == "inherit":
-        fallback_model = "pro"
+        ceo_cfg = {}
         if ceo_id:
             ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
             ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-            plan_execute = bool(ceo_cfg.get("plan_execute"))
-            fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
-            custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
-            worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
+        hit_carbon, hit_model = (
+            _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
+            if not allow_carbon
+            else (False, "")
+        )
+        if hit_carbon:
+            (
+                worker_model_id,
+                worker_model_enum,
+                custom_agent_spec,
+                cascade_config,
+                carbon_cap_reason,
+            ) = _cap_carbon_to_neon_single(profile, ceo_cfg or old_src_cfg, hit_model, "控制台")
+            fallback_model = worker_model_id
+            plan_execute = False
+        else:
+            fallback_model = "pro"
+            if ceo_id:
+                plan_execute = bool(ceo_cfg.get("plan_execute"))
+                fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
+                custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+                worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
     else:
         try:
             fb_spec = core.resolve_worker_model_spec(raw_model=worker_model_id or None, profile=profile)
@@ -1731,17 +1909,37 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
                 "fallback_reason": fb_reason,
             }
         model_fallback_reason = str(fb_spec.get("fallback_reason") or "").strip()
+        if not carbon_cap_reason:
+            carbon_cap_reason = str(fb_spec.get("carbon_cap_reason") or "").strip()
         if fb_spec.get("mode") == "inherit":
-            worker_model_id = "inherit"
-            worker_model_enum = ""
-            fallback_model = "pro"
+            ceo_cfg = {}
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-                plan_execute = bool(ceo_cfg.get("plan_execute"))
-                fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
-                custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
-                worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
+            hit_carbon, hit_model = (
+                _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
+                if not allow_carbon
+                else (False, "")
+            )
+            if hit_carbon:
+                (
+                    worker_model_id,
+                    worker_model_enum,
+                    custom_agent_spec,
+                    cascade_config,
+                    carbon_cap_reason,
+                ) = _cap_carbon_to_neon_single(profile, ceo_cfg or old_src_cfg, hit_model, "控制台")
+                fallback_model = worker_model_id
+                plan_execute = False
+            else:
+                worker_model_id = "inherit"
+                worker_model_enum = ""
+                fallback_model = "pro"
+                if ceo_id:
+                    plan_execute = bool(ceo_cfg.get("plan_execute"))
+                    fallback_model = str(ceo_cfg.get("fallback_model_name") or "").strip() or "pro"
+                    custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
+                    worker_model_enum = str(ceo_cfg.get("plan_model") or "").strip()
         else:
             worker_model_id = str(fb_spec["model_id"])
             worker_model_enum = str(fb_spec["enum"])
@@ -1928,6 +2126,9 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         out["stateful_tools_warning"] = f"上一任员工涉及外部活状态: {', '.join(stateful_tools)}，已在交接单中提醒衔接。"
     if model_fallback_reason:
         out["model_fallback_reason"] = model_fallback_reason
+    if carbon_cap_reason:
+        out["carbon_capped"] = True
+        out["carbon_cap_reason"] = carbon_cap_reason
 
     lines = [
         f"员工 `{worker_id}` 已透明轮岗至 #{new_gen}（保留原角色、权限模式与写锁/分支）",
@@ -1940,6 +2141,8 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         lines.append(f"- 活状态提示：已提醒接班员工衔接 {', '.join(stateful_tools)}")
     if model_fallback_reason:
         lines.append(f"- 模型提示：{model_fallback_reason}")
+    if carbon_cap_reason:
+        lines.append(f"- 成本封顶提示：{carbon_cap_reason}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -2011,6 +2214,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     if old_ceo_id:
         old_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), old_ceo_id))
 
+    profile = core.load_profile(core.get_app_data_dir())
+    allow_carbon = core.resolve_allow_carbon(profile)
     cli_model = getattr(args, "model", None)
     apply_advice = bool(getattr(args, "apply_advice", False))
     raw_model_req = str(cli_model or "").strip()
@@ -2026,16 +2231,21 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             events=old_events if old_ceo_id else None,
             brain_root=core.get_brain_root(),
             app_data_dir=core.get_app_data_dir(),
+            profile=profile,
         )
         rec_model = str(advice_used.get("recommended_model") or "").strip()
         if rec_model:
-            cli_model_spec = core.resolve_worker_model_spec(raw_model=rec_model, profile=None)
+            cli_model_spec = core.resolve_worker_model_spec(raw_model=rec_model, profile=profile)
     elif raw_model_req:
         try:
-            cli_model_spec = core.resolve_worker_model_spec(raw_model=raw_model_req, profile=None)
+            cli_model_spec = core.resolve_worker_model_spec(raw_model=raw_model_req, profile=profile)
         except ValueError as exc:
             _print_output({"ok": False, "error": str(exc)}, args.json)
             return 1
+
+    carbon_cap_reason = str(cli_model_spec.get("carbon_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
+    if carbon_cap_reason:
+        warnings.append(carbon_cap_reason)
 
     if args.dry_run:
         planned_old_actions = (
@@ -2059,6 +2269,9 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             dry_out["recommended_model"] = advice_used.get("recommended_model") or ""
         if cli_model_spec is not None:
             dry_out["selected_model"] = cli_model_spec
+        if carbon_cap_reason:
+            dry_out["carbon_capped"] = True
+            dry_out["carbon_cap_reason"] = carbon_cap_reason
         _print_output(dry_out, args.json)
         return 0
 
@@ -2098,13 +2311,39 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             base_source_cfg=src_cfg,
         )
     else:
-        plan_execute = bool(src_cfg.get("plan_execute"))
-        fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
-        custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
-        if new_model_enum:
-            _, fam_lbl = core.classify_model_family(new_model_enum)
-            if fam_lbl and fam_lbl != "当前模型":
-                new_model_label = f"沿用原控制台模型（{fam_lbl}）"
+        hit_carbon, hit_model = (
+            _detect_carbon_in_source(src_cfg, old_model_raw, old_model_enum)
+            if not allow_carbon
+            else (False, "")
+        )
+        if hit_carbon:
+            (
+                new_model_id,
+                new_model_enum,
+                custom_agent_spec,
+                cascade_config,
+                carbon_cap_reason,
+            ) = _cap_carbon_to_neon_single(profile, src_cfg, hit_model, "原控制台")
+            new_model_label = core.CARBON_CAP_MODEL_LABEL
+            plan_execute = False
+            fallback_model = new_model_id
+            cli_model_spec = {
+                "mode": "single",
+                "enum": new_model_enum,
+                "model_id": new_model_id,
+                "label": new_model_label,
+                "carbon_capped": True,
+                "carbon_cap_reason": carbon_cap_reason,
+            }
+            warnings.append(carbon_cap_reason)
+        else:
+            plan_execute = bool(src_cfg.get("plan_execute"))
+            fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
+            custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
+            if new_model_enum:
+                _, fam_lbl = core.classify_model_family(new_model_enum)
+                if fam_lbl and fam_lbl != "当前模型":
+                    new_model_label = f"沿用原控制台模型（{fam_lbl}）"
 
     model_switched = False
     if cli_model_spec is not None and cli_model_spec.get("mode") == "single":
@@ -2323,6 +2562,9 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     if advice_used is not None:
         out["advice_verdict"] = advice_used.get("verdict")
         out["recommended_model_applied"] = bool(cli_model_spec is not None)
+    if carbon_cap_reason:
+        out["carbon_capped"] = True
+        out["carbon_cap_reason"] = carbon_cap_reason
     if old_archived:
         old_arch_note = "，已自动归档"
     elif archive_old and old_archive_warning:
@@ -2345,6 +2587,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         lines.insert(-2, f"- 已顺带自动归档旧班超期/偏高水位空闲员工 {len(auto_archived_workers)} 名：{arch_ids}")
     if ignore_title_notice:
         lines.insert(1, f"- 提示：{ignore_title_notice}")
+    if carbon_cap_reason:
+        lines.insert(2, f"- 成本封顶提示：{carbon_cap_reason}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -3742,7 +3986,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hire.add_argument("--task-title", default="")
     p_hire.add_argument("--prompt", default=None)
     p_hire.add_argument("--prompt-file", default=None)
-    p_hire.add_argument("--model", "--worker-model", dest="model", default=None, help="指定员工模型（默认常规角色 Gemini Helium (High)，reviewer/architect 保底升档 Gemini Neon (High)，支持 carbon-high / neon-high / helium-high / inherit）")
+    p_hire.add_argument("--model", "--worker-model", dest="model", default=None, help="指定员工模型（默认禁用 Carbon、最高满配封顶 Gemini Neon (High)；常规角色默认 Gemini Helium (High)，reviewer/architect 保底 Gemini Neon (High)，支持 neon-high / helium-high / inherit）")
     p_hire.add_argument("--model-from-ceo", dest="model_from_ceo", action="store_true", default=False, help="向后兼容：等价于 --model inherit")
     p_hire.add_argument("--no-model-from-ceo", dest="model_from_ceo", action="store_false")
     p_hire.add_argument("--replace", action="store_true")
@@ -3789,7 +4033,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hceo.add_argument("--summary-file", default=None)
     p_hceo.add_argument("--title", default="", help="可选覆盖标题（默认硬锁统一格式“[项目控制台] 项目名 #N”；未加 --allow-custom-title 时非标标题会被自动忽略，防止旧会话破坏对齐）")
     p_hceo.add_argument("--allow-custom-title", action="store_true", help="显式允许使用自定义 --title 覆盖统一标准标题“[项目控制台] 项目名 #N”")
-    p_hceo.add_argument("--model", default=None, help="可选切换新控制台单模型（如 helium-high / neon-high / carbon-high，或 recommended 按最新建议自动切换；不传则 100%% 保留原模型）")
+    p_hceo.add_argument("--model", default=None, help="可选切换新控制台单模型（如 helium-high / neon-high，或 recommended 按最新建议自动切换；默认禁用 Carbon、最高封顶 Gemini Neon (High)，不传则 100%% 保留原模型）")
     p_hceo.add_argument("--apply-advice", action="store_true", help="等价于 --model recommended，按当前升降级建议一键切换")
     p_hceo.add_argument("--archive-old", dest="archive_old", action="store_true", default=True, help="交班后自动归档旧控制台（默认开启）")
     p_hceo.add_argument("--no-archive-old", dest="archive_old", action="store_false", help="跳过旧控制台自动归档")

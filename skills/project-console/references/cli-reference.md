@@ -9,8 +9,8 @@
 ## 1. 模型建议与自动切模评估
 
 - `model-advice [--all-companies] [--dismiss] [--json]`
-  - 基于近 6 轮滑动窗口、ROI 稳赚门控与非对称防横跳冷却（升快降慢）评估控制台模型升降级建议，支持识别 `Gemini Carbon` 顶配规划家族（不误报升级 Neon）；
-  - `hire` 默认常规角色采用 `Gemini Helium (High)`，`reviewer` / `architect` 角色默认保底升档为 `Gemini Neon (High)`（可在 `project-console-profile.json` 配置 `role_worker_models`，`--model` 支持 `carbon-high` / `neon-high` / `helium-high`）；
+  - 基于近 6 轮滑动窗口、ROI 稳赚门控与非对称防横跳冷却（升快降慢）评估控制台模型升降级建议，最高满配严格封顶 `Gemini Neon (High)`；
+  - 默认禁用 Carbon 防烧额（`project-console-profile.json` 中 `allow_carbon` 缺省 `false`）：一旦检测到控制台误运行在 Carbon 会立刻触发成本预警并建议降回 `Gemini Neon (High)`；常规执行岗默认 `Gemini Helium (High)`，`reviewer` / `architect` 把关岗默认保底 `Gemini Neon (High)`（可配 `role_worker_models`）；
   - 默认开启 `auto_model_switch=True`，升级止损可打破冷却期；
   - `--all-companies`：汇总评估全部已登记项目；
   - `--dismiss`：记录暂不切换，冷却 6 轮内看板不再重复提示降级。
@@ -38,7 +38,7 @@
 
 - `calibrate [--max-conversations 100]`
   - 纯本地只读扫描历史对话并生成匿名校准预设（落盘 `<app_data_dir>/project-console-profile.json`）；
-  - 重新校准时会保留用户自定义的 `default_worker_model`、`role_worker_models`、`auto_model_switch` 与 `stateful_tools`。
+  - 重新校准时会保留用户自定义的 `allow_carbon`（默认 `false`）、`default_worker_model`（当 `allow_carbon=false` 且原值为 Carbon 时自动安全收敛为 `Gemini Helium (High)`）、`role_worker_models`、`auto_model_switch` 与 `stateful_tools`。
 - `evolve [--all] [--max-conversations 30] [--mark-reviewed]`
   - 纯只读扫描增量控制台/员工记录并补采账本真实故障，输出分层改进提案（顺带输出各控制台模型配比建议）；
   - `--all`：扫描全部记录；`--mark-reviewed`：审阅完成后显式推进游标；

@@ -110,6 +110,7 @@ EVOLVE_STATE_FAULT_DIAGNOSES: Tuple[str, ...] = ("IDLE_NOT_AWAKENED", "STARTUP_E
 MODEL_ADVICE_INSUFFICIENT = "INSUFFICIENT_DATA"
 MODEL_ADVICE_KEEP = "KEEP_CURRENT"
 MODEL_ADVICE_DOWNGRADE_HELIUM = "RECOMMEND_DOWNGRADE_HELIUM"
+MODEL_ADVICE_DOWNGRADE_NEON = "RECOMMEND_DOWNGRADE_NEON"
 MODEL_ADVICE_UPGRADE_NEON = "RECOMMEND_UPGRADE_NEON"
 MODEL_ADVICE_MIN_TURNS = 6
 MODEL_ADVICE_MIN_HUMAN_TURNS = 1
@@ -899,9 +900,10 @@ def recommend_console_model(
         switch_elapsed_minutes = round(max(0.0, (eff_now - last_switch_dt.timestamp()) / 60.0), 1)
 
     in_same_or_recent_switch_gen = last_switch_gen is None or last_switch_gen == current_gen
+    allow_carbon = _rpc.resolve_allow_carbon(eff_profile)
     upgrade_cooldown_active = False
     upgrade_cooldown_reason = ""
-    if model_family in ("neon", "carbon") and switch_to_family == model_family and in_same_or_recent_switch_gen:
+    if model_family == "neon" and switch_to_family == "neon" and in_same_or_recent_switch_gen:
         turns_too_few = total_turns < AUTO_SWITCH_UPGRADE_COOLDOWN_TURNS
         too_recent_and_light = (
             switch_elapsed_minutes is not None
@@ -964,6 +966,7 @@ def recommend_console_model(
         "mixed_orchestrator": mixed_orchestrator,
         "user_turns_total": int(health.get("user_turns_total") or total_turns),
         "current_model_tier": _rpc.get_model_tier_rank(latest_model),
+        "allow_carbon": allow_carbon,
     }
 
     verdict = MODEL_ADVICE_KEEP
@@ -973,7 +976,18 @@ def recommend_console_model(
     reasons: List[str] = []
     advice_text = "目前近 6 轮任务强度与当前控制台模型基本匹配，暂时维持现状即可。"
 
-    if model_family == "helium" and hard_upgrade_signals and total_turns < MODEL_ADVICE_MIN_TURNS:
+    if model_family == "carbon" and not allow_carbon:
+        # 成本硬封顶止血：默认禁用 Carbon，无论轮次多少立刻预警并建议降回最高满配 Gemini Neon (High)
+        verdict = MODEL_ADVICE_DOWNGRADE_NEON
+        recommended_model = "neon-high"
+        recommended_model_label = "Gemini Neon (High)"
+        short_label = "超限降Neon"
+        reasons.append("当前控制台运行在默认禁用的 Gemini Carbon（超出最高满配 Neon 成本上限），需立即切回 Gemini Neon (High) 止血")
+        advice_text = (
+            "当前控制台运行在 Gemini Carbon，已超出最高满配 Neon 成本上限（默认禁用 Carbon 防烧额），"
+            "建议立即切回 Gemini Neon (High) 止血。"
+        )
+    elif model_family == "helium" and hard_upgrade_signals and total_turns < MODEL_ADVICE_MIN_TURNS:
         # 升快降慢：刚降级到低阶后只要命中硬升级止损信号，即使不满 6 轮样本也允许打破冷却期立即升级
         verdict = MODEL_ADVICE_UPGRADE_NEON
         recommended_model = "neon-high"
@@ -990,7 +1004,7 @@ def recommend_console_model(
         reasons.append(f"有效轮次仅 {total_turns} 轮（不满 {MODEL_ADVICE_MIN_TURNS} 轮），样本暂不足")
         advice_text = "当前对话轮次还不多，样本不足以给出升降级建议，先维持当前模型即可。"
     elif model_family == "carbon":
-        # Carbon 为顶配规划家族（档位高于 Neon），绝不误判为低阶模型或建议升级到 Neon，也不贸然自动降级
+        # 仅当 allow_carbon=True 显式开启逃生舱时走到此处：识别为高于 Neon 的顶配规划模型，绝不误报升级到 Neon
         verdict = MODEL_ADVICE_KEEP
         if (
             peak_concurrency >= 3
@@ -1000,11 +1014,11 @@ def recommend_console_model(
             or pollution_level == "HIGH"
             or routine_ratio < 0.65
         ):
-            reasons.append("当前已是顶配规划模型 Gemini Carbon（档位高于 Neon），适合继续攻坚把关")
-            advice_text = "当前控制台运行在顶配规划模型 Gemini Carbon（高于 Neon），继续保持当前顶配稳住复杂决策与质量。"
+            reasons.append("已显式开启 allow_carbon，当前为 Gemini Carbon（高于 Neon），继续保持")
+            advice_text = "已显式开启 allow_carbon，当前控制台运行在 Gemini Carbon（高于 Neon），继续保持即可。"
         else:
-            reasons.append("当前已是顶配规划模型 Gemini Carbon（档位高于 Neon），暂维持现状")
-            advice_text = "当前控制台运行在顶配规划模型 Gemini Carbon（高于 Neon），暂维持现状即可（如需省额可手动切换）。"
+            reasons.append("已显式开启 allow_carbon，当前为 Gemini Carbon（高于 Neon），暂维持现状")
+            advice_text = "已显式开启 allow_carbon，当前控制台运行在 Gemini Carbon（高于 Neon），暂维持现状即可（如需省额可手动切回 Neon/Helium）。"
     elif model_family == "neon":
         if upgrade_cooldown_active:
             verdict = MODEL_ADVICE_KEEP
@@ -1115,6 +1129,10 @@ def recommend_console_model(
 
     if not auto_switch_enabled:
         roi_gate_reason = "已关闭自动切模开关（当前为手动模式）"
+    elif verdict == MODEL_ADVICE_DOWNGRADE_NEON:
+        auto_eligible = True
+        auto_action = "downgrade"
+        roi_gate_reason = "触发成本封顶止血保护（默认禁用 Carbon），立即切回最高满配 Gemini Neon (High)"
     elif verdict == MODEL_ADVICE_UPGRADE_NEON:
         auto_eligible = True
         auto_action = "upgrade"
@@ -1890,11 +1908,14 @@ def calibrate_from_local_history(
     existing_role_worker_models: Dict[str, str] = {}
     existing_stateful_tools: List[str] = []
     existing_auto_model_switch: Optional[bool] = None
+    existing_allow_carbon: bool = False
     if os.path.isfile(profile_path):
         try:
             with open(profile_path, "r", encoding="utf-8") as fh:
                 old_prof = json.load(fh)
             if isinstance(old_prof, dict):
+                if isinstance(old_prof.get("allow_carbon"), bool):
+                    existing_allow_carbon = bool(old_prof["allow_carbon"])
                 raw_dwm = old_prof.get("default_worker_model")
                 if isinstance(raw_dwm, str) and raw_dwm.strip():
                     existing_default_worker_model = raw_dwm.strip()
@@ -1912,6 +1933,9 @@ def calibrate_from_local_history(
         except Exception:
             pass
 
+    if not existing_allow_carbon and existing_default_worker_model and _rpc.is_carbon_model(existing_default_worker_model):
+        existing_default_worker_model = _rpc.DEFAULT_WORKER_MODEL_LABEL
+
     profile: Dict[str, Any] = {
         "schema_version": 1,
         "calibrated_at": now_iso(),
@@ -1921,6 +1945,7 @@ def calibrate_from_local_history(
         "normal_edit_churn_p90": normal_churn_p90,
         "stateful_tool_counts": stateful_counts,
         "stateful_tools": existing_stateful_tools,
+        "allow_carbon": existing_allow_carbon,
     }
     if existing_default_worker_model:
         profile["default_worker_model"] = existing_default_worker_model

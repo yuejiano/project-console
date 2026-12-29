@@ -54,12 +54,12 @@ python -B "<skill_dir>/scripts/console_ctl.py" watch-status
 
 - `init [--name <名>] [--workspace <绝对路径>] [--ceo-id <id>] [--project-id <id>] [--pin]`（默认项目名取工作区根名；`--pin` 置顶并命名为 `[项目控制台] 项目名 #N`）
 - `board [--include-idle] [--include-archived] [--json]`（首行含守护存活态；已验收 `idle` 默认折叠 1 行并展示闲置时长与水位；达门控提示 `自动切模就绪`；守护每 15m 低频自动归档清扫并主动推送切模就绪）
-- `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（默认常规角色采用 `Gemini Helium (High)`，`reviewer`/`architect` 默认保底升档为 `Gemini Neon (High)`，可在 `project-console-profile.json` 配置 `role_worker_models`；`--model` 支持 `carbon-high`/`neon-high`/`helium-high`/`inherit`，未命中动态列表自动降级 `inherit`）
+- `hire --worker-id <id> [--role <角色>] [--display-role <中文名>] [--mode readonly|write-shared|worktree] [--workspace <目录>] [--branch <分支>] [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--model-from-ceo] [--replace]`（默认禁用 Carbon、最高满配封顶 `Gemini Neon (High)`；常规执行岗默认 `Gemini Helium (High)`，`reviewer`/`architect` 把关岗默认保底 `Gemini Neon (High)`，可在 `project-console-profile.json` 配置 `role_worker_models`；`--model` 支持 `neon-high`/`helium-high`/`inherit`，未命中动态列表自动降级 `inherit`）
 - `dispatch --worker-id <id> [--task-title <标题>] (--prompt <文本> | --prompt-file <文件>) [--model <模型|inherit>] [--rework] [--force]`（续派延续员工模型；`--rework` 上限 3 轮）
 - `check [--worker-id <id> | --all] [--include-idle] [--full-reply] [--max-chars <N>] [--json]`（`--all` 文本模式默认将已验收正常 `idle` 员工折叠为末尾 1 行摘要；单 `--worker-id` 或 `--include-idle` 全展开；回复默认末尾 `1,200` 字）
 - `audit --worker-id <id> [--accept] [--release-lock] [--full-diff] [--json]`（只读白名单放行回报/临时目录；`--accept` 消空闲蓝点，水位 `>=40%` 且过门禁自动归档）
 - `rotate-worker --worker-id <id> [--task-title <标题>] (--handoff <文本> | --handoff-file <文件>) [--model <模型|inherit>] [--no-archive-old]`（员工高水位透明接力）
-- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <helium-high|neon-high|carbon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认硬锁 `[项目控制台] 项目名 #N`，旧窗改名 `[已交班] 项目名 #N` 取消置顶归档并消蓝点）
+- `handoff-ceo (--summary <文本> | --summary-file <文件>) [--title <标题>] [--allow-custom-title] [--model <helium-high|neon-high|recommended>] [--apply-advice] [--no-archive-old] [--dry-run]`（默认硬锁 `[项目控制台] 项目名 #N`，最高满配封顶 `Gemini Neon (High)`、默认禁用 Carbon；旧窗改名 `[已交班] 项目名 #N` 取消置顶归档并消蓝点）
 - `auto-switch [--dry-run] [--summary <文本> | --summary-file <文件>] [--title <标题>] [--allow-custom-title] [--json]`（自检 `auto_eligible`：达标自动置顶切模，未达标 0 副作用静默返回）
 - `report-done [--company-id <cid>] --worker-id <wid> [--status done|blocked] (--summary <文本> | --summary-file <文件>)`（推荐 `--summary-file`；`idle` 自动拉回，`archived` 告警留痕）
 

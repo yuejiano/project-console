@@ -1204,7 +1204,14 @@ class TestProjectConsolePlugin(unittest.TestCase):
             self.assertEqual(core.resolve_worker_model_spec("Gemini Helium (Medium)")["enum"], "MODEL_PLACEHOLDER_M557")
             self.assertEqual(core.resolve_worker_model_spec("MODEL_PLACEHOLDER_M558")["model_id"], "gemini-helium-low")
             self.assertEqual(core.resolve_worker_model_spec("orchestrator-neon")["enum"], "MODEL_PLACEHOLDER_M537")
-            self.assertEqual(core.resolve_worker_model_spec("orchestrator-carbon")["enum"], "MODEL_PLACEHOLDER_M667")
+            # 默认禁用 Carbon：orchestrator-carbon 自动封顶降档为 Gemini Neon (High)，显式 allow_carbon=True 才放行
+            s_oc_cap = core.resolve_worker_model_spec("orchestrator-carbon")
+            self.assertEqual(s_oc_cap["enum"], "MODEL_PLACEHOLDER_M532")
+            self.assertTrue(s_oc_cap.get("carbon_capped"))
+            self.assertEqual(
+                core.resolve_worker_model_spec("orchestrator-carbon", profile={"allow_carbon": True})["enum"],
+                "MODEL_PLACEHOLDER_M667",
+            )
 
         # 4) profile 默认值生效 & inherit 模式
         s_prof = core.resolve_worker_model_spec(None, profile={"default_worker_model": "helium-medium"}, model_configs=[])
@@ -9009,14 +9016,23 @@ class TestProjectConsolePlugin(unittest.TestCase):
             s_gate = core.resolve_worker_model_spec(None, profile=None, model_configs=dynamic_cfgs, role=gate_role)
             self.assertEqual(s_gate["enum"], "MODEL_PLACEHOLDER_M532", f"role={gate_role}")
 
-        # 3) 防倒挂保护：全局 default_worker_model >= Neon 时不反降；低于 Neon 时保底升至 Neon
-        prof_carbon = {"default_worker_model": "Gemini Carbon (High)"}
+        # 3) 防倒挂保护 + 默认 Carbon 成本封顶保护：
+        # 3a) 默认 allow_carbon=False 时，即使遗留 default_worker_model 为 Carbon，普通角色与把关角色也一律硬封顶在 Neon High
+        prof_carbon_default = {"default_worker_model": "Gemini Carbon (High)"}
+        s_dev_cap = core.resolve_worker_model_spec(None, profile=prof_carbon_default, model_configs=dynamic_cfgs, role="dev")
+        self.assertEqual(s_dev_cap["enum"], "MODEL_PLACEHOLDER_M532")
+        self.assertTrue(s_dev_cap.get("carbon_capped"))
+        s_rev_cap = core.resolve_worker_model_spec(None, profile=prof_carbon_default, model_configs=dynamic_cfgs, role="reviewer")
+        self.assertEqual(s_rev_cap["enum"], "MODEL_PLACEHOLDER_M532")
+        self.assertTrue(s_rev_cap.get("carbon_capped"))
+        # 3b) 仅显式 allow_carbon=True 时，防倒挂保护允许保持 Carbon 不反降为 Neon
+        prof_carbon_allowed = {"allow_carbon": True, "default_worker_model": "Gemini Carbon (High)"}
         self.assertEqual(
-            core.resolve_worker_model_spec(None, profile=prof_carbon, model_configs=dynamic_cfgs, role="dev")["enum"],
+            core.resolve_worker_model_spec(None, profile=prof_carbon_allowed, model_configs=dynamic_cfgs, role="dev")["enum"],
             "MODEL_PLACEHOLDER_M427",
         )
         self.assertEqual(
-            core.resolve_worker_model_spec(None, profile=prof_carbon, model_configs=dynamic_cfgs, role="reviewer")["enum"],
+            core.resolve_worker_model_spec(None, profile=prof_carbon_allowed, model_configs=dynamic_cfgs, role="reviewer")["enum"],
             "MODEL_PLACEHOLDER_M427",
         )
         self.assertEqual(
@@ -9042,7 +9058,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
             "MODEL_PLACEHOLDER_M532",
         )
 
-        # 4) role_worker_models 优先级（大小写归一化）高于 default_worker_model 和内置保底，但低于显式 --model
+        # 4) role_worker_models 优先级（大小写归一化）高于 default_worker_model 和内置保底，但低于显式 --model，且受 allow_carbon 封顶约束
         prof_role_map = {
             "default_worker_model": "helium-high",
             "role_worker_models": {
@@ -9051,8 +9067,16 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 "researcher": "helium-medium",
             },
         }
+        s_rm_cap = core.resolve_worker_model_spec(None, profile=prof_role_map, model_configs=dynamic_cfgs, role="reviewer")
+        self.assertEqual(s_rm_cap["enum"], "MODEL_PLACEHOLDER_M532")
+        self.assertTrue(s_rm_cap.get("carbon_capped"))
         self.assertEqual(
-            core.resolve_worker_model_spec(None, profile=prof_role_map, model_configs=dynamic_cfgs, role="reviewer")["enum"],
+            core.resolve_worker_model_spec(
+                None,
+                profile={**prof_role_map, "allow_carbon": True},
+                model_configs=dynamic_cfgs,
+                role="reviewer",
+            )["enum"],
             "MODEL_PLACEHOLDER_M427",
         )
         self.assertEqual(
@@ -9082,7 +9106,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(s_deg["enum"], "")
         self.assertIn("role_worker_models", s_deg["fallback_reason"])
 
-        # 6) 端到端 cmd_hire 验证普通角色 / reviewer / architect / 显式 --model carbon-high
+        # 6) 端到端 cmd_hire 验证普通角色 / reviewer / architect / 默认禁用 Carbon 强制封顶 Neon
         with mock.patch.object(core, "extract_source_execution_config", return_value={}):
             ctl.cmd_init(Namespace(
                 state_dir="", company_id="rtm", name="RoleTierCo",
@@ -9111,27 +9135,35 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 mode="readonly", workspace="", branch="", task_title="架构评审",
                 prompt="审架构", prompt_file=None, model=None, model_from_ceo=False, replace=False, json=True,
             )), 0)
-            self.assertEqual(ctl.cmd_hire(Namespace(
-                state_dir="", company_id="rtm", worker_id="hard1", role="dev", display_role="核心攻坚",
-                mode="readonly", workspace="", branch="", task_title="攻坚",
-                prompt="解难题", prompt_file=None, model="carbon-high", model_from_ceo=False, replace=False, json=True,
-            )), 0)
+            buf_cap: list = []
+            with mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = buf_cap.append
+                self.assertEqual(ctl.cmd_hire(Namespace(
+                    state_dir="", company_id="rtm", worker_id="hard1", role="dev", display_role="核心攻坚",
+                    mode="readonly", workspace="", branch="", task_title="攻坚",
+                    prompt="解难题", prompt_file=None, model="carbon-high", model_from_ceo=False, replace=False, json=True,
+                )), 0)
         ws = core.load_state(self.state_dir)["companies"]["rtm"]["workers"]
         self.assertEqual(ws["dev1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M556")
         self.assertEqual(ws["rev1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M532")
         self.assertEqual(ws["arch1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M532")
-        self.assertEqual(ws["hard1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M427")
+        # 默认禁用 Carbon -> 自动降档封顶为 Gemini Neon (High)
+        self.assertEqual(ws["hard1"]["worker_model_enum"], "MODEL_PLACEHOLDER_M532")
         self.assertEqual(m_create.call_args_list[1].kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
-        self.assertEqual(m_create.call_args_list[3].kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
+        self.assertEqual(m_create.call_args_list[3].kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+        hard1_json = json.loads("".join(buf_cap))
+        self.assertTrue(hard1_json.get("carbon_capped"))
+        self.assertIn("Neon", hard1_json.get("carbon_cap_reason", ""))
 
-    def test_calibrate_preserves_role_worker_models(self) -> None:
+    def test_calibrate_preserves_role_worker_models_and_carbon_guard(self) -> None:
         prof_path = core.get_profile_path(self.app_data)
         os.makedirs(os.path.dirname(prof_path), exist_ok=True)
+        # 1) 默认 allow_carbon 未设置（False）且原 default_worker_model 遗留为 Carbon -> 落盘 allow_carbon=False 并安全收敛为 Helium High
         with open(prof_path, "w", encoding="utf-8") as fh:
             json.dump({
-                "default_worker_model": "helium-high",
+                "default_worker_model": "Gemini Carbon (High)",
                 "role_worker_models": {
-                    "Reviewer": "Gemini Carbon (High)",
+                    "Reviewer": "Gemini Neon (High)",
                     "architect": "neon-high",
                     "empty_role": "   ",
                 },
@@ -9142,26 +9174,63 @@ class TestProjectConsolePlugin(unittest.TestCase):
         res = core.calibrate_from_local_history(self.brain_root, self.app_data, max_conversations=10)
         self.assertTrue(res["ok"])
         prof = res["profile"]
-        self.assertEqual(prof.get("default_worker_model"), "helium-high")
+        self.assertIs(prof.get("allow_carbon"), False)
+        self.assertEqual(prof.get("default_worker_model"), "Gemini Helium (High)")
         self.assertEqual(prof.get("role_worker_models"), {
-            "reviewer": "Gemini Carbon (High)",
+            "reviewer": "Gemini Neon (High)",
             "architect": "neon-high",
         })
         self.assertIs(prof.get("auto_model_switch"), False)
         self.assertEqual(prof.get("stateful_tools"), ["custom-db-tunnel"])
 
-    def test_carbon_aliases_and_console_model_advice_no_false_upgrade(self) -> None:
+        # 2) 显式 allow_carbon=True 时保留 allow_carbon=True 与原 default_worker_model
+        with open(prof_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "allow_carbon": True,
+                "default_worker_model": "Gemini Carbon (High)",
+            }, fh)
+        res2 = core.calibrate_from_local_history(self.brain_root, self.app_data, max_conversations=10)
+        self.assertTrue(res2["ok"])
+        self.assertIs(res2["profile"].get("allow_carbon"), True)
+        self.assertEqual(res2["profile"].get("default_worker_model"), "Gemini Carbon (High)")
+
+    def test_carbon_hard_cap_full_pipeline_and_escape_hatch(self) -> None:
         dynamic_cfgs = [
             {"label": "Gemini Carbon (High)", "modelId": "gemini-4-carbon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M427"}},
             {"label": "Gemini Carbon (Medium)", "modelId": "gemini-4-carbon-medium", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M437"}},
+            {"label": "Gemini Carbon (Low)", "modelId": "gemini-4-carbon-low", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M438"}},
+            {"label": "Orchestrator (Carbon)", "modelId": "gemini-pro-orchestrator", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M667"}},
             {"label": "Gemini Neon (High)", "modelId": "gemini-4-neon-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M532"}},
+            {"label": "Gemini Helium (High)", "modelId": "gemini-helium-high", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M556"}},
         ]
-        # 1) Carbon 短别名在动态与静态路径均精确映射至 Gemini Carbon (High)
-        for alias in ("carbon-high", "carbon", "gemini-carbon-high", "gemini-4-carbon-high", "Gemini Carbon (High)", "MODEL_PLACEHOLDER_M427"):
-            s_dyn = core.resolve_worker_model_spec(alias, model_configs=dynamic_cfgs)
-            self.assertEqual(s_dyn["enum"], "MODEL_PLACEHOLDER_M427", f"dynamic alias={alias}")
-            s_sta = core.resolve_worker_model_spec(alias, model_configs=[])
-            self.assertEqual(s_sta["enum"], "MODEL_PLACEHOLDER_M427", f"static alias={alias}")
+        all_carbon_variants = (
+            "carbon-high",
+            "carbon",
+            "carbon-medium",
+            "carbon-low",
+            "gemini-carbon-high",
+            "gemini-4-carbon-high",
+            "Gemini Carbon (High)",
+            "Gemini Carbon (Medium)",
+            "Gemini Carbon (Low)",
+            "MODEL_PLACEHOLDER_M427",
+            "MODEL_PLACEHOLDER_M437",
+            "MODEL_PLACEHOLDER_M438",
+            "orchestrator-carbon",
+            "gemini-pro-orchestrator",
+            "Orchestrator (Carbon)",
+            "MODEL_PLACEHOLDER_M667",
+        )
+
+        # 1) 默认 allow_carbon=False：所有 Carbon 变体（含高/中/低与 Orchestrator Carbon）在动态与静态路径一律强制降档封顶为 Neon High
+        for variant in all_carbon_variants:
+            s_dyn = core.resolve_worker_model_spec(variant, profile=None, model_configs=dynamic_cfgs)
+            self.assertEqual(s_dyn["enum"], "MODEL_PLACEHOLDER_M532", f"default cap dynamic variant={variant}")
+            self.assertTrue(s_dyn.get("carbon_capped"), f"expected carbon_capped dynamic variant={variant}")
+            self.assertIn("Neon", s_dyn.get("carbon_cap_reason", ""))
+            s_sta = core.resolve_worker_model_spec(variant, profile=None, model_configs=[])
+            self.assertEqual(s_sta["enum"], "MODEL_PLACEHOLDER_M532", f"default cap static variant={variant}")
+            self.assertTrue(s_sta.get("carbon_capped"), f"expected carbon_capped static variant={variant}")
 
         # 2) classify_model_family 正确识别 Carbon 各写法（含 Orchestrator (Carbon)）
         for raw in ("Gemini Carbon (High)", "gemini-carbon-high", "gemini-4-carbon-high", "MODEL_PLACEHOLDER_M427", "gemini-pro-orchestrator"):
@@ -9169,54 +9238,126 @@ class TestProjectConsolePlugin(unittest.TestCase):
             self.assertEqual(fam, "carbon", f"raw={raw}")
             self.assertEqual(lbl, "Gemini Carbon", f"raw={raw}")
 
-        # 3) handoff-ceo / dispatch / rotate-worker 均支持 --model carbon-high
-        with mock.patch.object(core, "extract_source_execution_config", return_value={}):
+        # 3) 默认 allow_carbon=False 时，端到端全入口均强制降档封顶为 Gemini Neon (High)：
+        #    - hire --model carbon-high
+        #    - hire --model "Gemini Carbon (High)"
+        #    - hire --model-from-ceo 遇 Carbon CEO（绝不把 Carbon 传染给员工！）
+        #    - dispatch --model carbon-high & dispatch --model inherit 遇 Carbon CEO
+        #    - rotate-worker --model carbon-high
+        #    - handoff-ceo --model carbon-high & handoff-ceo 沿用 Carbon 旧控制台
+        carbon_ceo_cfg = {
+            "plan_execute": True,
+            "plan_model": "MODEL_PLACEHOLDER_M427",
+            "execution_model": "MODEL_PLACEHOLDER_M667",
+            "user_agent_spec": {"builtinAgent": {"defaultAgent": {"planExecute": True}}},
+            "user_config": {
+                "plannerConfig": {
+                    "planModel": "MODEL_PLACEHOLDER_M427",
+                    "planExecuteConfig": {"executionModel": "MODEL_PLACEHOLDER_M667"},
+                }
+            },
+            "workspace_uris": [],
+            "project_id": "proj-c",
+            "environment_id": "",
+        }
+        with mock.patch.object(core, "extract_source_execution_config", return_value=carbon_ceo_cfg):
             ctl.cmd_init(Namespace(
-                state_dir="", company_id="carb", name="CarbonCo",
-                workspace=self.repo_dir, ceo_id="ceo-c1", project_id="", pin=False, json=True,
+                state_dir="", company_id="capco", name="CapCo",
+                workspace=self.repo_dir, ceo_id="ceo-cap-1", project_id="", pin=False, json=True,
             ))
-        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
-             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
-             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-c2", "via": "StartCascade"}) as m_ho, \
-             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
-            rc_ho = ctl.cmd_handoff_ceo(Namespace(
-                state_dir="", company_id="carb", summary="切换顶配", summary_file=None,
-                title="", model="carbon-high", dry_run=False, json=True,
-            ))
-        self.assertEqual(rc_ho, 0)
-        self.assertEqual(m_ho.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
 
-        # 3b) hire / dispatch / rotate-worker 均支持 --model carbon-high
+        # 3a) hire --model "Gemini Carbon (High)" -> 封顶 Neon High
         with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
              mock.patch.object(core, "extract_source_execution_config", return_value={}), \
-             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-carb-hire", "via": "StartCascade"}):
-            rc_h_c = ctl.cmd_hire(Namespace(
-                state_dir="", company_id="carb", worker_id="cw1", role="dev", display_role="攻坚研发",
-                mode="readonly", workspace="", branch="", task_title="初派",
-                prompt="开始", prompt_file=None, model="helium-high", model_from_ceo=False, replace=False, json=True,
-            ))
-        self.assertEqual(rc_h_c, 0)
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-cap-1", "via": "StartCascade"}) as m_h1:
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="capco", worker_id="w1", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="显式Carbon拦截",
+                prompt="开始", prompt_file=None, model="Gemini Carbon (High)", model_from_ceo=False, replace=False, json=True,
+            )), 0)
+        self.assertEqual(m_h1.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+        self.assertFalse(m_h1.call_args.kwargs["plan_execute"])
+
+        # 3b) hire --model-from-ceo 遇 Carbon CEO -> 拦截并降档封顶 Neon High（剥离 planExecute）
+        buf_hceo: list = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=carbon_ceo_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-cap-ceo", "via": "StartCascade"}) as m_hceo, \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_hceo.append
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="capco", worker_id="w_from_ceo", role="dev", display_role="继承测试",
+                mode="readonly", workspace="", branch="", task_title="防Carbon传染",
+                prompt="开始", prompt_file=None, model=None, model_from_ceo=True, replace=False, json=True,
+            )), 0)
+        self.assertFalse(m_hceo.call_args.kwargs["plan_execute"])
+        self.assertEqual(m_hceo.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+        self.assertNotIn("planExecuteConfig", m_hceo.call_args.kwargs["cascade_config"]["plannerConfig"])
+        hceo_json = json.loads("".join(buf_hceo))
+        self.assertTrue(hceo_json.get("carbon_capped"))
+        self.assertEqual(hceo_json["worker_model_enum"], "MODEL_PLACEHOLDER_M532")
+
+        # 3c) dispatch --model carbon-high 与 dispatch --model inherit (遇 Carbon CEO) -> 均封顶 Neon High
         with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
              mock.patch.object(core, "extract_source_execution_config", return_value={}), \
-             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_disp_c:
-            rc_d_c = ctl.cmd_dispatch(Namespace(
-                state_dir="", company_id="carb", worker_id="cw1", task_title="升配续派",
-                prompt="攻坚", prompt_file=None, model="carbon-high", rework=False, force=False, json=True,
-            ))
-        self.assertEqual(rc_d_c, 0)
-        self.assertEqual(m_disp_c.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_disp1:
+            self.assertEqual(ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="capco", worker_id="w1", task_title="续派Carbon拦截",
+                prompt="继续", prompt_file=None, model="carbon-high", rework=False, force=False, json=True,
+            )), 0)
+        self.assertEqual(m_disp1.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", side_effect=lambda cid, evs=None: carbon_ceo_cfg if cid == "ceo-cap-1" else {}), \
+             mock.patch.object(core, "send_message_to_conversation", return_value={"ok": True}) as m_disp2:
+            self.assertEqual(ctl.cmd_dispatch(Namespace(
+                state_dir="", company_id="capco", worker_id="w1", task_title="续派Inherit防传染",
+                prompt="继续", prompt_file=None, model="inherit", rework=False, force=False, json=True,
+            )), 0)
+        self.assertEqual(m_disp2.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+        self.assertNotIn("planExecuteConfig", m_disp2.call_args.kwargs["cascade_config"]["plannerConfig"])
+
+        # 3d) rotate-worker --model carbon-high -> 封顶 Neon High
         with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
              mock.patch.object(core, "extract_source_execution_config", return_value={}), \
-             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-carb-rot", "via": "StartCascade"}) as m_rot_c, \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-cap-rot", "via": "StartCascade"}) as m_rot, \
              mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
-            rc_r_c = ctl.cmd_rotate_worker(Namespace(
-                state_dir="", company_id="carb", worker_id="cw1", task_title="顶配轮岗",
+            self.assertEqual(ctl.cmd_rotate_worker(Namespace(
+                state_dir="", company_id="capco", worker_id="w1", task_title="轮岗Carbon拦截",
                 handoff="接力", handoff_file=None, model="carbon-high", archive_old=True, json=True,
-            ))
-        self.assertEqual(rc_r_c, 0)
-        self.assertEqual(m_rot_c.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
+            )), 0)
+        self.assertEqual(m_rot.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
 
-        # 4) Carbon 控制台在高负载、纠偏、返工、不满 6 轮或轻负载下，绝不误判为低阶模型而建议升级 Neon
+        # 3e) handoff-ceo --model carbon-high -> 封顶 Neon High
+        buf_ho: list = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-cap-2", "via": "StartCascade"}) as m_ho, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf_ho.append
+            self.assertEqual(ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="capco", summary="交班Carbon拦截", summary_file=None,
+                title="", model="carbon-high", dry_run=False, json=True,
+            )), 0)
+        self.assertEqual(m_ho.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+        ho_json = json.loads("".join(buf_ho))
+        self.assertTrue(ho_json.get("carbon_capped"))
+        self.assertEqual(ho_json["new_model_enum"], "MODEL_PLACEHOLDER_M532")
+
+        # 3f) handoff-ceo 不传 --model 但旧控制台误挂 Carbon -> 交班自动降回 Neon High 止血
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value=carbon_ceo_cfg), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-cap-3", "via": "StartCascade"}) as m_ho_old, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
+            self.assertEqual(ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="capco", summary="旧Carbon交班止血", summary_file=None,
+                title="", model=None, dry_run=False, json=True,
+            )), 0)
+        self.assertFalse(m_ho_old.call_args.kwargs["plan_execute"])
+        self.assertEqual(m_ho_old.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M532")
+
+        # 4) model-advice 遇 Carbon 控制台且 allow_carbon=False -> 无论轮次多少均立刻预警建议降回 Neon (High) 止血
         def _make_carbon_events(model_raw: str, turns: int, complex_flag: bool = False):
             evs = []
             for i in range(turns):
@@ -9241,41 +9382,80 @@ class TestProjectConsolePlugin(unittest.TestCase):
                 "w3": {"status": "working", "mode": "worktree"},
             },
         }
-        # 4a) 少于 6 轮且带重返工/纠偏 -> INSUFFICIENT_DATA，绝不误升 Neon
-        adv_short = core.recommend_console_model(
+        # 4a) 仅 2 轮（未满 6 轮）+ 默认 allow_carbon=False -> 立刻建议降回 neon-high 止血
+        adv_cap_short = core.recommend_console_model(
             comp_heavy,
-            events=_make_carbon_events("Gemini Carbon (High)", 3, complex_flag=True),
+            events=_make_carbon_events("Gemini Carbon (High)", 2, complex_flag=True),
             brain_root=self.brain_root,
             app_data_dir=self.app_data,
         )
-        self.assertEqual(adv_short["current_model_family"], "carbon")
-        self.assertEqual(adv_short["verdict"], core.MODEL_ADVICE_INSUFFICIENT)
-        self.assertNotEqual(adv_short["verdict"], core.MODEL_ADVICE_UPGRADE_NEON)
-        self.assertFalse(adv_short["auto_eligible"])
+        self.assertEqual(adv_cap_short["current_model_family"], "carbon")
+        self.assertEqual(adv_cap_short["verdict"], core.MODEL_ADVICE_DOWNGRADE_NEON)
+        self.assertEqual(adv_cap_short["recommended_model"], "neon-high")
+        self.assertEqual(adv_cap_short["recommended_model_label"], "Gemini Neon (High)")
+        self.assertTrue(adv_cap_short["auto_eligible"])
+        self.assertEqual(adv_cap_short["auto_action"], "downgrade")
 
-        # 4b) 满 6 轮重负载 -> KEEP_CURRENT，绝不建议升级 Neon
-        adv_heavy = core.recommend_console_model(
+        # 4b) 满 6 轮 + 默认 allow_carbon=False -> 同样建议降回 neon-high 止血
+        adv_cap_heavy = core.recommend_console_model(
             comp_heavy,
             events=_make_carbon_events("gemini-carbon-high", 6, complex_flag=True),
             brain_root=self.brain_root,
             app_data_dir=self.app_data,
         )
-        self.assertEqual(adv_heavy["current_model_family"], "carbon")
-        self.assertEqual(adv_heavy["verdict"], core.MODEL_ADVICE_KEEP)
-        self.assertEqual(adv_heavy["recommended_model"], "")
-        self.assertFalse(adv_heavy["auto_eligible"])
-        self.assertEqual(adv_heavy["metrics"]["current_model_tier"], 4)
+        self.assertEqual(adv_cap_heavy["verdict"], core.MODEL_ADVICE_DOWNGRADE_NEON)
+        self.assertEqual(adv_cap_heavy["recommended_model"], "neon-high")
+        self.assertFalse(adv_cap_heavy["metrics"]["allow_carbon"])
 
-        # 4c) 满 6 轮轻负载 -> KEEP_CURRENT，不误报升级也不自动降级掉顶配 Carbon
-        adv_light = core.recommend_console_model(
-            {"company_id": "carb-light", "name": "CarbonLight", "ceo_conversation_id": "ceo-cl", "workers": {}},
-            events=_make_carbon_events("MODEL_PLACEHOLDER_M427", 8, complex_flag=False),
+        # 4c) Neon 控制台在极限高负载/高纠偏/高返工下，最高建议也绝不超过 Neon（维持 KEEP_CURRENT，绝不推 Carbon）
+        adv_neon_ceiling = core.recommend_console_model(
+            comp_heavy,
+            events=_make_carbon_events("MODEL_PLACEHOLDER_M532", 6, complex_flag=True),
             brain_root=self.brain_root,
             app_data_dir=self.app_data,
         )
-        self.assertEqual(adv_light["current_model_family"], "carbon")
-        self.assertEqual(adv_light["verdict"], core.MODEL_ADVICE_KEEP)
-        self.assertFalse(adv_light["auto_eligible"])
+        self.assertEqual(adv_neon_ceiling["verdict"], core.MODEL_ADVICE_KEEP)
+        self.assertEqual(adv_neon_ceiling["recommended_model"], "")
+
+        # 5) 逃生舱验证：显式在 profile 配置 "allow_carbon": true 后，解除拦截并放行 Carbon（且不误报升级 Neon）
+        prof_path = core.get_profile_path(self.app_data)
+        os.makedirs(os.path.dirname(prof_path), exist_ok=True)
+        with open(prof_path, "w", encoding="utf-8") as fh:
+            json.dump({"allow_carbon": True}, fh)
+
+        for alias in ("carbon-high", "carbon", "gemini-carbon-high", "Gemini Carbon (High)", "MODEL_PLACEHOLDER_M427"):
+            s_esc = core.resolve_worker_model_spec(alias, profile={"allow_carbon": True}, model_configs=dynamic_cfgs)
+            self.assertEqual(s_esc["enum"], "MODEL_PLACEHOLDER_M427", f"escape alias={alias}")
+            self.assertFalse(s_esc.get("carbon_capped", False))
+
+        with mock.patch.object(core, "call_language_server_service", return_value={"clientModelConfigs": dynamic_cfgs}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-esc-1", "via": "StartCascade"}) as m_ho_esc, \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}):
+            self.assertEqual(ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="capco", summary="逃生舱放行Carbon", summary_file=None,
+                title="", model="carbon-high", dry_run=False, json=True,
+            )), 0)
+        self.assertEqual(m_ho_esc.call_args.kwargs["cascade_config"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M427")
+
+        adv_esc_short = core.recommend_console_model(
+            comp_heavy,
+            events=_make_carbon_events("Gemini Carbon (High)", 3, complex_flag=True),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_esc_short["verdict"], core.MODEL_ADVICE_INSUFFICIENT)
+        self.assertFalse(adv_esc_short["auto_eligible"])
+
+        adv_esc_heavy = core.recommend_console_model(
+            comp_heavy,
+            events=_make_carbon_events("gemini-carbon-high", 6, complex_flag=True),
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+        )
+        self.assertEqual(adv_esc_heavy["verdict"], core.MODEL_ADVICE_KEEP)
+        self.assertEqual(adv_esc_heavy["recommended_model"], "")
+        self.assertTrue(adv_esc_heavy["metrics"]["allow_carbon"])
 
     def test_model_advice_ignores_archived_workers_prevents_false_hard_upgrade(self) -> None:
         now_dt = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
