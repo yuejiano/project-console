@@ -485,29 +485,48 @@ def get_daemon_last_heartbeat_at(
     return ""
 
 
-def load_workers_archive(state_dir: str, company_id: str) -> Dict[str, Any]:
-    """读取公司冷档案 workers_archive.json 中的已归档员工映射。"""
+def load_workers_archive(state_dir: str, company_id: str, strict: bool = False) -> Dict[str, Any]:
+    """读取公司冷档案 workers_archive.json 中的已归档员工映射。
+
+    带 Windows 短暂退避读重试；strict=True 时文件存在但读取/解析失败或结构非预期直接抛异常，
+    严禁静默回退为空字典，防止写路径覆盖清空历史冷档案。
+    """
     arch_path = get_workers_archive_path(state_dir, company_id)
     if not os.path.isfile(arch_path):
         return {}
-    try:
-        with open(arch_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            workers = data.get("workers")
-            if isinstance(workers, dict):
-                return dict(workers)
-        print(
-            f"[project-console] 警告：冷档案格式异常（忽略并回退为空）({arch_path})",
-            file=sys.stderr,
-        )
-        return {}
-    except (json.JSONDecodeError, OSError) as exc:
-        print(
-            f"[project-console] 警告：读取冷档案失败（忽略并回退为空）({arch_path}): {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        return {}
+    last_exc: Optional[Exception] = None
+    for attempt in range(5):
+        try:
+            with open(arch_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("workers"), dict):
+                return dict(data["workers"])
+            bad_msg = f"冷档案结构异常（根节点或 workers 字段必须为 JSON 对象）({arch_path})"
+            if strict:
+                raise ValueError(bad_msg)
+            print(f"[project-console] 警告：{bad_msg}（忽略并回退为空）", file=sys.stderr)
+            return {}
+        except (json.JSONDecodeError, OSError) as exc:
+            last_exc = exc
+            if attempt < 4:
+                time.sleep(0.04 * (attempt + 1))
+        except Exception as exc:
+            if strict:
+                raise
+            last_exc = exc
+            if attempt < 4:
+                time.sleep(0.04 * (attempt + 1))
+    if strict:
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"读取冷档案失败（已拒绝用空冷档案覆盖）: {arch_path}")
+    print(
+        f"[project-console] 警告：读取冷档案失败（忽略并回退为空）({arch_path}): {type(last_exc).__name__}: {last_exc}"
+        if last_exc is not None
+        else f"[project-console] 警告：读取冷档案失败（忽略并回退为空）({arch_path})",
+        file=sys.stderr,
+    )
+    return {}
 
 
 def save_workers_archive(
@@ -564,7 +583,7 @@ def offload_archived_workers(state_dir: str, state: Dict[str, Any]) -> int:
         if not archived_in_hot:
             continue
 
-        existing_archive = load_workers_archive(state_dir, cid)
+        existing_archive = load_workers_archive(state_dir, cid, strict=True)
         changed = False
         for wid, w_obj in archived_in_hot.items():
             if existing_archive.get(wid) != w_obj:

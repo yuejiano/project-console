@@ -1098,6 +1098,16 @@ def cmd_hire(args: argparse.Namespace) -> int:
             c_obj = st.setdefault("companies", {}).get(cid)
             if not isinstance(c_obj, dict):
                 raise core.CompanyNotFoundError(f"项目不存在: {cid}")
+            # P2-2：锁内统一复检 --replace 旧员工状态与残留 worktree_path（覆盖 readonly/worktree 模式，消除 TOCTOU）
+            ex_cur = (c_obj.get("workers") or {}).get(worker_id)
+            if isinstance(ex_cur, dict) and str(ex_cur.get("status") or "").strip() != "archived":
+                if not args.replace:
+                    raise ValueError(f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker")
+                if str(ex_cur.get("status") or "").strip() == "working":
+                    raise ValueError(f"拒绝替换员工 `{worker_id}`：旧员工仍处于 `working` 在途态")
+                ex_wt = str(ex_cur.get("worktree_path") or "").strip()
+                if ex_wt and os.path.exists(ex_wt):
+                    raise ValueError(f"拒绝替换员工 `{worker_id}`：旧员工关联的 worktree 目录仍存在（{ex_wt}）")
             # --replace 成功提交时，释放旧员工在其他仓库/旧模式下遗留的写锁
             if isinstance(replaced_old_worker, dict):
                 locks_map = c_obj.get("write_locks")
@@ -3456,7 +3466,7 @@ def cmd_report_done(args: argparse.Namespace) -> int:
             for m_cid, m_comp in comp_map.items():
                 if not isinstance(m_comp, dict):
                     continue
-                arch_map = core.load_workers_archive(state_dir, m_cid)
+                arch_map = core.load_workers_archive(state_dir, m_cid, strict=True)
                 arch_by_cid[m_cid] = arch_map
                 m_copy = dict(m_comp)
                 mw = dict(arch_map)
@@ -3479,7 +3489,7 @@ def cmd_report_done(args: argparse.Namespace) -> int:
             return t_cid, "archived", "archived"
         cur_w = (t_comp.get("workers") or {}).get(worker_id)
         if not isinstance(cur_w, dict):
-            arch_map = core.load_workers_archive(state_dir, t_cid)
+            arch_map = core.load_workers_archive(state_dir, t_cid, strict=True)
             arch_w = arch_map.get(worker_id)
             if not isinstance(arch_w, dict):
                 raise ValueError(f"员工 `{worker_id}` 不存在")
@@ -3564,7 +3574,7 @@ def cmd_report_done(args: argparse.Namespace) -> int:
 
 def cmd_cleanup_worktree(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
-    state, cid, comp = _ensure_company(state_dir, args.company_id)
+    state, cid, comp = _ensure_company(state_dir, args.company_id, include_archived=True)
     if not comp:
         _print_output({"ok": False, "error": "未找到活跃项目"}, args.json)
         return 1
@@ -3611,6 +3621,17 @@ def cmd_cleanup_worktree(args: argparse.Namespace) -> int:
             if deleted_branch:
                 cur_w["branch"] = ""
             cur_w["updated_at"] = now_str
+        else:
+            # 热账本未找到时在锁内严格读取冷档案，同步清理已归档员工的 worktree_path
+            arch_map = core.load_workers_archive(state_dir, cid, strict=True)
+            arch_w = arch_map.get(worker_id)
+            if isinstance(arch_w, dict):
+                arch_w["worktree_path"] = ""
+                arch_w["work_dir"] = fallback_work_dir
+                if deleted_branch:
+                    arch_w["branch"] = ""
+                arch_w["updated_at"] = now_str
+                core.save_workers_archive(state_dir, cid, arch_map)
         c_obj["updated_at"] = now_str
 
     core.update_state(state_dir, _commit_cleanup)
@@ -3750,7 +3771,7 @@ def cmd_clear_unread(args: argparse.Namespace) -> int:
                 cur_w = c_workers.get(w_id)
                 if not isinstance(cur_w, dict):
                     if arch_map is None:
-                        arch_map = core.load_workers_archive(state_dir, cid)
+                        arch_map = core.load_workers_archive(state_dir, cid, strict=True)
                     arch_w = arch_map.get(w_id)
                     if isinstance(arch_w, dict) and str(arch_w.get("conversation_id") or "").strip() == upd["conv_id"]:
                         arch_w["last_marked_read_at"] = upd["at"]
@@ -4046,6 +4067,11 @@ def cmd_archive_worker(args: argparse.Namespace) -> int:
     worker_id = args.worker_id.strip()
     w = (comp.get("workers") or {}).get(worker_id)
     if not isinstance(w, dict):
+        arch_workers = core.load_workers_archive(state_dir, cid)
+        if isinstance(arch_workers.get(worker_id), dict):
+            msg_already = f"员工 `{worker_id}` 已归档（位于冷档案）"
+            _print_output({"ok": False, "already_archived": True, "error": msg_already}, args.json, [msg_already])
+            return 1
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 不存在"}, args.json)
         return 1
 

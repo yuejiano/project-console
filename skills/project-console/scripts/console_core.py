@@ -702,7 +702,7 @@ def auto_archive_company_workers(
     mark_read: bool = True,
 ) -> Dict[str, Any]:
     """扫描单项目并安全自动归档符合条件且通过 4 道门禁的 idle 员工。"""
-    state = load_state(state_dir)
+    state = load_state(state_dir, include_archived=False)
     comp = (state.get("companies") or {}).get(company_id)
     if not isinstance(comp, dict):
         return {

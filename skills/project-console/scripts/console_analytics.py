@@ -913,6 +913,7 @@ def recommend_console_model(
 
     in_same_or_recent_switch_gen = last_switch_gen is None or last_switch_gen == current_gen
     allow_carbon = _rpc.resolve_allow_carbon(eff_profile)
+    allow_xhigh = _rpc.resolve_allow_xhigh(eff_profile)
     upgrade_cooldown_active = False
     upgrade_cooldown_reason = ""
     if model_family == "neon" and switch_to_family == "neon" and in_same_or_recent_switch_gen:
@@ -979,6 +980,7 @@ def recommend_console_model(
         "user_turns_total": int(health.get("user_turns_total") or total_turns),
         "current_model_tier": _rpc.get_model_tier_rank(latest_model),
         "allow_carbon": allow_carbon,
+        "allow_xhigh": allow_xhigh,
     }
 
     verdict = MODEL_ADVICE_KEEP
@@ -998,6 +1000,24 @@ def recommend_console_model(
         advice_text = (
             "当前控制台运行在 Gemini Carbon，已超出最高满配 Neon 成本上限（默认禁用 Carbon 防烧额），"
             "建议立即切回 Gemini Neon (High) 止血。"
+        )
+    elif _rpc.is_xhigh_model(latest_model) and not allow_xhigh:
+        # 成本硬封顶止血：默认禁用 XHigh，建议收敛降回同家族 High
+        target_high_id = _rpc.downgrade_xhigh_to_high(latest_model)
+        if target_high_id == _rpc.DEFAULT_WORKER_MODEL:
+            verdict = MODEL_ADVICE_DOWNGRADE_HELIUM
+            recommended_model = "helium-high"
+            recommended_model_label = _rpc.DEFAULT_WORKER_MODEL_LABEL
+            short_label = "超限降Helium"
+        else:
+            verdict = MODEL_ADVICE_DOWNGRADE_NEON
+            recommended_model = "neon-high" if "neon" in target_high_id else target_high_id
+            recommended_model_label = _rpc.HIGH_TIER_WORKER_MODEL_LABEL if "neon" in target_high_id else target_high_id
+            short_label = "超限降Neon" if "neon" in target_high_id else "超限降High"
+        reasons.append(f"当前控制台运行在默认禁用的 XHigh 档位（{latest_model}），建议立即收敛回 {recommended_model_label} 止血")
+        advice_text = (
+            f"当前控制台运行在默认禁用的 XHigh 档位（{latest_model}），"
+            f"建议立即切回 {recommended_model_label} 止血。"
         )
     elif model_family == "helium" and hard_upgrade_signals and total_turns < MODEL_ADVICE_MIN_TURNS:
         # 升快降慢：刚降级到低阶后只要命中硬升级止损信号，即使不满 6 轮样本也允许打破冷却期立即升级
@@ -2015,6 +2035,22 @@ def _load_evolve_state(app_data_dir: str) -> Dict[str, Any]:
 
 
 _PLUGIN_CMD_MARKERS = ("console_ctl.py", "console_daemon.py")
+_BG_TASK_ECHO_MARKERS = (
+    "running as a background task",
+    "background command started",
+    "background task with task id",
+    "tool is running as a background task",
+)
+
+
+def _match_role_markers(text: str) -> str:
+    if not text:
+        return ""
+    if any(m in text for m in WORKER_TICKET_MARKERS):
+        return "worker"
+    if any(m in text for m in CONSOLE_SESSION_MARKERS):
+        return "console"
+    return ""
 
 
 def _probe_transcript_role(
@@ -2022,33 +2058,56 @@ def _probe_transcript_role(
     max_bytes: int = 16384,
     max_lines: int = 5,
 ) -> str:
-    """流式仅读取 transcript 头部（最多 max_bytes 字节 / max_lines 条有效 JSONL）探测会话角色。"""
+    """二进制按行流式仅读取 transcript 头部探测会话角色。
+
+    解决文本模式字节/字符混用、超长首行（>16KB）截断跳过与多字节中文前置行耗尽总预算漏判问题：
+    - 短行完整 json.loads 精准匹配 content；
+    - 超长行仅保留前 max_bytes 字节，做原始文本及 JSON unicode_escape 双重 marker 兜底匹配，
+      并跳至行尾继续检查后续行（最多检查 max_lines 条有效非空行）。
+    """
     if not t_path or not os.path.isfile(t_path):
         return ""
-    bytes_read = 0
+    line_limit = max(256, int(max_bytes))
     valid_lines = 0
     try:
-        with open(t_path, "r", encoding="utf-8", errors="replace") as fh:
-            while bytes_read < max_bytes and valid_lines < max_lines:
-                line = fh.readline(max(256, max_bytes - bytes_read))
-                if not line:
+        with open(t_path, "rb") as fh:
+            while valid_lines < max_lines:
+                raw_bytes = fh.readline(line_limit + 1)
+                if not raw_bytes:
                     break
-                bytes_read += len(line.encode("utf-8", errors="replace"))
-                raw = line.strip()
-                if not raw:
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
+                truncated = len(raw_bytes) > line_limit and not raw_bytes.endswith(b"\n")
+                if truncated:
+                    # 丢弃当前超长行的剩余字节，避免后续迭代把同一行碎片当成新行
+                    while True:
+                        tail_chunk = fh.readline(65536)
+                        if not tail_chunk or tail_chunk.endswith(b"\n"):
+                            break
+                if not raw_bytes.strip():
                     continue
                 valid_lines += 1
-                txt = str(obj.get("content") or "")
-                if any(m in txt for m in WORKER_TICKET_MARKERS):
-                    return "worker"
-                if any(m in txt for m in CONSOLE_SESSION_MARKERS):
-                    return "console"
+                if not truncated:
+                    try:
+                        obj = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                    except Exception:
+                        obj = None
+                    if isinstance(obj, dict):
+                        hit = _match_role_markers(str(obj.get("content") or ""))
+                        if hit:
+                            return hit
+                        continue
+                # 超长截断行或半损坏行：对已读头部文本及 Unicode 转义形式做 marker 兜底
+                head_txt = raw_bytes[:line_limit].decode("utf-8", errors="ignore")
+                hit = _match_role_markers(head_txt)
+                if hit:
+                    return hit
+                if "\\u" in head_txt:
+                    try:
+                        unescaped = head_txt.encode("latin-1", errors="ignore").decode("unicode_escape", errors="ignore")
+                    except Exception:
+                        unescaped = ""
+                    hit = _match_role_markers(unescaped)
+                    if hit:
+                        return hit
     except OSError:
         return ""
     return ""
@@ -2059,8 +2118,31 @@ def _analyze_tool_friction(
     error_message_count_recent: int = 0,
     tail_limit: int = 60,
 ) -> Dict[str, Any]:
-    """精准分流工具摩擦：区分插件自身命令报错、高频重复同错与普通业务命令非 0 退出。"""
-    tail_events = events[-max(1, int(tail_limit)):] if events else []
+    """精准分流工具摩擦：区分插件自身命令报错、高频重复同错与普通业务命令非 0 退出。
+
+    防错位规则：
+    1. 窗口边界向前最多回溯至最近 1 条 PLANNER_RESPONSE（不越过 USER_INPUT），避免切断配对；
+    2. 跳过 IsDaemon=True 的常驻后台守护命令不压入退出码匹配队列；
+    3. 遇后台任务启动回显同步弹出队首；
+    4. 遇新一轮 USER_INPUT 清空残留 pending_cmds，杜绝跨轮永久漂移。
+    """
+    if events:
+        start_idx = max(0, len(events) - max(1, int(tail_limit)))
+        if start_idx > 0 and isinstance(events[start_idx], dict) and events[start_idx].get("type") == "GENERIC":
+            probe = start_idx - 1
+            while probe >= 0:
+                p_ev = events[probe]
+                p_type = p_ev.get("type") if isinstance(p_ev, dict) else ""
+                if p_type == "USER_INPUT":
+                    break
+                if p_type == "PLANNER_RESPONSE":
+                    start_idx = probe
+                    break
+                probe -= 1
+        tail_events = events[start_idx:]
+    else:
+        tail_events = []
+
     pending_cmds: List[str] = []
     plugin_error_count = 0
     routine_nonzero_count = 0
@@ -2071,13 +2153,17 @@ def _analyze_tool_friction(
         if not isinstance(obj, dict):
             continue
         ev_type = obj.get("type")
-        if ev_type == "PLANNER_RESPONSE":
+        if ev_type == "USER_INPUT":
+            pending_cmds.clear()
+        elif ev_type == "PLANNER_RESPONSE":
             for tc in (obj.get("tool_calls") or []):
                 if not isinstance(tc, dict):
                     continue
                 if str(tc.get("name") or "") != "run_command":
                     continue
                 tc_args = parse_tool_args(tc.get("args"))
+                if tc_args.get("IsDaemon") is True:
+                    continue
                 cmd_line = str(tc_args.get("CommandLine") or tc_args.get("command") or "").strip()
                 if cmd_line:
                     pending_cmds.append(cmd_line)
@@ -2085,6 +2171,8 @@ def _analyze_tool_friction(
             raw_content = str(obj.get("content") or "")
             low = raw_content.lower()
             if "command exited with code" not in low:
+                if any(m in low for m in _BG_TASK_ECHO_MARKERS) and pending_cmds:
+                    pending_cmds.pop(0)
                 continue
             cmd_used = pending_cmds.pop(0) if pending_cmds else ""
             if "command exited with code 0" in low:

@@ -1233,11 +1233,10 @@ def is_xhigh_model(raw_model: Any) -> bool:
 def downgrade_xhigh_to_high(raw_model: Any) -> str:
     """将 XHigh 模型收敛为同家族 High 模型 ID（未知家族收敛至 HIGH_TIER_WORKER_MODEL）。"""
     if isinstance(raw_model, dict):
-        for k in ("model_id", "modelId", "label", "model", "enum"):
-            v = raw_model.get(k)
-            if v:
-                return downgrade_xhigh_to_high(v)
-    norm = _normalize_model_key(str(raw_model or ""))
+        parts = [str(raw_model.get(k) or "") for k in ("model_id", "modelId", "label", "model", "enum")]
+        norm = _normalize_model_key(" ".join(p for p in parts if p))
+    else:
+        norm = _normalize_model_key(str(raw_model or ""))
     if any(tok in norm for tok in ("helium", "m559")):
         return DEFAULT_WORKER_MODEL
     if any(tok in norm for tok in ("hydrogen", "m528")):

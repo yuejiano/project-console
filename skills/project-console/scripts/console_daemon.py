@@ -440,35 +440,45 @@ def run_poll_cycle(
         if _is_fatal_rpc_error(rpc_err):
             rpc_fatal_errors.append(rpc_err)
 
-        # P1-2：外部手动归档自愈收敛（仅在无残留 worktree 且无新鲜未推回报时收敛，并释放遗留写锁）
+        run_state = core.extract_run_state(rpc_data)
+
+        # P1-2：外部手动归档自愈收敛（严禁对在途 working / RUN_STATE_RUNNING / 等待人工确认员工自动归档或释放写锁）
         conv_obj_rpc = core.extract_conversation_obj(rpc_data) if isinstance(rpc_data, dict) else None
         ann_rpc = conv_obj_rpc.get("annotations") if isinstance(conv_obj_rpc, dict) and isinstance(conv_obj_rpc.get("annotations"), dict) else {}
         if ann_rpc.get("archived") is True:
-            wt_path_ext = str(w_raw.get("worktree_path") or "").strip()
-            has_wt_ext = bool(wt_path_ext and os.path.exists(wt_path_ext))
-            has_fresh_rep_ext = core.is_fresh_unnotified_idle_report(w_raw, now_ts=now_epoch_val)
-            if not has_wt_ext and not has_fresh_rep_ext:
-                arch_ts_ext = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
-                worker_updates[wid] = {
-                    "conv_id": conv_id,
-                    "dispatched_at": snap_dispatched_at,
-                    "patch": {
-                        "status": "archived",
-                        "archived_at": arch_ts_ext,
-                        "archive_reason": "external_archived",
-                        "updated_at": arch_ts_ext,
-                    },
-                    "report_mark_notified": False,
-                    "report_ts_check": "",
-                    "release_locks": True,
-                }
+            is_in_flight_ext = (
+                orig_status == "working"
+                or run_state in ("RUN_STATE_RUNNING", "RUN_STATE_WAITING_FOR_USER")
+            )
+            if is_in_flight_ext:
                 _append_log(
                     log_path,
-                    f"外部已归档自愈收敛：员工 `{wid}`（{conv_id}，原状态={orig_status}）已同步归档并释放遗留写锁。",
+                    f"外部归档告警（已跳过自愈保护在途与写锁）：员工 `{wid}`（{conv_id}，账本={orig_status}，运行态={run_state}）。",
                 )
-                continue
-
-        run_state = core.extract_run_state(rpc_data)
+            elif run_state == "RUN_STATE_IDLE" and orig_status in ("review", "blocked", "idle"):
+                wt_path_ext = str(w_raw.get("worktree_path") or "").strip()
+                has_wt_ext = bool(wt_path_ext and os.path.exists(wt_path_ext))
+                has_fresh_rep_ext = core.is_fresh_unnotified_idle_report(w_raw, now_ts=now_epoch_val)
+                if not has_wt_ext and not has_fresh_rep_ext:
+                    arch_ts_ext = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
+                    worker_updates[wid] = {
+                        "conv_id": conv_id,
+                        "dispatched_at": snap_dispatched_at,
+                        "patch": {
+                            "status": "archived",
+                            "archived_at": arch_ts_ext,
+                            "archive_reason": "external_archived",
+                            "updated_at": arch_ts_ext,
+                        },
+                        "report_mark_notified": False,
+                        "report_ts_check": "",
+                        "release_locks": True,
+                    }
+                    _append_log(
+                        log_path,
+                        f"外部已归档自愈收敛：员工 `{wid}`（{conv_id}，原状态={orig_status}）已同步归档并释放遗留写锁。",
+                    )
+                    continue
         t_path = core.find_transcript_path(eff_brain, conv_id)
         events, max_step = core.load_transcript(t_path)
         conv_dir = os.path.join(eff_brain, conv_id)

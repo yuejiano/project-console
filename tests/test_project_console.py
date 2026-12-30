@@ -10026,6 +10026,275 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(evo_st["reviewed_conversation_ids"], [])
         self.assertIn("读取进化游标失败", "".join(err_evo))
 
+    def test_r1_p0_1_workers_archive_strict_read_prevents_wipe(self) -> None:
+        # 预置 10 条历史冷档案
+        existing_10 = {
+            f"w-hist-{i}": {"worker_id": f"w-hist-{i}", "conversation_id": f"c-h-{i}", "status": "archived"}
+            for i in range(10)
+        }
+        core.save_workers_archive(self.state_dir, "safe-arch", existing_10)
+        arch_path = core.get_workers_archive_path(self.state_dir, "safe-arch")
+
+        st = core.empty_state()
+        st["active_company_id"] = "safe-arch"
+        st["companies"]["safe-arch"] = {
+            "company_id": "safe-arch",
+            "name": "SafeArch",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-sa",
+            "workers": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        # 1) 读冷档案抛 PermissionError -> 事务中止，冷档案 10 条完好无损，主账本不删记录
+        real_open = open
+        def _deny_archive_open(file, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(str(file))) == os.path.normcase(os.path.abspath(arch_path)):
+                raise PermissionError("antivirus lock")
+            return real_open(file, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=_deny_archive_open):
+            with self.assertRaises(PermissionError):
+                core.update_state(
+                    self.state_dir,
+                    lambda s: s["companies"]["safe-arch"]["workers"].__setitem__(
+                        "w-new", {"worker_id": "w-new", "status": "archived"}
+                    ),
+                )
+        self.assertEqual(len(core.load_workers_archive(self.state_dir, "safe-arch", strict=True)), 10)
+        self.assertNotIn("w-new", core.load_state(self.state_dir, include_archived=False)["companies"]["safe-arch"]["workers"])
+
+        # 2) 冷档案文件损坏 -> 事务中止，不覆盖损坏文件（保留人工抢救现场）
+        corrupt_raw = "{corrupted half written"
+        with open(arch_path, "w", encoding="utf-8") as fh:
+            fh.write(corrupt_raw)
+        with self.assertRaises(json.JSONDecodeError):
+            core.update_state(
+                self.state_dir,
+                lambda s: s["companies"]["safe-arch"]["workers"].__setitem__(
+                    "w-new-2", {"worker_id": "w-new-2", "status": "archived"}
+                ),
+            )
+        with open(arch_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), corrupt_raw)
+
+    def test_r1_p1_1_daemon_external_archive_protects_running_worker_and_lock(self) -> None:
+        norm_repo = core.normalize_repo_path(self.repo_dir)
+        st = core.empty_state()
+        st["active_company_id"] = "run-prot"
+        st["companies"]["run-prot"] = {
+            "company_id": "run-prot",
+            "name": "RunProt",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rp",
+            "workers": {
+                "w-running": {
+                    "worker_id": "w-running",
+                    "conversation_id": "c-run",
+                    "status": "working",
+                    "mode": "write-shared",
+                    "repo_dir": self.repo_dir,
+                    "dispatched_at": "2026-12-30T00:00:00Z",
+                },
+                "w-wait": {
+                    "worker_id": "w-wait",
+                    "conversation_id": "c-wait",
+                    "status": "review",
+                    "mode": "write-shared",
+                    "repo_dir": self.repo_dir,
+                    "dispatched_at": "2026-12-30T00:00:00Z",
+                },
+            },
+            "write_locks": {
+                norm_repo: {"repo_path": self.repo_dir, "worker_id": "w-running", "acquired_at": "2026-12-30T00:00:00Z"},
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        def _fake_rpc(cid: str):
+            if cid == "c-run":
+                return {"conversation": {"annotations": {"archived": True}, "state": {"runState": "RUN_STATE_RUNNING"}}}
+            return {"conversation": {"annotations": {"archived": True}, "state": {"runState": "RUN_STATE_WAITING_FOR_USER"}}}
+
+        with mock.patch.object(core, "fetch_conversation_state", side_effect=_fake_rpc), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            res = daemon.run_poll_cycle(
+                state_dir=self.state_dir,
+                company_id="run-prot",
+                brain_root=self.brain_root,
+                app_data_dir=self.app_data,
+            )
+        self.assertTrue(res["ok"])
+        after = core.load_state(self.state_dir)["companies"]["run-prot"]
+        self.assertEqual(after["workers"]["w-running"]["status"], "working")
+        self.assertEqual(after["workers"]["w-wait"]["status"], "review")
+        self.assertIn(norm_repo, after["write_locks"])
+        self.assertEqual(after["write_locks"][norm_repo]["worker_id"], "w-running")
+
+    def test_r1_p1_2_cleanup_worktree_archived_cold_worker_and_archive_hint(self) -> None:
+        self._init_git_repo()
+        wt_path = os.path.join(core.get_company_dir(self.state_dir, "cold-wt"), "worktrees", "w-arch-wt")
+        wt_res = core.create_git_worktree(self.repo_dir, wt_path, "pc/cold-wt/w-arch-wt")
+        self.assertTrue(wt_res["ok"])
+        self.assertTrue(os.path.isdir(wt_path))
+
+        st = core.empty_state()
+        st["active_company_id"] = "cold-wt"
+        st["companies"]["cold-wt"] = {
+            "company_id": "cold-wt",
+            "name": "ColdWt",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-cw",
+            "workers": {
+                "w-arch-wt": {
+                    "worker_id": "w-arch-wt",
+                    "conversation_id": "c-aw",
+                    "status": "archived",
+                    "mode": "worktree",
+                    "repo_dir": self.repo_dir,
+                    "work_dir": wt_path,
+                    "worktree_path": wt_path,
+                    "branch": "pc/cold-wt/w-arch-wt",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        # 确认已在冷档案且不在热账本
+        self.assertNotIn("w-arch-wt", core.load_state(self.state_dir, include_archived=False)["companies"]["cold-wt"]["workers"])
+        self.assertIn("w-arch-wt", core.load_workers_archive(self.state_dir, "cold-wt"))
+
+        # cleanup-worktree 成功清理冷档案员工的 worktree 并回写冷档案
+        buf = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_cleanup_worktree(Namespace(
+                state_dir="", company_id="cold-wt", worker_id="w-arch-wt",
+                force=True, delete_branch=True, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(wt_path))
+        cold_after = core.load_workers_archive(self.state_dir, "cold-wt")["w-arch-wt"]
+        self.assertEqual(cold_after["worktree_path"], "")
+        self.assertEqual(cold_after["branch"], "")
+        self.assertEqual(cold_after["work_dir"], self.repo_dir)
+
+        # archive-worker 查冷档案返回明确 already_archived 提示
+        abuf = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = abuf.append
+            rc_a = ctl.cmd_archive_worker(Namespace(
+                state_dir="", company_id="cold-wt", worker_id="w-arch-wt", force=False, json=True,
+            ))
+        self.assertEqual(rc_a, 1)
+        a_res = json.loads("".join(abuf))
+        self.assertTrue(a_res.get("already_archived"))
+        self.assertIn("已归档", a_res["error"])
+
+    def test_r1_p1_3_probe_transcript_role_long_line_and_cjk_prefix(self) -> None:
+        # 1) 20KB 单行首条工单
+        p_long = os.path.join(self.tmp.name, "long_first.jsonl")
+        _write_jsonl(p_long, [{"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台工单】" + "A" * 20000}])
+        self.assertEqual(core.analytics._probe_transcript_role(p_long) if hasattr(core, "analytics") else __import__("console_analytics")._probe_transcript_role(p_long), "worker")
+
+        # 2) 第 1 行 6,000 中文前置 SYSTEM + 第 2 行工单
+        ca = __import__("console_analytics")
+        p_cjk = os.path.join(self.tmp.name, "cjk_prefix.jsonl")
+        _write_jsonl(p_cjk, [
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "前" * 6000},
+            {"step_index": 1, "type": "USER_INPUT", "content": "【项目控制台工单】短任务"},
+        ])
+        self.assertEqual(ca._probe_transcript_role(p_cjk), "worker")
+
+        # 3) 超长首行含 JSON Unicode 转义 marker（ensure_ascii=True）
+        p_esc = os.path.join(self.tmp.name, "esc_long.jsonl")
+        with open(p_esc, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台交班】" + "B" * 20000}, ensure_ascii=True) + "\n")
+        self.assertEqual(ca._probe_transcript_role(p_esc), "console")
+
+    def test_r1_p1_4_analyze_tool_friction_background_daemon_no_misalignment(self) -> None:
+        ca = __import__("console_analytics")
+        # 1) 先启动后台 console_daemon.py（含无 IsDaemon 的后台回显），再运行 pytest 非 0 退出 -> 绝不诬报插件报错
+        evs_bg = [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "python console_daemon.py --company-id x"}},
+            ]},
+            {"step_index": 1, "type": "GENERIC", "content": "Background command started with task_id=123"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "pytest tests/test_a.py"}},
+            ]},
+            {"step_index": 3, "type": "GENERIC", "content": "Command exited with code 1."},
+        ]
+        fr_bg = ca._analyze_tool_friction(evs_bg)
+        self.assertEqual(fr_bg["plugin_error_count"], 0)
+        self.assertEqual(fr_bg["routine_nonzero_count"], 1)
+        self.assertFalse(fr_bg["is_friction"])
+
+        # 2) IsDaemon=True 跳过压队列 + 跨轮 USER_INPUT 清空残留
+        evs_daemon = [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "python console_daemon.py --company-id y", "IsDaemon": True}},
+            ]},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "pytest tests/test_b.py"}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "content": "Command exited with code 1."},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "python console_ctl.py board"}},
+            ]},
+            {"step_index": 4, "type": "USER_INPUT", "content": "新一轮指令"},
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "git status"}},
+            ]},
+            {"step_index": 6, "type": "GENERIC", "content": "Command exited with code 1."},
+        ]
+        fr_d = ca._analyze_tool_friction(evs_daemon)
+        self.assertEqual(fr_d["plugin_error_count"], 0)
+        self.assertFalse(fr_d["is_friction"])
+
+        # 3) tail_limit 窗口恰巧切在 PLANNER_RESPONSE 与 GENERIC 之间时仍能正确配对插件报错
+        evs_boundary = [
+            {"step_index": 0, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "python console_ctl.py bad-cmd"}},
+            ]},
+            {"step_index": 1, "type": "GENERIC", "content": "Command exited with code 2."},
+        ]
+        fr_b = ca._analyze_tool_friction(evs_boundary, tail_limit=1)
+        self.assertEqual(fr_b["plugin_error_count"], 1)
+        self.assertTrue(fr_b["is_friction"])
+
+    def test_r1_p2_xhigh_recommend_downgrade_and_dict_family_merge(self) -> None:
+        # P2-3: downgrade_xhigh_to_high 合并字典各键识别家族
+        self.assertEqual(
+            core.downgrade_xhigh_to_high({"model_id": "custom-alias", "enum": "MODEL_PLACEHOLDER_M559"}),
+            "gemini-helium-high",
+        )
+        # P2-1: recommend_console_model 对 M535 (Neon XHigh) 且 allow_xhigh=False 给出止血降档 Neon High 建议
+        comp_xh = {
+            "company_id": "xh-adv",
+            "name": "XhAdv",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-xha",
+            "workers": {},
+        }
+        evs_xh = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "看看状态"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "MODEL_PLACEHOLDER_M535", "input_tokens": 20000, "tool_calls": []},
+        ]
+        adv = core.recommend_console_model(
+            comp_xh,
+            events=evs_xh,
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+            profile={"allow_xhigh": False},
+        )
+        self.assertEqual(adv["verdict"], core.MODEL_ADVICE_DOWNGRADE_NEON)
+        self.assertEqual(adv["recommended_model"], "neon-high")
+        self.assertFalse(adv["metrics"]["allow_xhigh"])
+
 
 if __name__ == "__main__":
     unittest.main()
