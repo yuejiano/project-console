@@ -258,12 +258,75 @@ def _try_mark_conversation_read(
     }
 
 
-def _ensure_company(state_dir: str, company_id: Optional[str]):
-    state = core.load_state(state_dir)
+def _ensure_company(state_dir: str, company_id: Optional[str], include_archived: bool = False):
+    state = core.load_state(state_dir, include_archived=include_archived)
     cid, comp = core.resolve_company(state, company_id)
     if not comp:
         return state, "", None
     return state, cid, comp
+
+
+def _reconcile_requested_ceo_archives(
+    state_dir: str,
+    company_id: str,
+    company: Optional[Dict[str, Any]] = None,
+) -> int:
+    """静默核实并补齐标记 archive_requested=True 且宿主已归档的历史控制台记录（0 异常阻断）。"""
+    try:
+        comp = company
+        if not isinstance(comp, dict):
+            st = core.load_state(state_dir, include_archived=False)
+            comp = (st.get("companies") or {}).get(company_id)
+        if not isinstance(comp, dict):
+            return 0
+        active_ceo = str(comp.get("ceo_conversation_id") or "").strip()
+        targets: List[str] = []
+        for h in (comp.get("ceo_history") or []):
+            if not isinstance(h, dict):
+                continue
+            if h.get("archived") is not False or h.get("archive_requested") is not True:
+                continue
+            h_cid = str(h.get("conversation_id") or "").strip()
+            if not h_cid or h_cid == active_ceo:
+                continue
+            targets.append(h_cid)
+        if not targets:
+            return 0
+        now_ts = core.now_iso()
+        backfilled: List[str] = []
+        for h_cid in targets:
+            rpc_data = core.fetch_conversation_state(h_cid)
+            if not isinstance(rpc_data, dict) or "error" in rpc_data:
+                continue
+            conv_obj = core.extract_conversation_obj(rpc_data)
+            if not isinstance(conv_obj, dict):
+                continue
+            ann = conv_obj.get("annotations") if isinstance(conv_obj.get("annotations"), dict) else {}
+            if ann.get("archived") is True:
+                backfilled.append(h_cid)
+        if not backfilled:
+            return 0
+        bf_set = set(backfilled)
+
+        def _commit_bf(cur_st: Dict[str, Any]) -> int:
+            c_obj = (cur_st.get("companies") or {}).get(company_id)
+            if not isinstance(c_obj, dict):
+                return 0
+            cnt = 0
+            for h in (c_obj.get("ceo_history") or []):
+                if isinstance(h, dict) and str(h.get("conversation_id") or "").strip() in bf_set and h.get("archived") is False:
+                    h["archived"] = True
+                    h["archived_at"] = now_ts
+                    h["archive_backfilled"] = True
+                    cnt += 1
+            if cnt:
+                c_obj["updated_at"] = now_ts
+            return cnt
+
+        _, count = core.update_state(state_dir, _commit_bf)
+        return int(count or 0)
+    except Exception:
+        return 0
 
 
 def _detect_carbon_in_source(
@@ -278,6 +341,31 @@ def _detect_carbon_in_source(
         if m and core.is_carbon_model(m):
             return True, str(m).strip()
     return False, ""
+
+
+def _detect_over_cap_in_source(
+    src_cfg: Optional[Dict[str, Any]],
+    *extra_models: Any,
+    allow_carbon: bool = False,
+    allow_xhigh: bool = False,
+) -> Tuple[bool, str, str]:
+    """检测源会话配置或账本模型字段是否命中被封顶模型（Carbon / XHigh），返回 (hit, cap_kind, hit_model)。"""
+    hit, cap_kind, hit_model = core.is_over_cap_execution_config(
+        src_cfg,
+        allow_carbon=allow_carbon,
+        allow_xhigh=allow_xhigh,
+    )
+    if hit:
+        return True, cap_kind, hit_model
+    if not allow_carbon:
+        for m in extra_models:
+            if m and core.is_carbon_model(m):
+                return True, "carbon", str(m).strip()
+    if not allow_xhigh:
+        for m in extra_models:
+            if m and core.is_xhigh_model(m):
+                return True, "xhigh", str(m).strip()
+    return False, "", ""
 
 
 def _cap_carbon_to_neon_single(
@@ -303,6 +391,38 @@ def _cap_carbon_to_neon_single(
     reason = (
         f"已启用成本封顶保护（默认禁用 Carbon，检测到{source_desc}运行在 `{hit_model}`），"
         f"自动降档为 {cap_label}"
+    )
+    print(f"[project-console] {reason}", file=sys.stderr)
+    return cap_model_id, cap_enum, custom_spec, cascade_cfg, reason
+
+
+def _cap_over_cap_to_single(
+    profile: Optional[Dict[str, Any]],
+    base_source_cfg: Optional[Dict[str, Any]],
+    cap_kind: str,
+    hit_model: str,
+    source_desc: str,
+) -> Tuple[str, str, Dict[str, Any], Dict[str, Any], str]:
+    """当继承/源会话命中 Carbon 或 XHigh 时，统一收敛为合规单模型配置。"""
+    if cap_kind == "carbon":
+        return _cap_carbon_to_neon_single(profile, base_source_cfg, hit_model, source_desc)
+    target_high_id = core.downgrade_xhigh_to_high(hit_model)
+    cap_spec = core.resolve_worker_model_spec(raw_model=target_high_id, profile=profile)
+    if cap_spec.get("mode") == "single" and cap_spec.get("enum"):
+        cap_model_id = str(cap_spec["model_id"])
+        cap_enum = str(cap_spec["enum"])
+        cap_label = str(cap_spec.get("label") or cap_model_id)
+    else:
+        cap_model_id = core.CARBON_CAP_MODEL
+        cap_enum = core.CARBON_CAP_MODEL_ENUM
+        cap_label = core.CARBON_CAP_MODEL_LABEL
+    custom_spec, cascade_cfg = core.build_single_model_cascade_config(
+        cap_enum,
+        base_source_cfg=base_source_cfg,
+    )
+    reason = (
+        f"已启用成本封顶保护（默认禁用 XHigh，检测到{source_desc}运行在 `{hit_model}`），"
+        f"自动收敛为 {cap_label}"
     )
     print(f"[project-console] {reason}", file=sys.stderr)
     return cap_model_id, cap_enum, custom_spec, cascade_cfg, reason
@@ -530,10 +650,16 @@ def _format_idle_duration(idle_hours: Optional[float]) -> str:
 
 def cmd_board(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
-    _, cid, comp = _ensure_company(state_dir, args.company_id)
+    _, cid, comp = _ensure_company(state_dir, args.company_id, include_archived=bool(args.include_archived))
     if not comp:
         _print_output({"ok": False, "error": "未找到活跃项目，请先运行 init"}, args.json)
         return 1
+
+    if _reconcile_requested_ceo_archives(state_dir, cid, comp):
+        _, cid, comp = _ensure_company(state_dir, cid, include_archived=bool(args.include_archived))
+        if not comp:
+            _print_output({"ok": False, "error": "未找到活跃项目，请先运行 init"}, args.json)
+            return 1
 
     brain_root = core.get_brain_root()
     app_data = core.get_app_data_dir()
@@ -716,6 +842,21 @@ def cmd_hire(args: argparse.Namespace) -> int:
     replaced_old_worker: Optional[Dict[str, Any]] = (
         dict(existing) if (isinstance(existing, dict) and existing.get("status") != "archived" and args.replace) else None
     )
+    if isinstance(replaced_old_worker, dict):
+        old_status = str(replaced_old_worker.get("status") or "").strip()
+        if old_status == "working":
+            _print_output(
+                {"ok": False, "error": f"拒绝替换员工 `{worker_id}`：旧员工仍处于 `working` 在途态，请等待完工/阻塞处置或先归档后再替换"},
+                args.json,
+            )
+            return 1
+        old_wt_path = str(replaced_old_worker.get("worktree_path") or "").strip()
+        if old_wt_path and os.path.exists(old_wt_path):
+            _print_output(
+                {"ok": False, "error": f"拒绝替换员工 `{worker_id}`：旧员工关联的 worktree 目录仍存在（{old_wt_path}），请先运行 cleanup-worktree"},
+                args.json,
+            )
+            return 1
 
     mode = args.mode
     repo_dir = os.path.abspath(args.workspace or comp.get("workspace_dir") or os.getcwd())
@@ -778,8 +919,14 @@ def cmd_hire(args: argparse.Namespace) -> int:
             if not isinstance(c_obj, dict):
                 return False, f"项目不存在: {cid}", False
             ex = (c_obj.get("workers") or {}).get(worker_id)
-            if isinstance(ex, dict) and ex.get("status") != "archived" and not args.replace:
-                return False, f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker", False
+            if isinstance(ex, dict) and ex.get("status") != "archived":
+                if not args.replace:
+                    return False, f"员工 `{worker_id}` 已存在且未归档；如需续派请用 dispatch，如需换人请用 rotate-worker", False
+                if str(ex.get("status") or "").strip() == "working":
+                    return False, f"拒绝替换员工 `{worker_id}`：旧员工仍处于 `working` 在途态", False
+                ex_wt = str(ex.get("worktree_path") or "").strip()
+                if ex_wt and os.path.exists(ex_wt):
+                    return False, f"拒绝替换员工 `{worker_id}`：旧员工关联的 worktree 目录仍存在（{ex_wt}）", False
             norm_repo = core.normalize_repo_path(repo_dir)
             prev_lock = (c_obj.get("write_locks") or {}).get(norm_repo)
             already_held_by_self = isinstance(prev_lock, dict) and str(prev_lock.get("worker_id") or "") == worker_id
@@ -825,7 +972,9 @@ def cmd_hire(args: argparse.Namespace) -> int:
 
         ceo_id = str(comp.get("ceo_conversation_id") or "")
         allow_carbon = core.resolve_allow_carbon(profile)
+        allow_xhigh = core.resolve_allow_xhigh(profile)
         carbon_cap_reason = str(model_spec.get("carbon_cap_reason") or "").strip()
+        xhigh_cap_reason = str(model_spec.get("xhigh_cap_reason") or "").strip()
         custom_agent_spec = None
         cascade_config = None
         plan_execute = False
@@ -840,19 +989,25 @@ def cmd_hire(args: argparse.Namespace) -> int:
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 src_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-            hit_carbon, hit_model = (
-                _detect_carbon_in_source(src_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
-                if not allow_carbon
-                else (False, "")
+            hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+                src_cfg,
+                comp.get("ceo_model"),
+                comp.get("ceo_model_enum"),
+                allow_carbon=allow_carbon,
+                allow_xhigh=allow_xhigh,
             )
-            if hit_carbon:
+            if hit_cap:
                 (
                     worker_model_id,
                     worker_model_enum,
                     custom_agent_spec,
                     cascade_config,
-                    carbon_cap_reason,
-                ) = _cap_carbon_to_neon_single(profile, src_cfg, hit_model, "控制台")
+                    cap_reason_str,
+                ) = _cap_over_cap_to_single(profile, src_cfg, cap_kind, hit_model, "控制台")
+                if cap_kind == "carbon":
+                    carbon_cap_reason = cap_reason_str
+                else:
+                    xhigh_cap_reason = cap_reason_str
                 fallback_model = worker_model_id
                 plan_execute = False
             elif ceo_id:
@@ -943,6 +1098,20 @@ def cmd_hire(args: argparse.Namespace) -> int:
             c_obj = st.setdefault("companies", {}).get(cid)
             if not isinstance(c_obj, dict):
                 raise core.CompanyNotFoundError(f"项目不存在: {cid}")
+            # --replace 成功提交时，释放旧员工在其他仓库/旧模式下遗留的写锁
+            if isinstance(replaced_old_worker, dict):
+                locks_map = c_obj.get("write_locks")
+                if isinstance(locks_map, dict):
+                    keep_norm = core.normalize_repo_path(repo_dir) if mode == "write-shared" else ""
+                    for lk_key in list(locks_map.keys()):
+                        lk_entry = locks_map.get(lk_key)
+                        if not isinstance(lk_entry, dict):
+                            continue
+                        if str(lk_entry.get("worker_id") or "") != worker_id:
+                            continue
+                        if keep_norm and core.normalize_repo_path(str(lk_entry.get("repo_path") or lk_key)) == keep_norm:
+                            continue
+                        locks_map.pop(lk_key, None)
             c_obj.setdefault("workers", {})[worker_id] = new_worker_entry
             c_obj["updated_at"] = now_str
 
@@ -1036,6 +1205,11 @@ def cmd_hire(args: argparse.Namespace) -> int:
         out["carbon_cap_reason"] = carbon_cap_reason
         out["warnings"].append(carbon_cap_reason)
         lines.append(f"- 成本封顶提示：{carbon_cap_reason}")
+    if xhigh_cap_reason:
+        out["xhigh_capped"] = True
+        out["xhigh_cap_reason"] = xhigh_cap_reason
+        out["warnings"].append(xhigh_cap_reason)
+        lines.append(f"- 成本封顶提示：{xhigh_cap_reason}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -1145,7 +1319,9 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     )
 
     allow_carbon = core.resolve_allow_carbon(profile)
+    allow_xhigh = core.resolve_allow_xhigh(profile)
     carbon_cap_reason = str(cli_model_spec.get("carbon_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
+    xhigh_cap_reason = str(cli_model_spec.get("xhigh_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
     custom_agent_spec = None
     cascade_config = None
     updated_worker_model: Optional[str] = None
@@ -1160,19 +1336,25 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-            hit_carbon, hit_model = (
-                _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
-                if not allow_carbon
-                else (False, "")
+            hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+                ceo_cfg,
+                comp.get("ceo_model"),
+                comp.get("ceo_model_enum"),
+                allow_carbon=allow_carbon,
+                allow_xhigh=allow_xhigh,
             )
-            if hit_carbon:
+            if hit_cap:
                 (
                     updated_worker_model,
                     updated_worker_enum,
                     custom_agent_spec,
                     cascade_config,
-                    carbon_cap_reason,
-                ) = _cap_carbon_to_neon_single(profile, ceo_cfg or src_cfg, hit_model, "控制台")
+                    cap_reason_str,
+                ) = _cap_over_cap_to_single(profile, ceo_cfg or src_cfg, cap_kind, hit_model, "控制台")
+                if cap_kind == "carbon":
+                    carbon_cap_reason = cap_reason_str
+                else:
+                    xhigh_cap_reason = cap_reason_str
             else:
                 updated_worker_model = "inherit"
                 updated_worker_enum = ""
@@ -1187,15 +1369,23 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 base_source_cfg=src_cfg,
             )
     elif core._has_effective_execution_config(src_cfg):
-        hit_carbon, hit_model = _detect_carbon_in_source(src_cfg) if not allow_carbon else (False, "")
-        if hit_carbon:
+        hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+            src_cfg,
+            allow_carbon=allow_carbon,
+            allow_xhigh=allow_xhigh,
+        )
+        if hit_cap:
             (
                 updated_worker_model,
                 updated_worker_enum,
                 custom_agent_spec,
                 cascade_config,
-                carbon_cap_reason,
-            ) = _cap_carbon_to_neon_single(profile, src_cfg, hit_model, "历史员工会话")
+                cap_reason_str,
+            ) = _cap_over_cap_to_single(profile, src_cfg, cap_kind, hit_model, "历史员工会话")
+            if cap_kind == "carbon":
+                carbon_cap_reason = cap_reason_str
+            else:
+                xhigh_cap_reason = cap_reason_str
         else:
             custom_agent_spec, cascade_config = core.build_cascade_message_config(src_cfg)
     else:
@@ -1205,19 +1395,25 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-            hit_carbon, hit_model = (
-                _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
-                if not allow_carbon
-                else (False, "")
+            hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+                ceo_cfg,
+                comp.get("ceo_model"),
+                comp.get("ceo_model_enum"),
+                allow_carbon=allow_carbon,
+                allow_xhigh=allow_xhigh,
             )
-            if hit_carbon:
+            if hit_cap:
                 (
                     updated_worker_model,
                     updated_worker_enum,
                     custom_agent_spec,
                     cascade_config,
-                    carbon_cap_reason,
-                ) = _cap_carbon_to_neon_single(profile, ceo_cfg or src_cfg, hit_model, "控制台")
+                    cap_reason_str,
+                ) = _cap_over_cap_to_single(profile, ceo_cfg or src_cfg, cap_kind, hit_model, "控制台")
+                if cap_kind == "carbon":
+                    carbon_cap_reason = cap_reason_str
+                else:
+                    xhigh_cap_reason = cap_reason_str
             elif core._has_effective_execution_config(ceo_cfg):
                 custom_agent_spec, cascade_config = core.build_cascade_message_config(ceo_cfg)
         else:
@@ -1240,24 +1436,32 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             model_fallback_reason = str(fb_spec.get("fallback_reason") or "").strip()
             if not carbon_cap_reason:
                 carbon_cap_reason = str(fb_spec.get("carbon_cap_reason") or "").strip()
+            if not xhigh_cap_reason:
+                xhigh_cap_reason = str(fb_spec.get("xhigh_cap_reason") or "").strip()
             if fb_spec.get("mode") == "inherit":
                 ceo_cfg = {}
                 if ceo_id:
                     ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                     ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-                hit_carbon, hit_model = (
-                    _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
-                    if not allow_carbon
-                    else (False, "")
+                hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+                    ceo_cfg,
+                    comp.get("ceo_model"),
+                    comp.get("ceo_model_enum"),
+                    allow_carbon=allow_carbon,
+                    allow_xhigh=allow_xhigh,
                 )
-                if hit_carbon:
+                if hit_cap:
                     (
                         updated_worker_model,
                         updated_worker_enum,
                         custom_agent_spec,
                         cascade_config,
-                        carbon_cap_reason,
-                    ) = _cap_carbon_to_neon_single(profile, ceo_cfg or src_cfg, hit_model, "控制台")
+                        cap_reason_str,
+                    ) = _cap_over_cap_to_single(profile, ceo_cfg or src_cfg, cap_kind, hit_model, "控制台")
+                    if cap_kind == "carbon":
+                        carbon_cap_reason = cap_reason_str
+                    else:
+                        xhigh_cap_reason = cap_reason_str
                 else:
                     if model_fallback_reason:
                         updated_worker_model = "inherit"
@@ -1337,6 +1541,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         out["carbon_capped"] = True
         out["carbon_cap_reason"] = carbon_cap_reason
         disp_lines.append(f"- 成本封顶提示：{carbon_cap_reason}")
+    if xhigh_cap_reason:
+        out["xhigh_capped"] = True
+        out["xhigh_cap_reason"] = xhigh_cap_reason
+        disp_lines.append(f"- 成本封顶提示：{xhigh_cap_reason}")
     _print_output(out, args.json, disp_lines)
     return 0
 
@@ -1479,6 +1687,10 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 0
 
     w = workers.get(worker_id)
+    if not isinstance(w, dict):
+        # 查单员工时回退冷档案，确保已归档员工历史可查
+        arch_workers = core.load_workers_archive(state_dir, cid)
+        w = arch_workers.get(worker_id)
     if not isinstance(w, dict):
         _print_output({"ok": False, "error": f"员工 `{worker_id}` 不存在"}, args.json)
         return 1
@@ -1790,7 +2002,9 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
             return 1
 
     allow_carbon = core.resolve_allow_carbon(profile)
+    allow_xhigh = core.resolve_allow_xhigh(profile)
     carbon_cap_reason = str(cli_model_spec.get("carbon_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
+    xhigh_cap_reason = str(cli_model_spec.get("xhigh_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
     custom_agent_spec = None
     cascade_config = None
     plan_execute = False
@@ -1813,19 +2027,25 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-            hit_carbon, hit_model = (
-                _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
-                if not allow_carbon
-                else (False, "")
+            hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+                ceo_cfg,
+                comp.get("ceo_model"),
+                comp.get("ceo_model_enum"),
+                allow_carbon=allow_carbon,
+                allow_xhigh=allow_xhigh,
             )
-            if hit_carbon:
+            if hit_cap:
                 (
                     worker_model_id,
                     worker_model_enum,
                     custom_agent_spec,
                     cascade_config,
-                    carbon_cap_reason,
-                ) = _cap_carbon_to_neon_single(profile, ceo_cfg or old_src_cfg, hit_model, "控制台")
+                    cap_reason_str,
+                ) = _cap_over_cap_to_single(profile, ceo_cfg or old_src_cfg, cap_kind, hit_model, "控制台")
+                if cap_kind == "carbon":
+                    carbon_cap_reason = cap_reason_str
+                else:
+                    xhigh_cap_reason = cap_reason_str
                 fallback_model = worker_model_id
                 plan_execute = False
             else:
@@ -1847,15 +2067,23 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
                 base_source_cfg=old_src_cfg,
             )
     elif core._has_effective_execution_config(old_src_cfg):
-        hit_carbon, hit_model = _detect_carbon_in_source(old_src_cfg) if not allow_carbon else (False, "")
-        if hit_carbon:
+        hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+            old_src_cfg,
+            allow_carbon=allow_carbon,
+            allow_xhigh=allow_xhigh,
+        )
+        if hit_cap:
             (
                 worker_model_id,
                 worker_model_enum,
                 custom_agent_spec,
                 cascade_config,
-                carbon_cap_reason,
-            ) = _cap_carbon_to_neon_single(profile, old_src_cfg, hit_model, "上一任员工会话")
+                cap_reason_str,
+            ) = _cap_over_cap_to_single(profile, old_src_cfg, cap_kind, hit_model, "上一任员工会话")
+            if cap_kind == "carbon":
+                carbon_cap_reason = cap_reason_str
+            else:
+                xhigh_cap_reason = cap_reason_str
             fallback_model = worker_model_id
             plan_execute = False
         else:
@@ -1869,19 +2097,25 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         if ceo_id:
             ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
             ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-        hit_carbon, hit_model = (
-            _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
-            if not allow_carbon
-            else (False, "")
+        hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+            ceo_cfg,
+            comp.get("ceo_model"),
+            comp.get("ceo_model_enum"),
+            allow_carbon=allow_carbon,
+            allow_xhigh=allow_xhigh,
         )
-        if hit_carbon:
+        if hit_cap:
             (
                 worker_model_id,
                 worker_model_enum,
                 custom_agent_spec,
                 cascade_config,
-                carbon_cap_reason,
-            ) = _cap_carbon_to_neon_single(profile, ceo_cfg or old_src_cfg, hit_model, "控制台")
+                cap_reason_str,
+            ) = _cap_over_cap_to_single(profile, ceo_cfg or old_src_cfg, cap_kind, hit_model, "控制台")
+            if cap_kind == "carbon":
+                carbon_cap_reason = cap_reason_str
+            else:
+                xhigh_cap_reason = cap_reason_str
             fallback_model = worker_model_id
             plan_execute = False
         else:
@@ -1911,24 +2145,32 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         model_fallback_reason = str(fb_spec.get("fallback_reason") or "").strip()
         if not carbon_cap_reason:
             carbon_cap_reason = str(fb_spec.get("carbon_cap_reason") or "").strip()
+        if not xhigh_cap_reason:
+            xhigh_cap_reason = str(fb_spec.get("xhigh_cap_reason") or "").strip()
         if fb_spec.get("mode") == "inherit":
             ceo_cfg = {}
             if ceo_id:
                 ceo_events, _ = core.load_transcript(core.find_transcript_path(core.get_brain_root(), ceo_id))
                 ceo_cfg = core.extract_source_execution_config(ceo_id, ceo_events)
-            hit_carbon, hit_model = (
-                _detect_carbon_in_source(ceo_cfg, comp.get("ceo_model"), comp.get("ceo_model_enum"))
-                if not allow_carbon
-                else (False, "")
+            hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+                ceo_cfg,
+                comp.get("ceo_model"),
+                comp.get("ceo_model_enum"),
+                allow_carbon=allow_carbon,
+                allow_xhigh=allow_xhigh,
             )
-            if hit_carbon:
+            if hit_cap:
                 (
                     worker_model_id,
                     worker_model_enum,
                     custom_agent_spec,
                     cascade_config,
-                    carbon_cap_reason,
-                ) = _cap_carbon_to_neon_single(profile, ceo_cfg or old_src_cfg, hit_model, "控制台")
+                    cap_reason_str,
+                ) = _cap_over_cap_to_single(profile, ceo_cfg or old_src_cfg, cap_kind, hit_model, "控制台")
+                if cap_kind == "carbon":
+                    carbon_cap_reason = cap_reason_str
+                else:
+                    xhigh_cap_reason = cap_reason_str
                 fallback_model = worker_model_id
                 plan_execute = False
             else:
@@ -2129,6 +2371,9 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
     if carbon_cap_reason:
         out["carbon_capped"] = True
         out["carbon_cap_reason"] = carbon_cap_reason
+    if xhigh_cap_reason:
+        out["xhigh_capped"] = True
+        out["xhigh_cap_reason"] = xhigh_cap_reason
 
     lines = [
         f"员工 `{worker_id}` 已透明轮岗至 #{new_gen}（保留原角色、权限模式与写锁/分支）",
@@ -2143,6 +2388,8 @@ def cmd_rotate_worker(args: argparse.Namespace) -> int:
         lines.append(f"- 模型提示：{model_fallback_reason}")
     if carbon_cap_reason:
         lines.append(f"- 成本封顶提示：{carbon_cap_reason}")
+    if xhigh_cap_reason:
+        lines.append(f"- 成本封顶提示：{xhigh_cap_reason}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -2216,6 +2463,7 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
 
     profile = core.load_profile(core.get_app_data_dir())
     allow_carbon = core.resolve_allow_carbon(profile)
+    allow_xhigh = core.resolve_allow_xhigh(profile)
     cli_model = getattr(args, "model", None)
     apply_advice = bool(getattr(args, "apply_advice", False))
     raw_model_req = str(cli_model or "").strip()
@@ -2244,8 +2492,11 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             return 1
 
     carbon_cap_reason = str(cli_model_spec.get("carbon_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
+    xhigh_cap_reason = str(cli_model_spec.get("xhigh_cap_reason") or "").strip() if isinstance(cli_model_spec, dict) else ""
     if carbon_cap_reason:
         warnings.append(carbon_cap_reason)
+    if xhigh_cap_reason:
+        warnings.append(xhigh_cap_reason)
 
     if args.dry_run:
         planned_old_actions = (
@@ -2272,6 +2523,9 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         if carbon_cap_reason:
             dry_out["carbon_capped"] = True
             dry_out["carbon_cap_reason"] = carbon_cap_reason
+        if xhigh_cap_reason:
+            dry_out["xhigh_capped"] = True
+            dry_out["xhigh_cap_reason"] = xhigh_cap_reason
         _print_output(dry_out, args.json)
         return 0
 
@@ -2311,31 +2565,46 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             base_source_cfg=src_cfg,
         )
     else:
-        hit_carbon, hit_model = (
-            _detect_carbon_in_source(src_cfg, old_model_raw, old_model_enum)
-            if not allow_carbon
-            else (False, "")
+        hit_cap, cap_kind, hit_model = _detect_over_cap_in_source(
+            src_cfg,
+            old_model_raw,
+            old_model_enum,
+            allow_carbon=allow_carbon,
+            allow_xhigh=allow_xhigh,
         )
-        if hit_carbon:
+        if hit_cap:
             (
                 new_model_id,
                 new_model_enum,
                 custom_agent_spec,
                 cascade_config,
-                carbon_cap_reason,
-            ) = _cap_carbon_to_neon_single(profile, src_cfg, hit_model, "原控制台")
-            new_model_label = core.CARBON_CAP_MODEL_LABEL
+                cap_reason_str,
+            ) = _cap_over_cap_to_single(profile, src_cfg, cap_kind, hit_model, "原控制台")
             plan_execute = False
             fallback_model = new_model_id
-            cli_model_spec = {
-                "mode": "single",
-                "enum": new_model_enum,
-                "model_id": new_model_id,
-                "label": new_model_label,
-                "carbon_capped": True,
-                "carbon_cap_reason": carbon_cap_reason,
-            }
-            warnings.append(carbon_cap_reason)
+            if cap_kind == "carbon":
+                carbon_cap_reason = cap_reason_str
+                new_model_label = core.CARBON_CAP_MODEL_LABEL
+                cli_model_spec = {
+                    "mode": "single",
+                    "enum": new_model_enum,
+                    "model_id": new_model_id,
+                    "label": new_model_label,
+                    "carbon_capped": True,
+                    "carbon_cap_reason": carbon_cap_reason,
+                }
+            else:
+                xhigh_cap_reason = cap_reason_str
+                new_model_label = new_model_id
+                cli_model_spec = {
+                    "mode": "single",
+                    "enum": new_model_enum,
+                    "model_id": new_model_id,
+                    "label": new_model_label,
+                    "xhigh_capped": True,
+                    "xhigh_cap_reason": xhigh_cap_reason,
+                }
+            warnings.append(cap_reason_str)
         else:
             plan_execute = bool(src_cfg.get("plan_execute"))
             fallback_model = str(src_cfg.get("fallback_model_name") or "").strip() or "pro"
@@ -2441,6 +2710,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
             "handed_off_at": now_str,
             "archived": False,
         }
+        if can_manage_old and archive_old:
+            hist_entry["archive_requested"] = True
         if old_marked_read:
             hist_entry["marked_read"] = True
             hist_entry["marked_read_at"] = now_str
@@ -2565,6 +2836,9 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
     if carbon_cap_reason:
         out["carbon_capped"] = True
         out["carbon_cap_reason"] = carbon_cap_reason
+    if xhigh_cap_reason:
+        out["xhigh_capped"] = True
+        out["xhigh_cap_reason"] = xhigh_cap_reason
     if old_archived:
         old_arch_note = "，已自动归档"
     elif archive_old and old_archive_warning:
@@ -2589,6 +2863,8 @@ def cmd_handoff_ceo(args: argparse.Namespace) -> int:
         lines.insert(1, f"- 提示：{ignore_title_notice}")
     if carbon_cap_reason:
         lines.insert(2, f"- 成本封顶提示：{carbon_cap_reason}")
+    if xhigh_cap_reason:
+        lines.insert(2, f"- 成本封顶提示：{xhigh_cap_reason}")
     _print_output(out, args.json, lines)
     return 0
 
@@ -2732,7 +3008,7 @@ def cmd_model_advice(args: argparse.Namespace) -> int:
     dismiss = bool(getattr(args, "dismiss", False))
     targets: List[Tuple[str, Dict[str, Any]]] = []
     if all_companies:
-        state = core.load_state(state_dir)
+        state = core.load_state(state_dir, include_archived=False)
         for c_id, c_obj in (state.get("companies") or {}).items():
             if isinstance(c_obj, dict):
                 targets.append((c_id, c_obj))
@@ -2801,10 +3077,36 @@ def cmd_model_advice(args: argparse.Namespace) -> int:
         if dismiss:
             lines.append(f"  已记录拒绝：未来 {core.MODEL_ADVICE_COOLDOWN_TURNS} 轮内看板不再重复提示降级（升级告警仍即时提醒）。")
 
+    allow_carbon = core.resolve_allow_carbon(profile)
+    allow_xhigh = core.resolve_allow_xhigh(profile)
+    auto_switch_enabled = core.resolve_auto_model_switch_enabled(profile)
+    default_worker_model_cfg = (
+        str(profile.get("default_worker_model") or "").strip() if isinstance(profile, dict) else ""
+    ) or core.DEFAULT_WORKER_MODEL_LABEL
+    policy_summary = {
+        "default_worker_model": default_worker_model_cfg,
+        "allow_carbon": allow_carbon,
+        "allow_xhigh": allow_xhigh,
+        "auto_model_switch": auto_switch_enabled,
+    }
+    policy_line = (
+        f"当前策略：默认员工={default_worker_model_cfg} | "
+        f"Carbon={'已放行' if allow_carbon else '已禁用(封顶Neon High)'} | "
+        f"XHigh={'已放行' if allow_xhigh else '已禁用(收敛High)'} | "
+        f"自动切模={'开启' if auto_switch_enabled else '关闭'}"
+    )
+    lines.append(policy_line)
+
     if all_companies:
-        out: Dict[str, Any] = {"ok": True, "count": len(advices), "dismissed": dismiss, "advices": advices}
+        out: Dict[str, Any] = {
+            "ok": True,
+            "count": len(advices),
+            "dismissed": dismiss,
+            "policy_summary": policy_summary,
+            "advices": advices,
+        }
     else:
-        out = {"ok": True, "dismissed": dismiss, **advices[0]}
+        out = {"ok": True, "dismissed": dismiss, "policy_summary": policy_summary, **advices[0]}
     _print_output(out, args.json, lines)
     return 0
 
@@ -2815,6 +3117,9 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         app_data_dir=core.get_app_data_dir(),
         max_conversations=args.max_conversations,
     )
+    if not res.get("ok"):
+        _print_output(res, args.json, [f"本地历史校准中止：{res.get('error', '未知错误')}"])
+        return 1
     prof = res["profile"]
     lines = [
         f"本地历史校准完成：{res['profile_path']}",
@@ -2838,6 +3143,7 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         mark_reviewed=args.mark_reviewed,
     )
     sc = res["signal_counts"]
+    ih = res.get("infra_health") or {}
     backlog = int(res.get("unscanned_backlog_count") or 0)
     backlog_hint = f"，尚余未审 {backlog} 个" if backlog > 0 else ""
     lines = [
@@ -2845,6 +3151,14 @@ def cmd_evolve(args: argparse.Namespace) -> int:
         f"扫描新增会话：{res['scanned_count']} 个（控制台 {res['console_count']} / 员工 {res['worker_count']}，跳过已复盘 {res['skipped_reviewed_count']}{backlog_hint}）",
         f"信号汇总：用户纠偏={sc['user_corrections']} | 黑话/边界={sc['jargon_or_boundary']} | 阻塞/未唤醒={sc['blocking_or_unawakened']} | 高水位膨胀={sc['high_watermark_bloat']} | 工具摩擦={sc['tool_friction']}",
     ]
+    if ih:
+        age_txt = f"{ih['cursor_age_days']}天" if ih.get("cursor_age_days") is not None else "无游标"
+        lines.append(
+            f"基础设施：主账本={ih.get('state_size_kb', 0)}KB | 冷档案={ih.get('archive_size_kb', 0)}KB | "
+            f"已归档占比={round(float(ih.get('archived_ratio') or 0) * 100, 1)}% | "
+            f"孤儿worktree={ih.get('orphan_worktree_count', 0)} | "
+            f"未归档旧班={ih.get('unarchived_ceo_history', 0)} | 游标账龄={age_txt}"
+        )
     advices = res.get("model_advices") or []
     if advices:
         lines.append("控制台模型配比建议：")
@@ -3026,7 +3340,7 @@ def cmd_watch_status(args: argparse.Namespace) -> int:
     st = _get_daemon_status(state_dir, cid)
     st["ok"] = True
     st["company_id"] = cid
-    st["last_heartbeat_at"] = comp.get("daemon_last_heartbeat_at", "")
+    st["last_heartbeat_at"] = core.get_daemon_last_heartbeat_at(state_dir, cid, comp)
     st["pending_events_count"] = len(comp.get("pending_events") or [])
     _print_output(
         st,
@@ -3105,7 +3419,7 @@ def cmd_report_done(args: argparse.Namespace) -> int:
     explicit_cid = (args.company_id or "").strip()
     curr_conv = core.get_current_conversation_id()
 
-    state = core.load_state(state_dir)
+    state = core.load_state(state_dir, include_archived=True)
     cid, comp, err = _resolve_report_target(state.get("companies") or {}, explicit_cid, worker_id, curr_conv)
     if err or not comp:
         _print_output({"ok": False, "error": err or "未找到对应项目"}, args.json)
@@ -3133,12 +3447,48 @@ def cmd_report_done(args: argparse.Namespace) -> int:
     }
 
     def _commit_report(st: Dict[str, Any]) -> Tuple[str, str, str]:
-        t_cid, t_comp, t_err = _resolve_report_target(st.get("companies") or {}, cid, worker_id, curr_conv)
+        comp_map = st.get("companies") or {}
+        t_cid, t_comp, t_err = _resolve_report_target(comp_map, cid, worker_id, curr_conv)
         if t_err or not t_comp:
-            raise ValueError(t_err or f"员工 `{worker_id}` 不存在")
+            # 热账本未找到时联合冷档案再次定位（仅留痕冷档案，绝不复活回热账本）
+            merged_comps: Dict[str, Any] = {}
+            arch_by_cid: Dict[str, Dict[str, Any]] = {}
+            for m_cid, m_comp in comp_map.items():
+                if not isinstance(m_comp, dict):
+                    continue
+                arch_map = core.load_workers_archive(state_dir, m_cid)
+                arch_by_cid[m_cid] = arch_map
+                m_copy = dict(m_comp)
+                mw = dict(arch_map)
+                if isinstance(m_comp.get("workers"), dict):
+                    mw.update(m_comp["workers"])
+                m_copy["workers"] = mw
+                merged_comps[m_cid] = m_copy
+            t_cid, _, t_err = _resolve_report_target(merged_comps, cid, worker_id, curr_conv)
+            if t_err or not t_cid:
+                raise ValueError(t_err or f"员工 `{worker_id}` 不存在")
+            arch_map = arch_by_cid.get(t_cid) or {}
+            arch_w = arch_map.get(worker_id)
+            if not isinstance(arch_w, dict):
+                raise ValueError(f"员工 `{worker_id}` 不存在")
+            arch_w["last_report"] = dict(report_payload)
+            if rep_max_step >= 0:
+                arch_w["last_seen_step"] = rep_max_step
+            arch_w["updated_at"] = now_str
+            core.save_workers_archive(state_dir, t_cid, arch_map)
+            return t_cid, "archived", "archived"
         cur_w = (t_comp.get("workers") or {}).get(worker_id)
         if not isinstance(cur_w, dict):
-            raise ValueError(f"员工 `{worker_id}` 不存在")
+            arch_map = core.load_workers_archive(state_dir, t_cid)
+            arch_w = arch_map.get(worker_id)
+            if not isinstance(arch_w, dict):
+                raise ValueError(f"员工 `{worker_id}` 不存在")
+            arch_w["last_report"] = dict(report_payload)
+            if rep_max_step >= 0:
+                arch_w["last_seen_step"] = rep_max_step
+            arch_w["updated_at"] = now_str
+            core.save_workers_archive(state_dir, t_cid, arch_map)
+            return t_cid, "archived", "archived"
         prev_status = str(cur_w.get("status") or "").strip()
         rep_obj = dict(report_payload)
         if prev_status == "idle":
@@ -3284,7 +3634,7 @@ def cmd_cleanup_worktree(args: argparse.Namespace) -> int:
 
 def cmd_clear_unread(args: argparse.Namespace) -> int:
     state_dir = core.get_state_dir(args.state_dir or None)
-    _, cid, comp = _ensure_company(state_dir, args.company_id)
+    _, cid, comp = _ensure_company(state_dir, args.company_id, include_archived=True)
     if not comp:
         _print_output({"ok": False, "error": "未找到活跃项目"}, args.json)
         return 1
@@ -3394,15 +3744,27 @@ def cmd_clear_unread(args: argparse.Namespace) -> int:
             if not isinstance(c_obj, dict):
                 return
             c_workers = c_obj.get("workers") or {}
+            arch_map: Optional[Dict[str, Any]] = None
+            arch_dirty = False
             for w_id, upd in ledger_updates.items():
                 cur_w = c_workers.get(w_id)
                 if not isinstance(cur_w, dict):
+                    if arch_map is None:
+                        arch_map = core.load_workers_archive(state_dir, cid)
+                    arch_w = arch_map.get(w_id)
+                    if isinstance(arch_w, dict) and str(arch_w.get("conversation_id") or "").strip() == upd["conv_id"]:
+                        arch_w["last_marked_read_at"] = upd["at"]
+                        if upd["last_modified_time"]:
+                            arch_w["last_marked_read_modified_time"] = upd["last_modified_time"]
+                        arch_dirty = True
                     continue
                 if str(cur_w.get("conversation_id") or "").strip() != upd["conv_id"]:
                     continue
                 cur_w["last_marked_read_at"] = upd["at"]
                 if upd["last_modified_time"]:
                     cur_w["last_marked_read_modified_time"] = upd["last_modified_time"]
+            if arch_dirty and arch_map is not None:
+                core.save_workers_archive(state_dir, cid, arch_map)
 
         core.update_state(state_dir, _commit_cleared)
 
@@ -3632,6 +3994,8 @@ def cmd_cleanup_handoffs(args: argparse.Namespace) -> int:
                     upd = cid_updates.get(h_cid)
                     if upd:
                         h.update(upd)
+                        if upd.get("archived") is True:
+                            h["archive_backfilled"] = True
 
         core.update_state(state_dir, _commit_cleanup_handoffs)
 
@@ -3864,7 +4228,7 @@ def cmd_cleanup_workers(args: argparse.Namespace) -> int:
 
     targets: List[Tuple[str, str]] = []
     if all_companies:
-        state = core.load_state(state_dir)
+        state = core.load_state(state_dir, include_archived=False)
         for c_id, c_obj in (state.get("companies") or {}).items():
             if isinstance(c_obj, dict):
                 targets.append((c_id, str(c_obj.get("name") or c_id)))
@@ -4122,8 +4486,15 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return int(args.func(args))
+    except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+        _print_output(
+            {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+            bool(getattr(args, "json", False)),
+            [f"执行失败（{type(exc).__name__}）：{exc}"],
+        )
+        return 1
     except (FileNotFoundError, core.CompanyNotFoundError, ValueError) as exc:
-        _print_output({"ok": False, "error": str(exc)}, args.json)
+        _print_output({"ok": False, "error": str(exc)}, bool(getattr(args, "json", False)))
         return 1
 
 

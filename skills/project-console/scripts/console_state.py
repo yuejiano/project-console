@@ -32,6 +32,8 @@ STATE_LOCK_FILENAME = ".state.lock"
 CONSTRAINTS_FILENAME = "constraints.md"
 DAEMON_PID_FILENAME = "daemon.pid"
 DAEMON_LOG_FILENAME = "daemon.log"
+DAEMON_HEARTBEAT_FILENAME = "daemon.heartbeat"
+WORKERS_ARCHIVE_FILENAME = "workers_archive.json"
 PROFILE_FILENAME = "project-console-profile.json"
 FALLBACK_PROFILE_FILENAME = "side-leader-profile.json"  # legacy alias
 EVOLVE_STATE_FILENAME = "project-console-evolve-state.json"
@@ -144,6 +146,14 @@ def get_daemon_pid_path(state_dir: str, company_id: str) -> str:
 
 def get_daemon_log_path(state_dir: str, company_id: str) -> str:
     return os.path.join(get_company_dir(state_dir, company_id), DAEMON_LOG_FILENAME)
+
+
+def get_daemon_heartbeat_path(state_dir: str, company_id: str) -> str:
+    return os.path.join(get_company_dir(state_dir, company_id), DAEMON_HEARTBEAT_FILENAME)
+
+
+def get_workers_archive_path(state_dir: str, company_id: str) -> str:
+    return os.path.join(get_company_dir(state_dir, company_id), WORKERS_ARCHIVE_FILENAME)
 
 
 def get_profile_path(app_data_dir: str) -> str:
@@ -425,7 +435,150 @@ def _atomic_write_json(target_path: str, data: Any, prefix: str = ".json_") -> s
     raise RuntimeError(f"原子写入 JSON 失败 ({target_path}): {last_exc}")
 
 
-def load_state(state_dir: str, strict: bool = False) -> Dict[str, Any]:
+def write_daemon_heartbeat(
+    state_dir: str,
+    company_id: str,
+    heartbeat_at: Optional[str] = None,
+    pid: Optional[int] = None,
+    status: str = "ok",
+) -> str:
+    """原子写入轻量守护心跳文件（不抢全局 state_file_lock，避免空闲轮询刷盘主账本）。"""
+    hb_path = get_daemon_heartbeat_path(state_dir, company_id)
+    payload: Dict[str, Any] = {
+        "company_id": str(company_id or "").strip(),
+        "heartbeat_at": str(heartbeat_at or now_iso()),
+        "pid": int(os.getpid() if pid is None else pid),
+        "status": str(status or "ok"),
+    }
+    return _atomic_write_json(hb_path, payload, prefix=".hb_")
+
+
+def read_daemon_heartbeat(state_dir: str, company_id: str) -> Dict[str, Any]:
+    """读取轻量守护心跳文件；不存在返回空字典，损坏时打印告警并返回空字典。"""
+    hb_path = get_daemon_heartbeat_path(state_dir, company_id)
+    if not os.path.isfile(hb_path):
+        return {}
+    try:
+        with open(hb_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError) as exc:
+        print(
+            f"[project-console] 警告：读取守护心跳失败 ({hb_path}): {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return {}
+
+
+def get_daemon_last_heartbeat_at(
+    state_dir: str,
+    company_id: str,
+    company: Optional[Dict[str, Any]] = None,
+) -> str:
+    """优先从 daemon.heartbeat 读取最新心跳时间，向下兼容回退 state.json 的 daemon_last_heartbeat_at。"""
+    hb = read_daemon_heartbeat(state_dir, company_id)
+    hb_ts = str(hb.get("heartbeat_at") or "").strip()
+    if hb_ts:
+        return hb_ts
+    if isinstance(company, dict):
+        return str(company.get("daemon_last_heartbeat_at") or "").strip()
+    return ""
+
+
+def load_workers_archive(state_dir: str, company_id: str) -> Dict[str, Any]:
+    """读取公司冷档案 workers_archive.json 中的已归档员工映射。"""
+    arch_path = get_workers_archive_path(state_dir, company_id)
+    if not os.path.isfile(arch_path):
+        return {}
+    try:
+        with open(arch_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            workers = data.get("workers")
+            if isinstance(workers, dict):
+                return dict(workers)
+        print(
+            f"[project-console] 警告：冷档案格式异常（忽略并回退为空）({arch_path})",
+            file=sys.stderr,
+        )
+        return {}
+    except (json.JSONDecodeError, OSError) as exc:
+        print(
+            f"[project-console] 警告：读取冷档案失败（忽略并回退为空）({arch_path}): {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return {}
+
+
+def save_workers_archive(
+    state_dir: str,
+    company_id: str,
+    archived_workers: Dict[str, Any],
+) -> str:
+    """原子写入公司冷档案 workers_archive.json。"""
+    arch_path = get_workers_archive_path(state_dir, company_id)
+    payload: Dict[str, Any] = {
+        "schema_version": 1,
+        "company_id": str(company_id or "").strip(),
+        "updated_at": now_iso(),
+        "workers": archived_workers,
+    }
+    return _atomic_write_json(arch_path, payload, prefix=".warch_")
+
+
+def get_company_workers_merged(
+    state_dir: str,
+    company_id: str,
+    company: Optional[Dict[str, Any]] = None,
+    include_archived: bool = True,
+) -> Dict[str, Any]:
+    """联合读取公司冷热员工字典（活跃热数据优先覆盖冷档案同 ID）。"""
+    merged: Dict[str, Any] = {}
+    if include_archived:
+        merged.update(load_workers_archive(state_dir, company_id))
+    hot_workers = company.get("workers") if isinstance(company, dict) else None
+    if isinstance(hot_workers, dict):
+        merged.update(hot_workers)
+    return merged
+
+
+def offload_archived_workers(state_dir: str, state: Dict[str, Any]) -> int:
+    """将各公司 workers 中已归档条目迁出至 workers_archive.json，返回迁出条数。
+
+    返回包含已归档条目的热状态分离视图时，请先构造浅拷贝再调用；若冷档案内容未发生实质变化则不重写冷档案。
+    """
+    companies = state.get("companies")
+    if not isinstance(companies, dict):
+        return 0
+    total_offloaded = 0
+    for cid, comp in companies.items():
+        if not isinstance(comp, dict):
+            continue
+        workers = comp.get("workers")
+        if not isinstance(workers, dict):
+            continue
+        archived_in_hot: Dict[str, Any] = {}
+        for wid, w_obj in list(workers.items()):
+            if isinstance(w_obj, dict) and str(w_obj.get("status") or "").strip() == "archived":
+                archived_in_hot[wid] = w_obj
+        if not archived_in_hot:
+            continue
+
+        existing_archive = load_workers_archive(state_dir, cid)
+        changed = False
+        for wid, w_obj in archived_in_hot.items():
+            if existing_archive.get(wid) != w_obj:
+                existing_archive[wid] = w_obj
+                changed = True
+            workers.pop(wid, None)
+            total_offloaded += 1
+        if changed:
+            save_workers_archive(state_dir, cid, existing_archive)
+        comp["archived_worker_count"] = len(existing_archive)
+    return total_offloaded
+
+
+def load_state(state_dir: str, strict: bool = False, include_archived: bool = True) -> Dict[str, Any]:
     fp = get_state_path(state_dir)
     if not os.path.isfile(fp):
         return empty_state()
@@ -438,9 +591,25 @@ def load_state(state_dir: str, strict: bool = False) -> Dict[str, Any]:
                 data.setdefault("schema_version", 1)
                 data.setdefault("active_company_id", "")
                 data.setdefault("companies", {})
+                if include_archived and isinstance(data["companies"], dict):
+                    for cid, comp in data["companies"].items():
+                        if not isinstance(comp, dict):
+                            continue
+                        arch_workers = load_workers_archive(state_dir, cid)
+                        if arch_workers:
+                            merged_workers = dict(arch_workers)
+                            hot_workers = comp.get("workers")
+                            if isinstance(hot_workers, dict):
+                                merged_workers.update(hot_workers)
+                            comp["workers"] = merged_workers
+                            comp.setdefault("archived_worker_count", len(arch_workers))
                 return data
             if strict:
                 raise ValueError(f"账本根节点必须为 JSON 对象（dict），实际类型: {type(data).__name__} ({fp})")
+            print(
+                f"[project-console] 警告：账本根节点不是 JSON 对象（实际类型 {type(data).__name__}），已降级返回空账本 ({fp})",
+                file=sys.stderr,
+            )
             return empty_state()
         except (json.JSONDecodeError, OSError) as exc:
             last_exc = exc
@@ -456,13 +625,40 @@ def load_state(state_dir: str, strict: bool = False) -> Dict[str, Any]:
         if last_exc is not None:
             raise last_exc
         raise RuntimeError(f"读取账本失败（已拒绝用空账本覆盖）: {fp}")
+    print(
+        f"[project-console] 警告：读取账本失败，已降级返回空账本 ({fp}): {type(last_exc).__name__}: {last_exc}"
+        if last_exc is not None
+        else f"[project-console] 警告：读取账本失败，已降级返回空账本 ({fp})",
+        file=sys.stderr,
+    )
     return empty_state()
 
 
 def _save_state_unlocked(state_dir: str, state: Dict[str, Any]) -> str:
     os.makedirs(state_dir, exist_ok=True)
     target = get_state_path(state_dir)
-    payload = json.dumps(state, ensure_ascii=False, indent=2)
+
+    # 构造热状态落盘视图：将已归档员工自动迁出至 workers_archive.json，不篡改调用方手头 dict
+    hot_state = dict(state)
+    raw_companies = state.get("companies")
+    if isinstance(raw_companies, dict):
+        hot_companies: Dict[str, Any] = {}
+        for cid, comp in raw_companies.items():
+            if not isinstance(comp, dict):
+                hot_companies[cid] = comp
+                continue
+            hot_comp = dict(comp)
+            if isinstance(comp.get("workers"), dict):
+                hot_comp["workers"] = dict(comp["workers"])
+            hot_companies[cid] = hot_comp
+        hot_state["companies"] = hot_companies
+        offload_archived_workers(state_dir, hot_state)
+        for cid, hot_comp in hot_companies.items():
+            orig_comp = raw_companies.get(cid)
+            if isinstance(orig_comp, dict) and isinstance(hot_comp, dict) and "archived_worker_count" in hot_comp:
+                orig_comp["archived_worker_count"] = hot_comp["archived_worker_count"]
+
+    payload = json.dumps(hot_state, ensure_ascii=False, indent=2)
 
     last_exc: Optional[Exception] = None
     for attempt in range(8):
@@ -504,9 +700,9 @@ def update_state(
     mutator: Callable[[Dict[str, Any]], Any],
     timeout: float = 15.0,
 ) -> Tuple[Dict[str, Any], Any]:
-    """事务式更新账本：加锁 -> 严格重读磁盘最新状态 -> 执行 mutator 增量修改 -> 原子替换落盘 -> 解锁。"""
+    """事务式更新账本：加锁 -> 严格重读磁盘热状态 -> 执行 mutator 增量修改 -> 原子替换落盘 -> 解锁。"""
     with state_file_lock(state_dir, timeout=timeout):
-        state = load_state(state_dir, strict=True)
+        state = load_state(state_dir, strict=True, include_archived=False)
         result = mutator(state)
         _save_state_unlocked(state_dir, state)
         return state, result

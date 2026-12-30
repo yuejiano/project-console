@@ -5,6 +5,7 @@ import json
 import os
 import re
 import statistics
+import sys
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,8 +16,11 @@ from console_state import (
     _atomic_write_json,
     get_app_data_dir,
     get_brain_root,
+    get_company_dir,
     get_evolve_state_path,
     get_profile_path,
+    get_state_path,
+    get_workers_archive_path,
     load_state,
     now_epoch,
     now_iso,
@@ -217,7 +221,15 @@ def load_profile(app_data_dir: str) -> Optional[Dict[str, Any]]:
                 data = json.load(fh)
             if isinstance(data, dict):
                 return data
-        except Exception:
+            print(
+                f"[project-console] 警告：配置文件根节点不是 JSON 对象 ({fp})，已忽略。",
+                file=sys.stderr,
+            )
+        except Exception as exc:
+            print(
+                f"[project-console] 警告：读取配置文件失败 ({fp}): {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
             continue
     return None
 
@@ -1909,32 +1921,54 @@ def calibrate_from_local_history(
     existing_stateful_tools: List[str] = []
     existing_auto_model_switch: Optional[bool] = None
     existing_allow_carbon: bool = False
+    existing_allow_xhigh: bool = False
     if os.path.isfile(profile_path):
         try:
             with open(profile_path, "r", encoding="utf-8") as fh:
                 old_prof = json.load(fh)
-            if isinstance(old_prof, dict):
-                if isinstance(old_prof.get("allow_carbon"), bool):
-                    existing_allow_carbon = bool(old_prof["allow_carbon"])
-                raw_dwm = old_prof.get("default_worker_model")
-                if isinstance(raw_dwm, str) and raw_dwm.strip():
-                    existing_default_worker_model = raw_dwm.strip()
-                raw_rwm = old_prof.get("role_worker_models")
-                if isinstance(raw_rwm, dict):
-                    for rk, rv in raw_rwm.items():
-                        rk_clean = str(rk or "").strip().lower()
-                        if rk_clean and isinstance(rv, str) and rv.strip():
-                            existing_role_worker_models[rk_clean] = rv.strip()
-                raw_st = old_prof.get("stateful_tools")
-                if isinstance(raw_st, list):
-                    existing_stateful_tools = [str(x).strip() for x in raw_st if str(x).strip()]
-                if isinstance(old_prof.get("auto_model_switch"), bool):
-                    existing_auto_model_switch = bool(old_prof["auto_model_switch"])
-        except Exception:
-            pass
+            if not isinstance(old_prof, dict):
+                raise ValueError(f"根节点必须为 JSON 对象（实际类型 {type(old_prof).__name__}）")
+            if isinstance(old_prof.get("allow_carbon"), bool):
+                existing_allow_carbon = bool(old_prof["allow_carbon"])
+            if isinstance(old_prof.get("allow_xhigh"), bool):
+                existing_allow_xhigh = bool(old_prof["allow_xhigh"])
+            raw_dwm = old_prof.get("default_worker_model")
+            if isinstance(raw_dwm, str) and raw_dwm.strip():
+                existing_default_worker_model = raw_dwm.strip()
+            raw_rwm = old_prof.get("role_worker_models")
+            if isinstance(raw_rwm, dict):
+                for rk, rv in raw_rwm.items():
+                    rk_clean = str(rk or "").strip().lower()
+                    if rk_clean and isinstance(rv, str) and rv.strip():
+                        existing_role_worker_models[rk_clean] = rv.strip()
+            raw_st = old_prof.get("stateful_tools")
+            if isinstance(raw_st, list):
+                existing_stateful_tools = [str(x).strip() for x in raw_st if str(x).strip()]
+            if isinstance(old_prof.get("auto_model_switch"), bool):
+                existing_auto_model_switch = bool(old_prof["auto_model_switch"])
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            err_msg = (
+                f"检测到已有配置文件损坏或无法解析，已拒绝覆盖以保护现有红线配置 "
+                f"({profile_path}): {type(exc).__name__}: {exc}"
+            )
+            print(f"[project-console] 错误：{err_msg}", file=sys.stderr)
+            return {"ok": False, "error": err_msg, "profile_path": profile_path}
 
     if not existing_allow_carbon and existing_default_worker_model and _rpc.is_carbon_model(existing_default_worker_model):
         existing_default_worker_model = _rpc.DEFAULT_WORKER_MODEL_LABEL
+    elif not existing_allow_xhigh and existing_default_worker_model and _rpc.is_xhigh_model(existing_default_worker_model):
+        existing_default_worker_model = _rpc.downgrade_xhigh_to_high(existing_default_worker_model)
+
+    if existing_role_worker_models:
+        sanitized_roles: Dict[str, str] = {}
+        for rk, rv in existing_role_worker_models.items():
+            if not existing_allow_carbon and _rpc.is_carbon_model(rv):
+                sanitized_roles[rk] = _rpc.CARBON_CAP_MODEL_LABEL
+            elif not existing_allow_xhigh and _rpc.is_xhigh_model(rv):
+                sanitized_roles[rk] = _rpc.downgrade_xhigh_to_high(rv)
+            else:
+                sanitized_roles[rk] = rv
+        existing_role_worker_models = sanitized_roles
 
     profile: Dict[str, Any] = {
         "schema_version": 1,
@@ -1946,6 +1980,7 @@ def calibrate_from_local_history(
         "stateful_tool_counts": stateful_counts,
         "stateful_tools": existing_stateful_tools,
         "allow_carbon": existing_allow_carbon,
+        "allow_xhigh": existing_allow_xhigh,
     }
     if existing_default_worker_model:
         profile["default_worker_model"] = existing_default_worker_model
@@ -1967,9 +2002,212 @@ def _load_evolve_state(app_data_dir: str) -> Dict[str, Any]:
         if isinstance(data, dict):
             data.setdefault("reviewed_conversation_ids", [])
             return data
-    except Exception:
-        pass
+        print(
+            f"[project-console] 警告：进化游标文件根节点不是 JSON 对象 ({fp})，将使用空游标。",
+            file=sys.stderr,
+        )
+    except (json.JSONDecodeError, OSError) as exc:
+        print(
+            f"[project-console] 警告：读取进化游标失败，将使用空游标 ({fp}): {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
     return {"schema_version": 1, "last_reviewed_at": "", "reviewed_conversation_ids": []}
+
+
+_PLUGIN_CMD_MARKERS = ("console_ctl.py", "console_daemon.py")
+
+
+def _probe_transcript_role(
+    t_path: str,
+    max_bytes: int = 16384,
+    max_lines: int = 5,
+) -> str:
+    """流式仅读取 transcript 头部（最多 max_bytes 字节 / max_lines 条有效 JSONL）探测会话角色。"""
+    if not t_path or not os.path.isfile(t_path):
+        return ""
+    bytes_read = 0
+    valid_lines = 0
+    try:
+        with open(t_path, "r", encoding="utf-8", errors="replace") as fh:
+            while bytes_read < max_bytes and valid_lines < max_lines:
+                line = fh.readline(max(256, max_bytes - bytes_read))
+                if not line:
+                    break
+                bytes_read += len(line.encode("utf-8", errors="replace"))
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                valid_lines += 1
+                txt = str(obj.get("content") or "")
+                if any(m in txt for m in WORKER_TICKET_MARKERS):
+                    return "worker"
+                if any(m in txt for m in CONSOLE_SESSION_MARKERS):
+                    return "console"
+    except OSError:
+        return ""
+    return ""
+
+
+def _analyze_tool_friction(
+    events: List[Dict[str, Any]],
+    error_message_count_recent: int = 0,
+    tail_limit: int = 60,
+) -> Dict[str, Any]:
+    """精准分流工具摩擦：区分插件自身命令报错、高频重复同错与普通业务命令非 0 退出。"""
+    tail_events = events[-max(1, int(tail_limit)):] if events else []
+    pending_cmds: List[str] = []
+    plugin_error_count = 0
+    routine_nonzero_count = 0
+    failed_cmd_counts: Dict[str, int] = {}
+    sample_cmds: List[str] = []
+
+    for obj in tail_events:
+        if not isinstance(obj, dict):
+            continue
+        ev_type = obj.get("type")
+        if ev_type == "PLANNER_RESPONSE":
+            for tc in (obj.get("tool_calls") or []):
+                if not isinstance(tc, dict):
+                    continue
+                if str(tc.get("name") or "") != "run_command":
+                    continue
+                tc_args = parse_tool_args(tc.get("args"))
+                cmd_line = str(tc_args.get("CommandLine") or tc_args.get("command") or "").strip()
+                if cmd_line:
+                    pending_cmds.append(cmd_line)
+        elif ev_type == "GENERIC":
+            raw_content = str(obj.get("content") or "")
+            low = raw_content.lower()
+            if "command exited with code" not in low:
+                continue
+            cmd_used = pending_cmds.pop(0) if pending_cmds else ""
+            if "command exited with code 0" in low:
+                continue
+            compact_cmd = truncate_text(re.sub(r"\s+", " ", cmd_used).strip(), 80, compact=True) if cmd_used else ""
+            cmd_low = cmd_used.lower()
+            is_plugin_cmd = any(m in cmd_low for m in _PLUGIN_CMD_MARKERS)
+            if is_plugin_cmd:
+                plugin_error_count += 1
+                if compact_cmd and compact_cmd not in sample_cmds and len(sample_cmds) < 2:
+                    sample_cmds.append(compact_cmd)
+            else:
+                routine_nonzero_count += 1
+            if compact_cmd:
+                failed_cmd_counts[compact_cmd] = failed_cmd_counts.get(compact_cmd, 0) + 1
+
+    repeated_same_error_count = sum(1 for c in failed_cmd_counts.values() if c >= 2)
+    for cmd_k, cnt in sorted(failed_cmd_counts.items(), key=lambda x: x[1], reverse=True):
+        if cnt >= 2 and cmd_k not in sample_cmds and len(sample_cmds) < 2:
+            sample_cmds.append(cmd_k)
+
+    is_friction = bool(
+        plugin_error_count >= 1
+        or repeated_same_error_count >= 1
+        or error_message_count_recent >= 1
+    )
+    return {
+        "is_friction": is_friction,
+        "plugin_error_count": plugin_error_count,
+        "repeated_same_error_count": repeated_same_error_count,
+        "routine_nonzero_count": routine_nonzero_count,
+        "error_message_count": int(error_message_count_recent or 0),
+        "sample_cmds": sample_cmds,
+    }
+
+
+def _collect_infra_health(
+    state_dir: str,
+    state: Dict[str, Any],
+    evo_state: Dict[str, Any],
+) -> Dict[str, Any]:
+    """统计项目控制台本地基础设施健康指标（零 LLM Token、纯只读）。"""
+    state_path = get_state_path(state_dir)
+    state_size_kb = 0.0
+    if os.path.isfile(state_path):
+        try:
+            state_size_kb = round(os.path.getsize(state_path) / 1024.0, 2)
+        except OSError:
+            pass
+
+    archive_size_bytes = 0
+    total_workers = 0
+    archived_workers = 0
+    unarchived_ceo_history = 0
+    archive_requested_pending = 0
+    orphan_worktrees: List[str] = []
+
+    companies = state.get("companies") if isinstance(state.get("companies"), dict) else {}
+    for comp_id, comp in companies.items():
+        if not isinstance(comp, dict):
+            continue
+        arch_path = get_workers_archive_path(state_dir, comp_id)
+        if os.path.isfile(arch_path):
+            try:
+                archive_size_bytes += os.path.getsize(arch_path)
+            except OSError:
+                pass
+        active_wt_dirs = set()
+        for _, w in (comp.get("workers") or {}).items():
+            if not isinstance(w, dict):
+                continue
+            total_workers += 1
+            w_status = str(w.get("status") or "").strip().lower()
+            wt_p = str(w.get("worktree_path") or "").strip()
+            if w_status == "archived":
+                archived_workers += 1
+                if wt_p and os.path.exists(wt_p):
+                    orphan_worktrees.append(wt_p)
+            elif wt_p:
+                active_wt_dirs.add(os.path.normcase(os.path.abspath(wt_p)))
+
+        # 扫描公司 worktrees 目录下未登记或已归档的孤儿目录
+        wt_root = os.path.join(get_company_dir(state_dir, comp_id), "worktrees")
+        if os.path.isdir(wt_root):
+            try:
+                for entry in os.listdir(wt_root):
+                    full_p = os.path.join(wt_root, entry)
+                    if not os.path.isdir(full_p):
+                        continue
+                    norm_full = os.path.normcase(os.path.abspath(full_p))
+                    if norm_full not in active_wt_dirs and full_p not in orphan_worktrees:
+                        orphan_worktrees.append(full_p)
+            except OSError:
+                pass
+
+        for h in (comp.get("ceo_history") or []):
+            if not isinstance(h, dict):
+                continue
+            if h.get("archived") is False:
+                unarchived_ceo_history += 1
+                if h.get("archive_requested") is True:
+                    archive_requested_pending += 1
+
+    archived_ratio = round(archived_workers / total_workers, 4) if total_workers > 0 else 0.0
+    cursor_age_days: Optional[float] = None
+    last_rev = str(evo_state.get("last_reviewed_at") or "").strip() if isinstance(evo_state, dict) else ""
+    if last_rev:
+        rev_dt = parse_iso_datetime(last_rev)
+        if rev_dt is not None:
+            cursor_age_days = round(max(0.0, (now_epoch() - rev_dt.timestamp()) / 86400.0), 2)
+
+    return {
+        "state_size_kb": state_size_kb,
+        "archive_size_kb": round(archive_size_bytes / 1024.0, 2),
+        "total_workers": total_workers,
+        "archived_workers": archived_workers,
+        "archived_ratio": archived_ratio,
+        "orphan_worktree_count": len(orphan_worktrees),
+        "orphan_worktrees": orphan_worktrees[:20],
+        "unarchived_ceo_history": unarchived_ceo_history,
+        "archive_requested_pending": archive_requested_pending,
+        "cursor_age_days": cursor_age_days,
+    }
 
 
 def _save_evolve_state(app_data_dir: str, state: Dict[str, Any]) -> str:
@@ -2063,7 +2301,7 @@ def analyze_console_evolve(
     active_conv_ids = set()
     retired_high_watermark_ids = set()
     state_fault_workers: List[Dict[str, str]] = []
-    st = load_state(state_dir)
+    st = load_state(state_dir, include_archived=True)
     for comp_id, comp in (st.get("companies") or {}).items():
         if not isinstance(comp, dict):
             continue
@@ -2143,15 +2381,7 @@ def analyze_console_evolve(
                     continue
                 role = registered_roles.get(cid, "")
                 if not role:
-                    evs_head, _ = load_transcript(t_path)
-                    for obj in evs_head[:5]:
-                        txt = str(obj.get("content") or "")
-                        if any(m in txt for m in WORKER_TICKET_MARKERS):
-                            role = "worker"
-                            break
-                        if any(m in txt for m in CONSOLE_SESSION_MARKERS):
-                            role = "console"
-                            break
+                    role = _probe_transcript_role(t_path)
                 if not role:
                     continue
                 try:
@@ -2219,11 +2449,24 @@ def analyze_console_evolve(
                 "role": role,
                 "detail": f"占用 {health['context_usage_pct']}% / 污染 {health['pollution_level']} / 压缩 {health['compaction_count']} 次",
             })
-        if health["nonzero_exit_count_recent"] >= 3 or health["error_message_count_recent"] >= 1:
+        friction = _analyze_tool_friction(
+            events,
+            error_message_count_recent=health["error_message_count_recent"],
+        )
+        if friction["is_friction"]:
+            detail_parts = [
+                f"插件报错={friction['plugin_error_count']}",
+                f"重复同错={friction['repeated_same_error_count']}",
+                f"错误消息={friction['error_message_count']}",
+                f"普通非0={friction['routine_nonzero_count']}",
+            ]
+            detail_txt = ", ".join(detail_parts)
+            if friction["sample_cmds"]:
+                detail_txt += f" | 示例={'; '.join(friction['sample_cmds'])}"
             signals["tool_friction"].append({
                 "conversation_id": cid,
                 "role": role,
-                "detail": f"非0退出={health['nonzero_exit_count_recent']}, 错误消息={health['error_message_count_recent']}",
+                "detail": detail_txt,
             })
 
         seen_first_user_input = False
@@ -2295,6 +2538,8 @@ def analyze_console_evolve(
             )
         )
 
+    infra_health = _collect_infra_health(state_dir, st, evo_state)
+
     return {
         "ok": True,
         "read_only": not mark_reviewed,
@@ -2307,6 +2552,7 @@ def analyze_console_evolve(
         "unscanned_backlog_count": unscanned_backlog_count,
         "signal_counts": {k: len(v) for k, v in signals.items()},
         "signals": {k: v[:10] for k, v in signals.items()},
+        "infra_health": infra_health,
         "model_advices": model_advices,
         "evolve_state_path": get_evolve_state_path(app_data_dir),
     }

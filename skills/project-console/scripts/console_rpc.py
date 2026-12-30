@@ -1211,6 +1211,44 @@ def resolve_allow_carbon(profile: Optional[Dict[str, Any]] = None) -> bool:
     return bool(isinstance(profile, dict) and profile.get("allow_carbon") is True)
 
 
+def resolve_allow_xhigh(profile: Optional[Dict[str, Any]] = None) -> bool:
+    """解析 XHigh 逃生舱开关：仅在 profile 显式设置 allow_xhigh=True 时放行，缺省严格为 False。"""
+    return bool(isinstance(profile, dict) and profile.get("allow_xhigh") is True)
+
+
+def is_xhigh_model(raw_model: Any) -> bool:
+    """判断给定模型字符串或对象是否属于 XHigh 档位（如 Neon/Helium/Hydrogen XHigh 及对应占位枚举）。"""
+    if isinstance(raw_model, dict):
+        for k in ("model", "enum", "model_id", "modelId", "label"):
+            v = raw_model.get(k)
+            if v and is_xhigh_model(v):
+                return True
+        return False
+    norm = _normalize_model_key(str(raw_model or ""))
+    if not norm or norm == "inherit":
+        return False
+    return "xhigh" in norm or any(tok in norm for tok in ("m559", "m535", "m528"))
+
+
+def downgrade_xhigh_to_high(raw_model: Any) -> str:
+    """将 XHigh 模型收敛为同家族 High 模型 ID（未知家族收敛至 HIGH_TIER_WORKER_MODEL）。"""
+    if isinstance(raw_model, dict):
+        for k in ("model_id", "modelId", "label", "model", "enum"):
+            v = raw_model.get(k)
+            if v:
+                return downgrade_xhigh_to_high(v)
+    norm = _normalize_model_key(str(raw_model or ""))
+    if any(tok in norm for tok in ("helium", "m559")):
+        return DEFAULT_WORKER_MODEL
+    if any(tok in norm for tok in ("hydrogen", "m528")):
+        return "gemini-4-hydrogen-high"
+    if any(tok in norm for tok in ("neon", "m535")):
+        return HIGH_TIER_WORKER_MODEL
+    if any(tok in norm for tok in ("carbon", "m427", "m437", "m438", "m667")):
+        return "gemini-4-carbon-high"
+    return HIGH_TIER_WORKER_MODEL
+
+
 def is_carbon_model(raw_model: Any) -> bool:
     """判断给定模型字符串或对象是否属于 Carbon 家族（含 Carbon High/Medium/Low 及 Orchestrator (Carbon)）。"""
     if isinstance(raw_model, dict):
@@ -1222,10 +1260,10 @@ def is_carbon_model(raw_model: Any) -> bool:
     return get_model_tier_rank(str(raw_model or "")) >= MODEL_TIER_RANK["carbon"]
 
 
-def is_carbon_execution_config(source_cfg: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
-    """检测源会话执行配置（如 CEO 会话）是否挂载任何 Carbon 家族模型，返回 (hit, hit_model_str)。"""
+def _iter_execution_config_models(source_cfg: Optional[Dict[str, Any]]) -> List[Any]:
+    """按优先级提取源会话执行配置中的全部模型候选值。"""
     if not isinstance(source_cfg, dict):
-        return False, ""
+        return []
     candidates: List[Any] = [
         source_cfg.get("plan_model"),
         source_cfg.get("execution_model"),
@@ -1241,16 +1279,39 @@ def is_carbon_execution_config(source_cfg: Optional[Dict[str, Any]]) -> Tuple[bo
             pe = pc.get("planExecuteConfig")
             if isinstance(pe, dict):
                 candidates.append(pe.get("executionModel"))
-    for item in candidates:
-        if not item:
-            continue
+    return [c for c in candidates if c]
+
+
+def _extract_model_label_text(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get("model") or item.get("modelId") or item.get("label") or item).strip()
+    return str(item).strip()
+
+
+def is_carbon_execution_config(source_cfg: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
+    """检测源会话执行配置（如 CEO 会话）是否挂载任何 Carbon 家族模型，返回 (hit, hit_model_str)。"""
+    for item in _iter_execution_config_models(source_cfg):
         if is_carbon_model(item):
-            if isinstance(item, dict):
-                label = str(item.get("model") or item.get("modelId") or item.get("label") or item)
-            else:
-                label = str(item)
-            return True, label.strip()
+            return True, _extract_model_label_text(item)
     return False, ""
+
+
+def is_over_cap_execution_config(
+    source_cfg: Optional[Dict[str, Any]],
+    allow_carbon: bool = False,
+    allow_xhigh: bool = False,
+) -> Tuple[bool, str, str]:
+    """检测源会话执行配置是否命中被封顶模型（Carbon / XHigh），返回 (hit, cap_kind, hit_model_str)。"""
+    candidates = _iter_execution_config_models(source_cfg)
+    if not allow_carbon:
+        for item in candidates:
+            if is_carbon_model(item):
+                return True, "carbon", _extract_model_label_text(item)
+    if not allow_xhigh:
+        for item in candidates:
+            if is_xhigh_model(item):
+                return True, "xhigh", _extract_model_label_text(item)
+    return False, "", ""
 
 
 def _model_short_alias_keys(model_id: str, label: str) -> List[str]:
@@ -1285,10 +1346,12 @@ def resolve_worker_model_spec(
        max_tier(default_worker_model, Gemini Neon (High))，实现保底升档至 Neon；
     4. 普通角色优先采用 profile.default_worker_model，未配置时默认 Gemini Helium (High)。
 
-    成本硬封顶护栏（默认禁用 Carbon）：
+    成本硬封顶护栏（默认禁用 Carbon 与 XHigh）：
     - 缺省 allow_carbon=False 时，任何入口解析/命中 Carbon 家族模型均被强制拦截并自动降档封顶为
       Gemini Neon (High)，并附带 carbon_capped=True 与 carbon_cap_reason 提示；
-    - 仅当 profile 显式配置 "allow_carbon": true 时才解除 Carbon 拦截。
+    - 缺省 allow_xhigh=False 时，任何入口解析/命中 XHigh 档位（Neon/Helium/Hydrogen XHigh）均被自动
+      收敛至同家族 High（并叠加 Neon High 硬顶），并附带 xhigh_capped=True 与 xhigh_cap_reason 提示；
+    - 仅当 profile 显式配置 "allow_carbon": true / "allow_xhigh": true 时才解除对应拦截。
 
     兼容性与开源账号零门槛保障：
     - 当动态 GetCascadeModelConfigData 成功且返回非空列表时，若使用系统内置默认/保底模型且未命中动态列表，
@@ -1297,6 +1360,7 @@ def resolve_worker_model_spec(
     - 当显式指定的模型无法识别时，抛 ValueError 拒绝盲发。
     """
     allow_carbon = resolve_allow_carbon(profile)
+    allow_xhigh = resolve_allow_xhigh(profile)
     explicit_raw = str(raw_model or "").strip()
     norm_role = str(role or "").strip().lower()
     profile_default = str(profile.get("default_worker_model") or "").strip() if isinstance(profile, dict) else ""
@@ -1332,6 +1396,9 @@ def resolve_worker_model_spec(
     carbon_capped = False
     carbon_cap_reason = ""
     carbon_original_model = ""
+    xhigh_capped = False
+    xhigh_cap_reason = ""
+    xhigh_original_model = ""
     if not allow_carbon and is_carbon_model(candidate):
         carbon_capped = True
         carbon_original_model = candidate
@@ -1341,6 +1408,15 @@ def resolve_worker_model_spec(
             f"已启用成本封顶保护（默认禁用 Carbon，拦截 `{carbon_original_model}`），"
             f"自动降档为 {CARBON_CAP_MODEL_LABEL}"
         )
+    elif not allow_xhigh and is_xhigh_model(candidate):
+        xhigh_capped = True
+        xhigh_original_model = candidate
+        candidate = downgrade_xhigh_to_high(candidate)
+        used_implicit_default = True
+        xhigh_cap_reason = (
+            f"已启用成本封顶保护（默认禁用 XHigh，拦截 `{xhigh_original_model}`），"
+            f"自动收敛为同家族 High（{candidate}）"
+        )
 
     def _attach_cap_meta(res: Dict[str, Any]) -> Dict[str, Any]:
         if carbon_capped:
@@ -1348,6 +1424,11 @@ def resolve_worker_model_spec(
             res["carbon_cap_reason"] = carbon_cap_reason
             res["requested_model"] = carbon_original_model
             print(f"[project-console] {carbon_cap_reason}", file=sys.stderr)
+        if xhigh_capped:
+            res["xhigh_capped"] = True
+            res["xhigh_cap_reason"] = xhigh_cap_reason
+            res.setdefault("requested_model", xhigh_original_model)
+            print(f"[project-console] {xhigh_cap_reason}", file=sys.stderr)
         return res
 
     norm_target = _normalize_model_key(candidate)
@@ -1404,7 +1485,7 @@ def resolve_worker_model_spec(
     if configs:
         matched = _match_in_configs(norm_target, configs)
         if matched is not None:
-            # 后置兜底拦截：防止动态自定义别名映射到 Carbon 家族
+            # 后置兜底拦截：防止动态自定义别名映射到 Carbon 或 XHigh 档位
             if not allow_carbon and is_carbon_model(matched):
                 carbon_capped = True
                 carbon_original_model = candidate
@@ -1417,13 +1498,25 @@ def resolve_worker_model_spec(
                 matched = _match_in_configs(_normalize_model_key(CARBON_CAP_MODEL), configs)
                 if matched is not None:
                     return _attach_cap_meta(matched)
+            elif not allow_xhigh and is_xhigh_model(matched):
+                xhigh_capped = True
+                xhigh_original_model = candidate
+                candidate = downgrade_xhigh_to_high(matched)
+                used_implicit_default = True
+                xhigh_cap_reason = (
+                    f"已启用成本封顶保护（默认禁用 XHigh，拦截 `{xhigh_original_model}`），"
+                    f"自动收敛为同家族 High（{candidate}）"
+                )
+                matched = _match_in_configs(_normalize_model_key(candidate), configs)
+                if matched is not None:
+                    return _attach_cap_meta(matched)
             else:
                 return _attach_cap_meta(matched)
 
         # 动态列表成功且非空，但隐式默认/封顶模型未命中：安全降级为 inherit，避免回退到陌生账号报错的死枚举
         if used_implicit_default:
             target_label = HIGH_TIER_WORKER_MODEL_LABEL if candidate == HIGH_TIER_WORKER_MODEL else DEFAULT_WORKER_MODEL_LABEL
-            role_hint = f"（角色 {norm_role}）" if (norm_role and candidate == HIGH_TIER_WORKER_MODEL and not carbon_capped) else ""
+            role_hint = f"（角色 {norm_role}）" if (norm_role and candidate == HIGH_TIER_WORKER_MODEL and not carbon_capped and not xhigh_capped) else ""
             fallback_reason = (
                 f"当前账号可用模型列表未包含默认员工模型{role_hint} {target_label}（{candidate}），"
                 "已安全降级为 inherit（跟随当前控制台/宿主默认模型）；"
@@ -1436,7 +1529,7 @@ def resolve_worker_model_spec(
                 "model_id": "inherit",
                 "label": "inherit (安全降级)",
                 "fallback_reason": fallback_reason,
-                "requested_model": carbon_original_model or candidate,
+                "requested_model": carbon_original_model or xhigh_original_model or candidate,
             })
 
     # 2) 动态不可用/为空（或显式指定模型未在动态列表中命中）时回退静态兜底表
@@ -1461,6 +1554,28 @@ def resolve_worker_model_spec(
                     f"已启用成本封顶保护（默认禁用 Carbon，拦截 `{carbon_original_model}`），"
                     f"自动降档为 {CARBON_CAP_MODEL_LABEL}"
                 )
+                return _attach_cap_meta({
+                    "mode": "single",
+                    "enum": CARBON_CAP_MODEL_ENUM,
+                    "model_id": CARBON_CAP_MODEL,
+                    "label": CARBON_CAP_MODEL_LABEL,
+                })
+            if not allow_xhigh and is_xhigh_model(static_res):
+                xhigh_capped = True
+                xhigh_original_model = candidate
+                target_high_id = downgrade_xhigh_to_high(static_res)
+                xhigh_cap_reason = (
+                    f"已启用成本封顶保护（默认禁用 XHigh，拦截 `{xhigh_original_model}`），"
+                    f"自动收敛为同家族 High（{target_high_id}）"
+                )
+                for h_spec in STATIC_MODEL_SPECS:
+                    if h_spec["model_id"] == target_high_id:
+                        return _attach_cap_meta({
+                            "mode": "single",
+                            "enum": h_spec["enum"],
+                            "model_id": h_spec["model_id"],
+                            "label": h_spec["label"],
+                        })
                 return _attach_cap_meta({
                     "mode": "single",
                     "enum": CARBON_CAP_MODEL_ENUM,

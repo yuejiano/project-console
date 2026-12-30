@@ -8,8 +8,10 @@
 import argparse
 from datetime import datetime, timezone
 import os
+import signal
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -315,7 +317,7 @@ def run_poll_cycle(
     eff_app_data = app_data_dir or core.get_app_data_dir()
     now_epoch_val = float(now_ts) if now_ts is not None else core.now_epoch()
 
-    state = core.load_state(state_dir)
+    state = core.load_state(state_dir, include_archived=False)
     try:
         cid, company = core.resolve_company(state, company_id)
     except core.CompanyNotFoundError as exc:
@@ -437,6 +439,35 @@ def run_poll_cycle(
         rpc_err = str(rpc_data.get("error") or "") if isinstance(rpc_data, dict) else ""
         if _is_fatal_rpc_error(rpc_err):
             rpc_fatal_errors.append(rpc_err)
+
+        # P1-2：外部手动归档自愈收敛（仅在无残留 worktree 且无新鲜未推回报时收敛，并释放遗留写锁）
+        conv_obj_rpc = core.extract_conversation_obj(rpc_data) if isinstance(rpc_data, dict) else None
+        ann_rpc = conv_obj_rpc.get("annotations") if isinstance(conv_obj_rpc, dict) and isinstance(conv_obj_rpc.get("annotations"), dict) else {}
+        if ann_rpc.get("archived") is True:
+            wt_path_ext = str(w_raw.get("worktree_path") or "").strip()
+            has_wt_ext = bool(wt_path_ext and os.path.exists(wt_path_ext))
+            has_fresh_rep_ext = core.is_fresh_unnotified_idle_report(w_raw, now_ts=now_epoch_val)
+            if not has_wt_ext and not has_fresh_rep_ext:
+                arch_ts_ext = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
+                worker_updates[wid] = {
+                    "conv_id": conv_id,
+                    "dispatched_at": snap_dispatched_at,
+                    "patch": {
+                        "status": "archived",
+                        "archived_at": arch_ts_ext,
+                        "archive_reason": "external_archived",
+                        "updated_at": arch_ts_ext,
+                    },
+                    "report_mark_notified": False,
+                    "report_ts_check": "",
+                    "release_locks": True,
+                }
+                _append_log(
+                    log_path,
+                    f"外部已归档自愈收敛：员工 `{wid}`（{conv_id}，原状态={orig_status}）已同步归档并释放遗留写锁。",
+                )
+                continue
+
         run_state = core.extract_run_state(rpc_data)
         t_path = core.find_transcript_path(eff_brain, conv_id)
         events, max_step = core.load_transcript(t_path)
@@ -781,7 +812,8 @@ def run_poll_cycle(
                 or eval_elapsed >= MODEL_ADVICE_EVAL_MIN_INTERVAL_SECONDS
             )
         )
-        ceo_patch["daemon_last_working_count"] = working_count
+        if working_count != prev_working_count:
+            ceo_patch["daemon_last_working_count"] = working_count
         if first_eval or ceo_switched or has_worker_events or concurrency_trigger or just_became_idle or periodic_trigger:
             ceo_patch["daemon_cycles_since_model_eval"] = 0
             ceo_patch["daemon_last_model_eval_at"] = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
@@ -843,92 +875,122 @@ def run_poll_cycle(
                             })
             except Exception as exc:
                 _append_log(log_path, f"守护切模评估异常（已忽略不影响主巡检）: {type(exc).__name__}: {exc}")
-        else:
+        elif working_count > 0:
             ceo_patch["daemon_cycles_since_model_eval"] = cycles_since_eval
 
-    # 锁内事务 1：仅合并当前公司的巡检增量变更，并读取最新待投递事件快照
-    def _merge_poll(st: Dict[str, Any]) -> Dict[str, Any]:
-        companies = st.setdefault("companies", {})
-        comp = companies.get(cid)
-        if not isinstance(comp, dict):
-            return {"missing": True}
-        comp_workers = comp.setdefault("workers", {})
-        for w_id, upd in worker_updates.items():
-            cur_w = comp_workers.get(w_id)
-            if not isinstance(cur_w, dict):
-                continue
-            if str(cur_w.get("conversation_id") or "").strip() != upd["conv_id"]:
-                continue
-            if str(cur_w.get("dispatched_at") or "") != upd["dispatched_at"]:
-                continue
-            for pk, pv in upd["patch"].items():
-                if pv is None and pk == "blocked_at_step":
-                    cur_w.pop("blocked_at_step", None)
-                else:
-                    cur_w[pk] = pv
-            if upd["report_mark_notified"]:
-                cur_rep = cur_w.get("last_report")
-                if isinstance(cur_rep, dict) and str(cur_rep.get("reported_at") or "") == upd["report_ts_check"]:
-                    cur_rep["notified"] = True
+    # 独立轻量心跳文件（不抢全局锁，彻底避免空闲轮询刷盘主账本）
+    hb_ts = _epoch_to_iso(now_epoch_val) if now_ts is not None else core.now_iso()
+    try:
+        core.write_daemon_heartbeat(state_dir, cid, heartbeat_at=hb_ts, pid=os.getpid())
+    except Exception as exc:
+        _append_log(log_path, f"写入守护心跳文件失败（已忽略不影响主巡检）: {type(exc).__name__}: {exc}")
 
-        for ck, cv in ceo_patch.items():
-            comp[ck] = cv
+    # 仅在确实存在状态/事件变更时才获取全局锁并写 state.json；空闲轮询 0 次写主账本
+    has_state_mutation = bool(worker_updates or new_events_to_add or ceo_patch)
+    if has_state_mutation:
+        def _merge_poll(st: Dict[str, Any]) -> Dict[str, Any]:
+            companies = st.setdefault("companies", {})
+            comp = companies.get(cid)
+            if not isinstance(comp, dict):
+                return {"missing": True}
+            comp_workers = comp.setdefault("workers", {})
+            for w_id, upd in worker_updates.items():
+                cur_w = comp_workers.get(w_id)
+                if not isinstance(cur_w, dict):
+                    continue
+                if str(cur_w.get("conversation_id") or "").strip() != upd["conv_id"]:
+                    continue
+                if str(cur_w.get("dispatched_at") or "") != upd["dispatched_at"]:
+                    continue
+                if upd.get("release_locks"):
+                    core.release_worker_locks(comp, w_id)
+                for pk, pv in upd["patch"].items():
+                    if pv is None and pk == "blocked_at_step":
+                        cur_w.pop("blocked_at_step", None)
+                    else:
+                        cur_w[pk] = pv
+                if upd["report_mark_notified"]:
+                    cur_rep = cur_w.get("last_report")
+                    if isinstance(cur_rep, dict) and str(cur_rep.get("reported_at") or "") == upd["report_ts_check"]:
+                        cur_rep["notified"] = True
 
-        cur_pending: List[Dict[str, Any]] = list(comp.get("pending_events") or [])
-        cur_keys = {_event_dedup_key(e) for e in cur_pending}
-        pending_advice_dirs = {
-            (str(e.get("conversation_id") or "").strip(), str(e.get("direction") or "").strip())
-            for e in cur_pending
-            if str(e.get("type") or "") == MODEL_ADVICE_EVENT_TYPE
-        }
-        added = 0
-        enqueue_ts = core.now_iso()
-        for ev in new_events_to_add:
-            if str(ev.get("type") or "") == MODEL_ADVICE_EVENT_TYPE:
-                adv_key = (str(ev.get("conversation_id") or "").strip(), str(ev.get("direction") or "").strip())
-                if adv_key in pending_advice_dirs:
+            for ck, cv in ceo_patch.items():
+                comp[ck] = cv
+
+            cur_pending: List[Dict[str, Any]] = list(comp.get("pending_events") or [])
+            cur_keys = {_event_dedup_key(e) for e in cur_pending}
+            pending_advice_dirs = {
+                (str(e.get("conversation_id") or "").strip(), str(e.get("direction") or "").strip())
+                for e in cur_pending
+                if str(e.get("type") or "") == MODEL_ADVICE_EVENT_TYPE
+            }
+            added = 0
+            enqueue_ts = core.now_iso()
+            for ev in new_events_to_add:
+                if str(ev.get("type") or "") == MODEL_ADVICE_EVENT_TYPE:
+                    adv_key = (str(ev.get("conversation_id") or "").strip(), str(ev.get("direction") or "").strip())
+                    if adv_key in pending_advice_dirs:
+                        continue
+                    if not _should_notify_model_advice(
+                        comp.get("last_model_advice_notified"),
+                        adv_key[0],
+                        adv_key[1],
+                        int(ev.get("total_turns") or 0),
+                        now_epoch_val,
+                        has_active_work=model_advice_has_active_work,
+                    ):
+                        continue
+                    pending_advice_dirs.add(adv_key)
+                key = _event_dedup_key(ev)
+                if key in cur_keys:
                     continue
-                if not _should_notify_model_advice(
-                    comp.get("last_model_advice_notified"),
-                    adv_key[0],
-                    adv_key[1],
-                    int(ev.get("total_turns") or 0),
-                    now_epoch_val,
-                    has_active_work=model_advice_has_active_work,
-                ):
+                cur_keys.add(key)
+                ev.setdefault("enqueued_at", enqueue_ts)
+                cur_pending.append(ev)
+                added += 1
+            comp["pending_events"] = cur_pending
+            unnotified_review_count = 0
+            for _w in comp_workers.values():
+                if not isinstance(_w, dict):
                     continue
-                pending_advice_dirs.add(adv_key)
-            key = _event_dedup_key(ev)
-            if key in cur_keys:
-                continue
-            cur_keys.add(key)
-            ev.setdefault("enqueued_at", enqueue_ts)
-            cur_pending.append(ev)
-            added += 1
-        comp["pending_events"] = cur_pending
-        comp["daemon_last_heartbeat_at"] = core.now_iso()
-        unnotified_review_count = 0
-        for _w in comp_workers.values():
+                if str(_w.get("status") or "") != "review":
+                    continue
+                _rep = _w.get("last_report")
+                if isinstance(_rep, dict) and _rep.get("notified") is False and not _is_report_stale(_rep, _w):
+                    unnotified_review_count += 1
+            return {
+                "missing": False,
+                "new_events": added,
+                "events_to_send": list(cur_pending),
+                "ceo_conv_id": str(comp.get("ceo_conversation_id") or "").strip(),
+                "company_name": str(comp.get("name") or cid),
+                "unnotified_review_count": unnotified_review_count,
+                "activity_counts": core.count_console_activity_workers(comp),
+            }
+
+        _, merge_res = core.update_state(state_dir, _merge_poll)
+        if merge_res.get("missing"):
+            return {"ok": False, "error": f"project not found: {cid}"}
+    else:
+        cur_pending_snap = list(company.get("pending_events") or [])
+        unnotified_review_snap = 0
+        for _w in workers_snapshot.values():
             if not isinstance(_w, dict):
                 continue
             if str(_w.get("status") or "") != "review":
                 continue
             _rep = _w.get("last_report")
             if isinstance(_rep, dict) and _rep.get("notified") is False and not _is_report_stale(_rep, _w):
-                unnotified_review_count += 1
-        return {
+                unnotified_review_snap += 1
+        merge_res = {
             "missing": False,
-            "new_events": added,
-            "events_to_send": list(cur_pending),
-            "ceo_conv_id": str(comp.get("ceo_conversation_id") or "").strip(),
-            "company_name": str(comp.get("name") or cid),
-            "unnotified_review_count": unnotified_review_count,
-            "activity_counts": core.count_console_activity_workers(comp),
+            "new_events": 0,
+            "events_to_send": cur_pending_snap,
+            "ceo_conv_id": ceo_conv_snapshot,
+            "company_name": str(company.get("name") or cid),
+            "unnotified_review_count": unnotified_review_snap,
+            "activity_counts": core.count_console_activity_workers(company),
         }
-
-    _, merge_res = core.update_state(state_dir, _merge_poll)
-    if merge_res.get("missing"):
-        return {"ok": False, "error": f"project not found: {cid}"}
 
     new_events_count = int(merge_res["new_events"])
     events_to_send: List[Dict[str, Any]] = merge_res["events_to_send"]
@@ -1025,7 +1087,6 @@ def run_poll_cycle(
                             }
                         comp["last_digest_sent_at"] = core.now_iso()
                         comp["last_digest_count"] = sent_count
-                        comp["daemon_last_heartbeat_at"] = core.now_iso()
                         return len(remaining)
 
                     _, pending_count_after = core.update_state(state_dir, _prune_sent)
@@ -1081,32 +1142,107 @@ def _is_daemon_pid_running(pid: int) -> bool:
     return "console_daemon.py" in cmdline.lower()
 
 
+def _reconcile_requested_ceo_archives_safe(
+    state_dir: str,
+    company_id: str,
+    log_path: str,
+) -> int:
+    """低频静默核实并补齐自交班时已标记 archive_requested 且宿主已归档的历史控制台记录。"""
+    try:
+        st = core.load_state(state_dir, include_archived=False)
+        comp = (st.get("companies") or {}).get(company_id)
+        if not isinstance(comp, dict):
+            return 0
+        active_ceo = str(comp.get("ceo_conversation_id") or "").strip()
+        targets: List[Tuple[str, Any]] = []
+        for h in (comp.get("ceo_history") or []):
+            if not isinstance(h, dict):
+                continue
+            if h.get("archived") is not False:
+                continue
+            if h.get("archive_requested") is not True:
+                continue
+            h_cid = str(h.get("conversation_id") or "").strip()
+            if not h_cid or h_cid == active_ceo:
+                continue
+            targets.append((h_cid, h.get("generation")))
+        if not targets:
+            return 0
+        backfilled: Dict[str, str] = {}
+        now_ts = core.now_iso()
+        for h_cid, _ in targets:
+            rpc_data = core.fetch_conversation_state(h_cid)
+            if not isinstance(rpc_data, dict) or "error" in rpc_data:
+                continue
+            conv_obj = core.extract_conversation_obj(rpc_data)
+            if not isinstance(conv_obj, dict):
+                continue
+            ann = conv_obj.get("annotations") if isinstance(conv_obj.get("annotations"), dict) else {}
+            if ann.get("archived") is True:
+                backfilled[h_cid] = now_ts
+        if not backfilled:
+            return 0
+
+        def _commit_backfill(cur_st: Dict[str, Any]) -> int:
+            c_obj = (cur_st.get("companies") or {}).get(company_id)
+            if not isinstance(c_obj, dict):
+                return 0
+            count = 0
+            for h in (c_obj.get("ceo_history") or []):
+                if not isinstance(h, dict):
+                    continue
+                h_cid = str(h.get("conversation_id") or "").strip()
+                if h_cid in backfilled and h.get("archived") is False:
+                    h["archived"] = True
+                    h["archived_at"] = backfilled[h_cid]
+                    h["archive_backfilled"] = True
+                    count += 1
+            if count:
+                c_obj["updated_at"] = now_ts
+            return count
+
+        _, filled_cnt = core.update_state(state_dir, _commit_backfill)
+        if filled_cnt:
+            _append_log(log_path, f"自交班归档状态自动对账补标：{filled_cnt} 条历史班次已确认归档。")
+        return int(filled_cnt or 0)
+    except Exception as exc:
+        _append_log(log_path, f"自交班归档状态对账异常（已忽略）: {type(exc).__name__}: {exc}")
+        return 0
+
+
 def _write_pid_file(pid_path: str) -> None:
-    """原子写入 PID 文件（mkstemp + flush + fsync + os.replace）。"""
+    """原子写入 PID 文件（mkstemp + flush + fsync + os.replace，带 Windows 短暂重试）。"""
     pid_dir = os.path.dirname(os.path.abspath(pid_path))
     os.makedirs(pid_dir, exist_ok=True)
     payload = str(os.getpid())
-    fd = -1
-    tmp_path = ""
-    try:
-        fd, tmp_path = tempfile.mkstemp(dir=pid_dir, prefix=".daemon_pid_", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, pid_path)
-    finally:
-        if fd != -1:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    last_exc: Optional[Exception] = None
+    for attempt in range(6):
+        fd = -1
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(dir=pid_dir, prefix=".daemon_pid_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, pid_path)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if fd != -1:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if attempt < 5:
+                time.sleep(0.03 * (attempt + 1))
+    raise RuntimeError(f"原子写入 PID 文件失败 ({pid_path}): {last_exc}")
 
 
 def _try_acquire_and_write_pid(pid_path: str, log_path: str) -> bool:
@@ -1118,9 +1254,11 @@ def _try_acquire_and_write_pid(pid_path: str, log_path: str) -> bool:
             try:
                 with open(pid_path, "r", encoding="utf-8") as fh:
                     existing_pid = int((fh.read() or "0").strip() or 0)
-                if existing_pid > 0 and existing_pid != os.getpid() and _is_daemon_pid_running(existing_pid):
-                    _append_log(log_path, f"已有守护进程存活 (pid={existing_pid})，当前实例退出。")
-                    return False
+                if existing_pid > 0 and existing_pid != os.getpid():
+                    if _is_daemon_pid_running(existing_pid):
+                        _append_log(log_path, f"已有守护进程存活 (pid={existing_pid})，当前实例退出。")
+                        return False
+                    _append_log(log_path, f"接管上次非优雅退出守护（stale pid={existing_pid}）")
             except (OSError, ValueError):
                 pass
         _write_pid_file(pid_path)
@@ -1170,6 +1308,26 @@ def main() -> int:
         return 0
     _append_log(log_path, f"守护进程启动 pid={os.getpid()} project={company_id} interval={args.interval}s")
 
+    stop_event = threading.Event()
+    received_signal: List[str] = []
+
+    def _handle_stop_signal(signum: int, _frame: Any) -> None:
+        try:
+            sig_name = signal.Signals(signum).name
+        except Exception:
+            sig_name = str(signum)
+        if not received_signal:
+            received_signal.append(sig_name)
+        stop_event.set()
+
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, _handle_stop_signal)
+            except (OSError, ValueError, RuntimeError):
+                pass
+
     idle_since: Optional[float] = None
     last_auto_archive_at: float = time.monotonic()
     cycle = 0
@@ -1178,8 +1336,10 @@ def main() -> int:
     idle_exit_sec = max(1, int(args.idle_exit_minutes)) * 60
 
     try:
-        while True:
+        while not stop_event.is_set():
             cycle += 1
+            if cycle == 1:
+                _reconcile_requested_ceo_archives_safe(state_dir, company_id, log_path)
             try:
                 res = run_poll_cycle(
                     state_dir=state_dir,
@@ -1235,6 +1395,7 @@ def main() -> int:
                 if not will_idle_exit and now_mono - last_auto_archive_at >= AUTO_ARCHIVE_SWEEP_INTERVAL_SECONDS:
                     last_auto_archive_at = now_mono
                     _run_auto_archive_sweep_safe(state_dir, company_id, log_path, reason="periodic")
+                    _reconcile_requested_ceo_archives_safe(state_dir, company_id, log_path)
 
                 if all_idle_now:
                     if idle_since is None:
@@ -1256,10 +1417,12 @@ def main() -> int:
             except Exception as exc:
                 _append_log(log_path, f"cycle={cycle} 未捕获异常: {type(exc).__name__}: {exc}")
 
-            time.sleep(interval)
+            stop_event.wait(interval)
+        if received_signal:
+            _append_log(log_path, f"收到退场信号 ({received_signal[0]})，优雅退出。")
     finally:
         try:
-            st_exit = core.load_state(state_dir)
+            st_exit = core.load_state(state_dir, include_archived=False)
             _, comp_exit = core.resolve_company(st_exit, company_id)
             if isinstance(comp_exit, dict):
                 w_exit, b_exit = core.count_console_activity_workers(comp_exit)

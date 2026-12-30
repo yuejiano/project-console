@@ -1198,9 +1198,15 @@ class TestProjectConsolePlugin(unittest.TestCase):
         s_dyn_alias = core.resolve_worker_model_spec("neon-high", profile=None, model_configs=dynamic_cfgs)
         self.assertEqual(s_dyn_alias["enum"], "MODEL_PLACEHOLDER_M532")
 
-        # 3) RPC 不可用时静态兜底覆盖别名、label、modelId 与枚举
+        # 3) RPC 不可用时静态兜底覆盖别名、label、modelId 与枚举（默认禁用 XHigh 自动收敛同家族 High）
         with mock.patch.object(core, "call_language_server_service", return_value={"error": "rpc offline"}):
-            self.assertEqual(core.resolve_worker_model_spec("helium-xhigh")["enum"], "MODEL_PLACEHOLDER_M559")
+            s_hx_cap = core.resolve_worker_model_spec("helium-xhigh")
+            self.assertEqual(s_hx_cap["enum"], "MODEL_PLACEHOLDER_M556")
+            self.assertTrue(s_hx_cap.get("xhigh_capped"))
+            self.assertEqual(
+                core.resolve_worker_model_spec("helium-xhigh", profile={"allow_xhigh": True})["enum"],
+                "MODEL_PLACEHOLDER_M559",
+            )
             self.assertEqual(core.resolve_worker_model_spec("Gemini Helium (Medium)")["enum"], "MODEL_PLACEHOLDER_M557")
             self.assertEqual(core.resolve_worker_model_spec("MODEL_PLACEHOLDER_M558")["model_id"], "gemini-helium-low")
             self.assertEqual(core.resolve_worker_model_spec("orchestrator-neon")["enum"], "MODEL_PLACEHOLDER_M537")
@@ -1432,7 +1438,9 @@ class TestProjectConsolePlugin(unittest.TestCase):
 
         res = core.calibrate_from_local_history(self.brain_root, self.app_data, max_conversations=10)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["profile"].get("default_worker_model"), "helium-xhigh")
+        # 默认 allow_xhigh=False 时，遗留 helium-xhigh 自动收敛为同家族 High
+        self.assertEqual(res["profile"].get("default_worker_model"), "gemini-helium-high")
+        self.assertFalse(res["profile"].get("allow_xhigh"))
         self.assertEqual(res["profile"].get("stateful_tools"), ["my-custom-vpn"])
 
     def test_evolve_noise_reduction_and_state_fault_supplement(self) -> None:
@@ -1668,7 +1676,7 @@ class TestProjectConsolePlugin(unittest.TestCase):
 
         with mock.patch.object(sys, "argv", ["console_daemon.py", "--company-id", "rpc-co", "--state-dir", self.state_dir, "--interval", "5"]), \
              mock.patch.object(core, "fetch_conversation_state", return_value={"error": "HTTP 401: Unauthorized"}), \
-             mock.patch.object(daemon.time, "sleep") as mock_sleep:
+             mock.patch.object(daemon.threading.Event, "wait", return_value=False) as mock_sleep:
             rc = daemon.main()
 
         self.assertEqual(rc, 0)
@@ -7691,7 +7699,11 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertEqual(rc_fail, 1)
         m_upd_fail.assert_not_called()
 
-        # 2) 成功替换后自动归档旧对话并消蓝点
+        # 2) 旧员工已完工空闲后，成功替换并自动归档旧对话且消蓝点
+        core.update_state(
+            self.state_dir,
+            lambda s: s["companies"]["rep-co"]["workers"]["w1"].__setitem__("status", "idle"),
+        )
         buf_rep = []
         with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
              mock.patch.object(core, "extract_source_execution_config", return_value={}), \
@@ -9035,8 +9047,13 @@ class TestProjectConsolePlugin(unittest.TestCase):
             core.resolve_worker_model_spec(None, profile=prof_carbon_allowed, model_configs=dynamic_cfgs, role="reviewer")["enum"],
             "MODEL_PLACEHOLDER_M427",
         )
+        # 默认 allow_xhigh=False 时 neon-xhigh 收敛为 Neon High；显式 allow_xhigh=True 放行 M535
         self.assertEqual(
             core.resolve_worker_model_spec(None, profile={"default_worker_model": "neon-xhigh"}, model_configs=dynamic_cfgs, role="architect")["enum"],
+            "MODEL_PLACEHOLDER_M532",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec(None, profile={"allow_xhigh": True, "default_worker_model": "neon-xhigh"}, model_configs=dynamic_cfgs, role="architect")["enum"],
             "MODEL_PLACEHOLDER_M535",
         )
         prof_low = {"default_worker_model": "helium-medium"}
@@ -9081,6 +9098,15 @@ class TestProjectConsolePlugin(unittest.TestCase):
         )
         self.assertEqual(
             core.resolve_worker_model_spec(None, profile=prof_role_map, model_configs=dynamic_cfgs, role="architect")["enum"],
+            "MODEL_PLACEHOLDER_M532",
+        )
+        self.assertEqual(
+            core.resolve_worker_model_spec(
+                None,
+                profile={**prof_role_map, "allow_xhigh": True},
+                model_configs=dynamic_cfgs,
+                role="architect",
+            )["enum"],
             "MODEL_PLACEHOLDER_M535",
         )
         self.assertEqual(
@@ -9518,6 +9544,487 @@ class TestProjectConsolePlugin(unittest.TestCase):
         self.assertFalse(adv["metrics"]["high_risk_prod_ops"])
         self.assertEqual(adv["verdict"], core.MODEL_ADVICE_INSUFFICIENT)
         self.assertFalse(adv["auto_eligible"])
+
+    def test_p0_1_xhigh_capped_all_paths_and_escape_hatch(self) -> None:
+        # 1) 静态与动态下均拦截 XHigh 并自动收敛为同家族 High
+        self.assertFalse(core.resolve_allow_xhigh(None))
+        self.assertFalse(core.resolve_allow_xhigh({"allow_xhigh": False}))
+        self.assertTrue(core.resolve_allow_xhigh({"allow_xhigh": True}))
+        self.assertTrue(core.is_xhigh_model("neon-xhigh"))
+        self.assertTrue(core.is_xhigh_model("Gemini Helium (XHigh)"))
+        self.assertTrue(core.is_xhigh_model("MODEL_PLACEHOLDER_M528"))
+        self.assertFalse(core.is_xhigh_model("gemini-4-neon-high"))
+
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}):
+            for raw, exp_id, exp_enum in (
+                ("neon-xhigh", "gemini-4-neon-high", "MODEL_PLACEHOLDER_M532"),
+                ("helium-xhigh", "gemini-helium-high", "MODEL_PLACEHOLDER_M556"),
+                ("hydrogen-xhigh", "gemini-4-hydrogen-high", "MODEL_PLACEHOLDER_M525"),
+            ):
+                spec = core.resolve_worker_model_spec(raw)
+                self.assertEqual(spec["model_id"], exp_id)
+                self.assertEqual(spec["enum"], exp_enum)
+                self.assertTrue(spec.get("xhigh_capped"))
+                self.assertTrue(spec.get("xhigh_cap_reason"))
+            # 逃生舱放行
+            self.assertEqual(
+                core.resolve_worker_model_spec("neon-xhigh", profile={"allow_xhigh": True})["enum"],
+                "MODEL_PLACEHOLDER_M535",
+            )
+
+        # 2) is_over_cap_execution_config 覆盖继承链检测
+        hit, kind, model = core.is_over_cap_execution_config({"plan_model": "MODEL_PLACEHOLDER_M535"})
+        self.assertTrue(hit)
+        self.assertEqual(kind, "xhigh")
+        self.assertEqual(model, "MODEL_PLACEHOLDER_M535")
+        self.assertEqual(
+            core.is_over_cap_execution_config({"plan_model": "MODEL_PLACEHOLDER_M535"}, allow_xhigh=True),
+            (False, "", ""),
+        )
+
+        # 3) hire --model-from-ceo 继承 XHigh CEO 时自动收敛为同家族 High
+        st = core.empty_state()
+        st["active_company_id"] = "xh-co"
+        st["companies"]["xh-co"] = {
+            "company_id": "xh-co",
+            "name": "XhCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-xh",
+            "ceo_model": "gemini-4-neon-xhigh",
+            "ceo_model_enum": "MODEL_PLACEHOLDER_M535",
+            "workers": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        buf = []
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={"plan_model": "MODEL_PLACEHOLDER_M535"}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "w-xh-1", "via": "StartCascade"}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = buf.append
+            rc = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="xh-co", worker_id="dev-xh", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="t", prompt="go", prompt_file=None,
+                model=None, model_from_ceo=True, replace=False, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        res = json.loads("".join(buf))
+        self.assertTrue(res.get("xhigh_capped"))
+        self.assertEqual(res["worker_model"], "gemini-4-neon-high")
+        self.assertEqual(res["worker_model_enum"], "MODEL_PLACEHOLDER_M532")
+
+        # 4) model-advice 文本输出包含 1 行策略摘要
+        adv_buf = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = adv_buf.append
+            rc_ma = ctl.cmd_model_advice(Namespace(
+                state_dir="", company_id="xh-co", all_companies=False, dismiss=False, json=False,
+            ))
+        self.assertEqual(rc_ma, 0)
+        adv_txt = "".join(adv_buf)
+        self.assertIn("当前策略：", adv_txt)
+        self.assertIn("XHigh=已禁用(收敛High)", adv_txt)
+        self.assertIn("Carbon=已禁用(封顶Neon High)", adv_txt)
+
+    def test_p0_2_idle_daemon_zero_state_writes_and_sidecar_heartbeat(self) -> None:
+        st = core.empty_state()
+        st["active_company_id"] = "hb-co"
+        st["companies"]["hb-co"] = {
+            "company_id": "hb-co",
+            "name": "HbCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-hb",
+            "daemon_last_model_eval_at": "2026-12-30T10:00:00Z",
+            "daemon_last_model_eval_ceo_id": "ceo-hb",
+            "daemon_last_working_count": 0,
+            "workers": {
+                "w-idle": {
+                    "worker_id": "w-idle",
+                    "conversation_id": "c-idle",
+                    "status": "idle",
+                    "accepted_at": "2026-12-30T09:50:00Z",
+                }
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        with mock.patch.object(core, "update_state", wraps=core.update_state) as mock_upd, \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            res = daemon.run_poll_cycle(
+                state_dir=self.state_dir,
+                company_id="hb-co",
+                check_ceo_health=False,
+                brain_root=self.brain_root,
+                app_data_dir=self.app_data,
+                now_ts=1798624800.0,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(mock_upd.call_count, 0)
+        hb_path = core.get_daemon_heartbeat_path(self.state_dir, "hb-co")
+        self.assertTrue(os.path.isfile(hb_path))
+        hb_data = core.read_daemon_heartbeat(self.state_dir, "hb-co")
+        self.assertTrue(hb_data.get("heartbeat_at"))
+        self.assertEqual(core.get_daemon_last_heartbeat_at(self.state_dir, "hb-co"), hb_data["heartbeat_at"])
+
+        # watch-status 优先读 sidecar 心跳
+        ws_buf = []
+        with mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = ws_buf.append
+            self.assertEqual(ctl.cmd_watch_status(Namespace(state_dir="", company_id="hb-co", json=True)), 0)
+        self.assertEqual(json.loads("".join(ws_buf))["last_heartbeat_at"], hb_data["heartbeat_at"])
+
+        # 无 sidecar 时回退兼容旧字段 daemon_last_heartbeat_at
+        os.remove(hb_path)
+        self.assertEqual(
+            core.get_daemon_last_heartbeat_at(self.state_dir, "hb-co", {"daemon_last_heartbeat_at": "2026-12-29T00:00:00Z"}),
+            "2026-12-29T00:00:00Z",
+        )
+
+    def test_p0_2_workers_cold_hot_archive_migration_and_compat_reads(self) -> None:
+        st = core.empty_state()
+        st["active_company_id"] = "ch-co"
+        st["companies"]["ch-co"] = {
+            "company_id": "ch-co",
+            "name": "ColdHotCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ch",
+            "workers": {
+                "w-hot": {"worker_id": "w-hot", "conversation_id": "c-hot", "status": "idle", "role": "dev"},
+                "w-cold": {"worker_id": "w-cold", "conversation_id": "c-cold", "status": "archived", "role": "dev", "archived_at": "2026-12-29T10:00:00Z"},
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        # 磁盘 state.json 仅保留非归档活跃员工 + archived_worker_count
+        with open(core.get_state_path(self.state_dir), "r", encoding="utf-8") as fh:
+            raw_disk = json.load(fh)
+        disk_comp = raw_disk["companies"]["ch-co"]
+        self.assertIn("w-hot", disk_comp["workers"])
+        self.assertNotIn("w-cold", disk_comp["workers"])
+        self.assertEqual(disk_comp["archived_worker_count"], 1)
+
+        # 冷档案独立落盘
+        arch_path = core.get_workers_archive_path(self.state_dir, "ch-co")
+        self.assertTrue(os.path.isfile(arch_path))
+        self.assertIn("w-cold", core.load_workers_archive(self.state_dir, "ch-co"))
+
+        # 默认 load_state 向后兼容合并冷热账本；include_archived=False 仅读热数据
+        self.assertIn("w-cold", core.load_state(self.state_dir)["companies"]["ch-co"]["workers"])
+        self.assertNotIn("w-cold", core.load_state(self.state_dir, include_archived=False)["companies"]["ch-co"]["workers"])
+
+        # board --include-archived 与 check --worker-id 联合冷档案读取
+        b_buf = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = b_buf.append
+            self.assertEqual(ctl.cmd_board(Namespace(state_dir="", company_id="ch-co", include_idle=True, include_archived=True, json=True)), 0)
+        wids = {w["worker_id"] for w in json.loads("".join(b_buf))["workers"]}
+        self.assertEqual(wids, {"w-hot", "w-cold"})
+
+        c_buf = []
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout") as fake_out:
+            fake_out.write.side_effect = c_buf.append
+            self.assertEqual(ctl.cmd_check(Namespace(state_dir="", company_id="ch-co", worker_id="w-cold", all=False, include_idle=False, full_reply=False, max_chars=0, json=True)), 0)
+        self.assertEqual(json.loads("".join(c_buf))["status"], "archived")
+
+    def test_p0_3_handoff_archive_requested_reconcile_and_pid_retry(self) -> None:
+        st = core.empty_state()
+        st["active_company_id"] = "ho-req"
+        st["companies"]["ho-req"] = {
+            "company_id": "ho-req",
+            "name": "HoReqCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-old-req",
+            "ceo_generation": 1,
+            "ceo_history": [],
+            "workers": {},
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        # 自交班落盘 archive_requested=True（模拟宿主在归档瞬间强杀，回写未完成）
+        with mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "ceo-new-req", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"error": "killed mid-archive"}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": True, "summaries": {}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "auto_archive_company_workers", return_value={"archived": [], "errors": []}), \
+             mock.patch("sys.stdout"):
+            rc = ctl.cmd_handoff_ceo(Namespace(
+                state_dir="", company_id="ho-req", summary="交班", summary_file=None,
+                title="", allow_custom_title=False, model=None, apply_advice=False,
+                archive_old=True, dry_run=False, json=True,
+            ))
+        self.assertEqual(rc, 0)
+        hist0 = core.load_state(self.state_dir)["companies"]["ho-req"]["ceo_history"][0]
+        self.assertTrue(hist0.get("archive_requested"))
+        self.assertFalse(hist0.get("archived"))
+
+        # board 对账发现宿主已归档 -> 静默补齐 archived=True + archive_backfilled=True
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"id": "ceo-old-req", "annotations": {"archived": True}, "state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch("sys.stdout"):
+            self.assertEqual(ctl.cmd_board(Namespace(state_dir="", company_id="ho-req", include_idle=False, include_archived=False, json=True)), 0)
+        hist_after = core.load_state(self.state_dir)["companies"]["ho-req"]["ceo_history"][0]
+        self.assertTrue(hist_after.get("archived"))
+        self.assertTrue(hist_after.get("archive_backfilled"))
+
+        # _write_pid_file 遇到 Windows 瞬时 PermissionError 时重试成功
+        pid_path = core.get_daemon_pid_path(self.state_dir, "ho-req")
+        real_replace = os.replace
+        calls = {"n": 0}
+        def _flaky_replace(src: str, dst: str) -> None:
+            calls["n"] += 1
+            if calls["n"] < 2:
+                raise PermissionError("busy")
+            real_replace(src, dst)
+        with mock.patch.object(daemon.os, "replace", side_effect=_flaky_replace):
+            daemon._write_pid_file(pid_path)
+        self.assertGreaterEqual(calls["n"], 2)
+        self.assertTrue(os.path.isfile(pid_path))
+
+    def test_p0_3_hire_replace_safety_gates_and_lock_release(self) -> None:
+        other_repo = os.path.join(self.tmp.name, "other_repo")
+        os.makedirs(other_repo, exist_ok=True)
+        wt_dir = os.path.join(self.tmp.name, "existing_wt")
+        os.makedirs(wt_dir, exist_ok=True)
+        norm_other = core.normalize_repo_path(other_repo)
+
+        st = core.empty_state()
+        st["active_company_id"] = "rp-gate"
+        st["companies"]["rp-gate"] = {
+            "company_id": "rp-gate",
+            "name": "RpGate",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-rp",
+            "workers": {
+                "w-work": {"worker_id": "w-work", "status": "working", "conversation_id": "c-w"},
+                "w-wt": {"worker_id": "w-wt", "status": "idle", "conversation_id": "c-wt", "worktree_path": wt_dir},
+                "w-lock": {"worker_id": "w-lock", "status": "idle", "conversation_id": "c-lk", "mode": "write-shared", "repo_dir": other_repo},
+            },
+            "write_locks": {
+                norm_other: {"repo_path": other_repo, "worker_id": "w-lock", "acquired_at": "2026-12-30T00:00:00Z"},
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        with mock.patch("sys.stdout"):
+            # 1) working 态拦截
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rp-gate", worker_id="w-work", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="t", prompt="go", prompt_file=None,
+                model=None, model_from_ceo=False, replace=True, json=True,
+            )), 1)
+            # 2) 磁盘存在 worktree 拦截
+            self.assertEqual(ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rp-gate", worker_id="w-wt", role="dev", display_role="研发",
+                mode="readonly", workspace="", branch="", task_title="t", prompt="go", prompt_file=None,
+                model=None, model_from_ceo=False, replace=True, json=True,
+            )), 1)
+
+        # 3) 替换持锁 idle 员工并改为 readonly 时，提交后释放遗留跨仓写锁
+        with mock.patch.object(core, "call_language_server_service", return_value={"error": "offline"}), \
+             mock.patch.object(core, "extract_source_execution_config", return_value={}), \
+             mock.patch.object(core, "create_conversation_and_send", return_value={"ok": True, "new_conversation_id": "c-lk-new", "via": "StartCascade"}), \
+             mock.patch.object(core, "update_conversation_annotations", return_value={"ok": True}), \
+             mock.patch.object(core, "fetch_all_trajectory_summaries", return_value={"ok": False}), \
+             mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "mark_conversation_read", return_value={"ok": True}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}), \
+             mock.patch("sys.stdout"):
+            rc_ok = ctl.cmd_hire(Namespace(
+                state_dir="", company_id="rp-gate", worker_id="w-lock", role="researcher", display_role="调研",
+                mode="readonly", workspace="", branch="", task_title="t", prompt="go", prompt_file=None,
+                model=None, model_from_ceo=False, replace=True, json=True,
+            ))
+        self.assertEqual(rc_ok, 0)
+        self.assertNotIn(norm_other, core.load_state(self.state_dir)["companies"]["rp-gate"]["write_locks"])
+
+    def test_p0_3_main_error_envelope_and_corrupted_state_stderr_warning(self) -> None:
+        # 1) load_state(strict=False) 遇损坏 JSON 向 stderr 打印告警
+        sp = core.get_state_path(self.state_dir)
+        os.makedirs(os.path.dirname(sp), exist_ok=True)
+        with open(sp, "w", encoding="utf-8") as fh:
+            fh.write("{corrupted json")
+        err_buf = []
+        with mock.patch("sys.stderr") as fake_err:
+            fake_err.write.side_effect = err_buf.append
+            loaded = core.load_state(self.state_dir, strict=False)
+        self.assertEqual(loaded["companies"], {})
+        self.assertIn("读取账本失败", "".join(err_buf))
+
+        # 2) main() 捕获 OSError / TimeoutError / JSONDecodeError 并输出统一 JSON 信封
+        for exc_obj in (OSError("disk full"), TimeoutError("lock timeout"), json.JSONDecodeError("bad", "{", 0)):
+            out_buf = []
+            with mock.patch.object(sys, "argv", ["console_ctl.py", "board", "--json"]), \
+                 mock.patch.object(ctl, "cmd_board", side_effect=exc_obj), \
+                 mock.patch("sys.stdout") as fake_out:
+                fake_out.write.side_effect = out_buf.append
+                rc = ctl.main()
+            self.assertEqual(rc, 1)
+            parsed = json.loads("".join(out_buf))
+            self.assertFalse(parsed["ok"])
+            self.assertIn(type(exc_obj).__name__, parsed["error"])
+
+    def test_p1_1_evolve_head_probe_friction_denoise_and_infra_health(self) -> None:
+        # 1) 头部探针仅读头部，不触发全量 load_transcript
+        unrelated = os.path.join(self.brain_root, "unrelated-big", ".system_generated", "logs", "transcript_full.jsonl")
+        _write_jsonl(unrelated, [{"step_index": 0, "type": "USER_INPUT", "content": "普通聊天内容"}])
+
+        # 2) 仅普通业务命令非 0 退出不应误报 tool_friction
+        w_routine = os.path.join(self.brain_root, "w-routine", ".system_generated", "logs", "transcript_full.jsonl")
+        _write_jsonl(w_routine, [
+            {"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台工单】跑单测"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "pytest tests/a.py"}},
+                {"name": "run_command", "args": {"CommandLine": "pytest tests/b.py"}},
+                {"name": "run_command", "args": {"CommandLine": "pytest tests/c.py"}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "content": "Command exited with code 1."},
+            {"step_index": 3, "type": "GENERIC", "content": "Command exited with code 1."},
+            {"step_index": 4, "type": "GENERIC", "content": "Command exited with code 1."},
+        ])
+        # 3) 插件自身命令非 0 退出命中 tool_friction 并附命令摘要
+        w_plugin_err = os.path.join(self.brain_root, "w-plug-err", ".system_generated", "logs", "transcript_full.jsonl")
+        _write_jsonl(w_plugin_err, [
+            {"step_index": 0, "type": "USER_INPUT", "content": "【项目控制台工单】回报"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "python console_ctl.py report-done --worker-id x"}},
+            ]},
+            {"step_index": 2, "type": "GENERIC", "content": "Command exited with code 2."},
+        ])
+
+        # 制造 1 个孤儿 worktree 与 1 条未归档旧班记录
+        orphan_wt = os.path.join(core.get_company_dir(self.state_dir, "ev-ih"), "worktrees", "orphan-wt")
+        os.makedirs(orphan_wt, exist_ok=True)
+        st = core.empty_state()
+        st["active_company_id"] = "ev-ih"
+        st["companies"]["ev-ih"] = {
+            "company_id": "ev-ih",
+            "name": "EvIh",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ev",
+            "ceo_history": [{"generation": 1, "conversation_id": "ceo-old-ev", "archived": False, "archive_requested": True}],
+            "workers": {
+                "w-arch-ih": {"worker_id": "w-arch-ih", "conversation_id": "c-arch-ih", "status": "archived"},
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        res = core.analyze_console_evolve(
+            brain_root=self.brain_root,
+            app_data_dir=self.app_data,
+            state_dir=self.state_dir,
+            max_conversations=30,
+        )
+        self.assertEqual(res["signal_counts"]["tool_friction"], 1)
+        fr_entry = res["signals"]["tool_friction"][0]
+        self.assertEqual(fr_entry["conversation_id"], "w-plug-err")
+        self.assertIn("console_ctl.py", fr_entry["detail"])
+
+        ih = res["infra_health"]
+        self.assertGreater(ih["state_size_kb"], 0.0)
+        self.assertEqual(ih["total_workers"], 1)
+        self.assertEqual(ih["archived_workers"], 1)
+        self.assertEqual(ih["archived_ratio"], 1.0)
+        self.assertEqual(ih["orphan_worktree_count"], 1)
+        self.assertEqual(ih["unarchived_ceo_history"], 1)
+        self.assertEqual(ih["archive_requested_pending"], 1)
+
+    def test_p1_2_daemon_external_archived_auto_heal_and_stale_pid_log(self) -> None:
+        wt_keep = os.path.join(self.tmp.name, "wt_keep")
+        os.makedirs(wt_keep, exist_ok=True)
+        norm_repo = core.normalize_repo_path(self.repo_dir)
+
+        st = core.empty_state()
+        st["active_company_id"] = "ext-co"
+        st["companies"]["ext-co"] = {
+            "company_id": "ext-co",
+            "name": "ExtCo",
+            "workspace_dir": self.repo_dir,
+            "ceo_conversation_id": "ceo-ext",
+            "workers": {
+                "w-ext": {
+                    "worker_id": "w-ext", "conversation_id": "c-ext",
+                    "status": "review", "mode": "write-shared", "repo_dir": self.repo_dir,
+                    "dispatched_at": "2026-12-30T00:00:00Z",
+                },
+                "w-ext-wt": {
+                    "worker_id": "w-ext-wt", "conversation_id": "c-ext-wt",
+                    "status": "review", "mode": "worktree", "worktree_path": wt_keep,
+                    "dispatched_at": "2026-12-30T00:00:00Z",
+                },
+            },
+            "write_locks": {
+                norm_repo: {"repo_path": self.repo_dir, "worker_id": "w-ext", "acquired_at": "2026-12-30T00:00:00Z"},
+            },
+            "pending_events": [],
+        }
+        core.save_state(self.state_dir, st)
+
+        with mock.patch.object(core, "fetch_conversation_state", return_value={"conversation": {"annotations": {"archived": True}, "state": {"runState": "RUN_STATE_IDLE"}}}), \
+             mock.patch.object(core, "sync_console_activity_badge", return_value={"ok": True, "changed": False}):
+            res = daemon.run_poll_cycle(
+                state_dir=self.state_dir,
+                company_id="ext-co",
+                brain_root=self.brain_root,
+                app_data_dir=self.app_data,
+            )
+        self.assertTrue(res["ok"])
+        st_after = core.load_state(self.state_dir)["companies"]["ext-co"]
+        self.assertEqual(st_after["workers"]["w-ext"]["status"], "archived")
+        self.assertEqual(st_after["workers"]["w-ext"]["archive_reason"], "external_archived")
+        self.assertNotIn(norm_repo, st_after["write_locks"])
+        # 有残留 worktree_path 的员工拒绝误收敛
+        self.assertEqual(st_after["workers"]["w-ext-wt"]["status"], "review")
+
+        # 接管死 PID 记日志
+        pid_path = core.get_daemon_pid_path(self.state_dir, "ext-co")
+        log_path = core.get_daemon_log_path(self.state_dir, "ext-co")
+        os.makedirs(os.path.dirname(pid_path), exist_ok=True)
+        with open(pid_path, "w", encoding="utf-8") as fh:
+            fh.write("88888")
+        with mock.patch.object(daemon, "_is_daemon_pid_running", return_value=False):
+            self.assertTrue(daemon._try_acquire_and_write_pid(pid_path, log_path))
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertIn("接管上次非优雅退出守护（stale pid=88888）", fh.read())
+
+    def test_p1_3_corrupted_profile_refuses_blind_overwrite_and_evolve_cursor_warns(self) -> None:
+        # 1) 损坏 profile.json 时 calibrate 拒绝覆盖保护用户红线配置
+        prof_path = core.get_profile_path(self.app_data)
+        os.makedirs(os.path.dirname(prof_path), exist_ok=True)
+        bad_raw = "{not valid json!!!"
+        with open(prof_path, "w", encoding="utf-8") as fh:
+            fh.write(bad_raw)
+
+        err_buf = []
+        with mock.patch("sys.stderr") as fake_err:
+            fake_err.write.side_effect = err_buf.append
+            res = core.calibrate_from_local_history(self.brain_root, self.app_data, max_conversations=10)
+        self.assertFalse(res["ok"])
+        with open(prof_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), bad_raw)
+        self.assertIn("已拒绝覆盖", "".join(err_buf))
+
+        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(ctl.cmd_calibrate(Namespace(max_conversations=10, json=True)), 1)
+
+        # 2) 损坏 evolve-state.json 向 stderr 打印告警
+        evo_path = core.get_evolve_state_path(self.app_data)
+        with open(evo_path, "w", encoding="utf-8") as fh:
+            fh.write("{bad cursor")
+        err_evo = []
+        with mock.patch("sys.stderr") as fake_err:
+            fake_err.write.side_effect = err_evo.append
+            evo_st = core._load_evolve_state(self.app_data)
+        self.assertEqual(evo_st["reviewed_conversation_ids"], [])
+        self.assertIn("读取进化游标失败", "".join(err_evo))
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@
 
 ## 3. 工单模板
 
-> 回报提示：员工调用 `report-done` 时，推荐优先将不超过 200 字的摘要写入临时 UTF-8 文本文件并使用 `--summary-file`（避免 Windows PowerShell 5.1 下中英文引号嵌套导致命令解析裂解报错）；纯无引号短句仍兼容 `--summary`。
+> 回报与工单存放提示：临时工单与摘要文件推荐统一放入 `companies/<cid>/tickets/`（已获只读白名单放行），避免散落项目根目录。员工调用 `report-done` 时，推荐优先将不超过 200 字的摘要写入临时 UTF-8 文本文件并使用 `--summary-file`（避免 Windows PowerShell 5.1 下中英文引号嵌套导致命令解析裂解报错）；纯无引号短句仍兼容 `--summary`。
 
 ### 3.1 只读角色工单（调研 / 架构 / 审查）
 ```markdown
